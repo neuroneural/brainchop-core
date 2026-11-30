@@ -42,6 +42,9 @@ import {
 } from './probability.js';
 import { transposeVolume3D } from './tensor-utils.js';
 
+// EXPERIMENT (default off): { noCone, lat, act16, asym }, 24ch std layout with shader-f16 only.
+// Set before import, in a fresh page: pipeline cache keys ignore it.
+const EXP = globalThis.__BC_TURBO_EXP || {};
 const DIM = 256;
 const X4_VALID = 64;
 const X4_HALO = 8;
@@ -1169,7 +1172,7 @@ function computeConeSchedule(headRow, info, dilations, canConeSkip) {
   }
 
   const clsStripMask = rowsToStripMask(dilateBoxRows(headRow, 3));
-  const clsSkipped = countMask(clsStripMask) < 15800;
+  const clsSkipped = !EXP.noCone && countMask(clsStripMask) < 15800;
   const clsStrips = clsSkipped ? stripMaskToList(clsStripMask) : null;
 
   const pureStripMasks = new Array(numConvs);
@@ -1217,7 +1220,7 @@ function computeConeSchedule(headRow, info, dilations, canConeSkip) {
 
   if (canBwd) {
     const extFrac = (TOTAL_STRIPS - countMask(bwdStripMasks[numConvs - 1])) / TOTAL_STRIPS;
-    const seedGrid = extFrac >= 0.52 ? 256 : 512;
+    const seedGrid = EXP.lat ? 1024 : extFrac >= 0.52 ? 256 : 512;
     const entryMomGrid = 1024;
     const seedLat = buildKorobovMask(seedGrid);
     const entryMomLat = buildKorobovMask(entryMomGrid);
@@ -2827,14 +2830,14 @@ ${momSwitchStmt}
   };
 
   // --- 0. INIT_ACT8 SHADER ---
-  const initActWgsl = () => `
-@group(0) @binding(0) var<storage, read_write> act0 : array<u32>;
-@group(0) @binding(1) var<storage, read_write> act1 : array<u32>;
+  const initActWgsl = () => `${EXP.act16 ? f16Enable : ''}
+@group(0) @binding(0) var<storage, read_write> act0 : array<${EXP.act16 ? 'vec4<f16>' : 'u32'}>;
+@group(0) @binding(1) var<storage, read_write> act1 : array<${EXP.act16 ? 'vec4<f16>' : 'u32'}>;
 @compute @workgroup_size(${X4_PAD}, 1, 1)
 fn main(@builtin(local_invocation_id) lid : vec3<u32>,
         @builtin(workgroup_id) wid : vec3<u32>) {
   let row_base = (wid.z * 256u + wid.y) * ${rowStrideAct}u + lid.x;
-  let val = ${qConst.uZeroWord}u;
+  let val = ${EXP.act16 ? 'vec4<f16>(0.0h)' : `${qConst.uZeroWord}u`};
   for (var c : u32 = 0u; c < ${csHalf}u; c = c + 1u) {
     let idx = row_base + c * ${X4_PAD}u;
     act0[idx] = val;
@@ -3104,7 +3107,7 @@ ${norm === 'gn' ? `    let total_s = fin_s[0] + pp.ext_weight * fin_es[0];
     let u_hi = fin_mx[0] * scale + shift;
     let vmax = max(0.25, max(act(u_lo), act(u_hi)));
     ${activation === 'gelu_tanh' ? `
-    let qs = select(max(vmax / 248.0, 0.1705 / 7.0), 1.0, c >= ${chan}u);
+    let qs = select(${EXP.asym ? 'vmax / 248.0' : 'max(vmax / 248.0, 0.1705 / 7.0)'}, 1.0, c >= ${chan}u);
     ` : activation === 'relu' ? `
     let qs = select(max(vmax / 255.0, 1e-6), 1.0, c >= ${chan}u);
     ` : `
@@ -3112,7 +3115,7 @@ ${norm === 'gn' ? `    let total_s = fin_s[0] + pp.ext_weight * fin_es[0];
     `}
     let sb = c * 2u;
     mom_stats[sb]      = vec4<f32>(mean, inv_std, qs, 1.0 / qs);
-    mom_stats[sb + 1u] = vec4<f32>(scale, shift, 0.0, 0.0);
+    mom_stats[sb + 1u] = vec4<f32>(scale, shift, select((0.1705 / 7.0) / qs, 1.0, c >= ${chan}u), 0.0);
   }
 }
 
@@ -3139,21 +3142,21 @@ fn prep_weff(@builtin(local_invocation_index) lid : u32) {
     let mb = pp.next_meta_off + ${3 * cs}u + lid * 4u;
     w_eff[${biasEffVec4Off}u + lid] = ${V4}(${T}(qmeta[mb]), ${T}(qmeta[mb + 1u]), ${T}(qmeta[mb + 2u]), ${T}(qmeta[mb + 3u]));
     ` : `
-    w_eff[${biasEffVec4Off}u + lid] = ${V4}(0.0${suf});
+    w_eff[${biasEffVec4Off}u + lid] = ${EXP.asym ? `${V4}(${T}(mom_stats[lid * 8u + 1u].z), ${T}(mom_stats[lid * 8u + 3u].z), ${T}(mom_stats[lid * 8u + 5u].z), ${T}(mom_stats[lid * 8u + 7u].z))` : `${V4}(0.0${suf})`};
     `}
   }
 }`;
 
   // --- 3. NORM_QUANT8 + HALO FILL SHADER (@workgroup_size(64, 4, 1)) ---
-  const normWgsl = () => `${getActivationWgsl(activation)}
+  const normWgsl = () => `${EXP.act16 ? f16Enable : ''}${getActivationWgsl(activation)}
 struct NormParams {
   is_full : u32,
   bg_row : u32,
   halo_off : u32,
   n_halo : u32,
 };
-@group(0) @binding(0) var<storage, read_write> act8_0 : array<u32>;
-@group(0) @binding(1) var<storage, read_write> act8_1 : array<u32>;
+@group(0) @binding(0) var<storage, read_write> act8_0 : array<${EXP.act16 ? 'vec4<f16>' : 'u32'}>;
+@group(0) @binding(1) var<storage, read_write> act8_1 : array<${EXP.act16 ? 'vec4<f16>' : 'u32'}>;
 @group(0) @binding(2) var<storage, read> y8_0 : array<u32>;
 @group(0) @binding(3) var<storage, read> y8_1 : array<u32>;
 @group(0) @binding(4) var<storage, read> mom_main : array<vec4<f32>>;
@@ -3195,7 +3198,7 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
       act(yv.z * st.x + st.y),
       act(yv.w * st.x + st.y)
     );
-    act8_0[a_base + c * ${X4_PAD}u] = pack4x8unorm((a * inv_qs + vec4<f32>(${qConst.zeroBin.toFixed(1)})) * (1.0 / 255.0));
+    act8_0[a_base + c * ${X4_PAD}u] = ${EXP.act16 ? 'vec4<f16>(a * inv_qs * (1.0 / 256.0))' : EXP.asym ? 'pack4x8unorm((a * select(vec4<f32>(inv_qs), vec4<f32>(7.0 / 0.1705), a < vec4<f32>(0.0)) + vec4<f32>(7.0)) * (1.0 / 255.0))' : `pack4x8unorm((a * inv_qs + vec4<f32>(${qConst.zeroBin.toFixed(1)})) * (1.0 / 255.0))`};
   }
   ${splitHalves ? `
   for (var c : u32 = 0u; c < ${csHalf}u; c = c + 1u) {
@@ -3210,7 +3213,7 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
       act(yv.z * st.x + st.y),
       act(yv.w * st.x + st.y)
     );
-    act8_1[a_base + c * ${X4_PAD}u] = pack4x8unorm((a * inv_qs + vec4<f32>(${qConst.zeroBin.toFixed(1)})) * (1.0 / 255.0));
+    act8_1[a_base + c * ${X4_PAD}u] = ${EXP.act16 ? 'vec4<f16>(a * inv_qs * (1.0 / 256.0))' : EXP.asym ? 'pack4x8unorm((a * select(vec4<f32>(inv_qs), vec4<f32>(7.0 / 0.1705), a < vec4<f32>(0.0)) + vec4<f32>(7.0)) * (1.0 / 255.0))' : `pack4x8unorm((a * inv_qs + vec4<f32>(${qConst.zeroBin.toFixed(1)})) * (1.0 / 255.0))`};
   }` : ''}
 }
 
@@ -3238,7 +3241,7 @@ fn norm_halo_fill(@builtin(local_invocation_id) lid : vec3<u32>,
       act(yv.z * st.x + st.y),
       act(yv.w * st.x + st.y)
     );
-    act8_0[a_base + c * ${X4_PAD}u] = pack4x8unorm((a * inv_qs + vec4<f32>(${qConst.zeroBin.toFixed(1)})) * (1.0 / 255.0));
+    act8_0[a_base + c * ${X4_PAD}u] = ${EXP.act16 ? 'vec4<f16>(a * inv_qs * (1.0 / 256.0))' : EXP.asym ? 'pack4x8unorm((a * select(vec4<f32>(inv_qs), vec4<f32>(7.0 / 0.1705), a < vec4<f32>(0.0)) + vec4<f32>(7.0)) * (1.0 / 255.0))' : `pack4x8unorm((a * inv_qs + vec4<f32>(${qConst.zeroBin.toFixed(1)})) * (1.0 / 255.0))`};
   }
   ${splitHalves ? `
   for (var c : u32 = 0u; c < ${csHalf}u; c = c + 1u) {
@@ -3253,7 +3256,7 @@ fn norm_halo_fill(@builtin(local_invocation_id) lid : vec3<u32>,
       act(yv.z * st.x + st.y),
       act(yv.w * st.x + st.y)
     );
-    act8_1[a_base + c * ${X4_PAD}u] = pack4x8unorm((a * inv_qs + vec4<f32>(${qConst.zeroBin.toFixed(1)})) * (1.0 / 255.0));
+    act8_1[a_base + c * ${X4_PAD}u] = ${EXP.act16 ? 'vec4<f16>(a * inv_qs * (1.0 / 256.0))' : EXP.asym ? 'pack4x8unorm((a * select(vec4<f32>(inv_qs), vec4<f32>(7.0 / 0.1705), a < vec4<f32>(0.0)) + vec4<f32>(7.0)) * (1.0 / 255.0))' : `pack4x8unorm((a * inv_qs + vec4<f32>(${qConst.zeroBin.toFixed(1)})) * (1.0 / 255.0))`};
   }` : ''}
 }`;
 
@@ -3276,7 +3279,15 @@ fn norm_halo_fill(@builtin(local_invocation_id) lid : vec3<u32>,
           let ${vName} = unpack4x8unorm(${uExpr}) - vec4<f32>(${qConst.uZeroFloat});`;
     };
 
-    const emitLoads = (arrName) => `
+    const emitLoads = (arrName) => EXP.act16 ? `
+          let uL = ${arrName}[base - off0];
+          let uN = ${arrName}[base - off1];
+          let uP = ${arrName}[base + off1];
+          let uR = ${arrName}[base + off0];
+          let r1 = sh_r == 8u;
+          let vn = select(vec4<f16>(uL.yzw, uN.x), vec4<f16>(uL.w, uN.xyz), r1).xzyw;
+          let vc = ${arrName}[base].xzyw;
+          let vp = select(vec4<f16>(uP.w, uR.xyz), vec4<f16>(uP.yzw, uR.x), r1).xzyw;` : `
           let uL = ${arrName}[base - off0];
           let uN = ${arrName}[base - off1];
           let uC = ${arrName}[base];
@@ -3284,9 +3295,18 @@ fn norm_halo_fill(@builtin(local_invocation_id) lid : vec3<u32>,
           let uR = ${arrName}[base + off0];
           let u_neg = (uL >> sh_l) | (uN << sh_r);
           let u_pos = (uP >> sh_r) | (uR << sh_l);` +
-      emitUnpack('vn', 'u_neg') +
-      emitUnpack('vc', 'uC') +
-      emitUnpack('vp', 'u_pos');
+      emitUnpack(EXP.asym ? 'vn_' : 'vn', 'u_neg') +
+      emitUnpack(EXP.asym ? 'vc_' : 'vc', 'uC') +
+      emitUnpack(EXP.asym ? 'vp_' : 'vp', 'u_pos') + (EXP.asym ? (() => {
+        const ch = arrName === 'act8_1' ? `(${csHalf}u + ic)` : 'ic';
+        return `
+          let rg = ${biasEffVec4Off}u + ${ch} / 4u;
+          let rw4 = w_eff_u[rg >> 1u];
+          let rn = select(u4_lo(rw4), u4_hi(rw4), (rg & 1u) == 1u)[${ch} & 3u];
+          let vn = vn_ * select(vec4<f16>(1.0h), vec4<f16>(rn), vn_ < vec4<f16>(0.0h));
+          let vc = vc_ * select(vec4<f16>(1.0h), vec4<f16>(rn), vc_ < vec4<f16>(0.0h));
+          let vp = vp_ * select(vec4<f16>(1.0h), vec4<f16>(rn), vp_ < vec4<f16>(0.0h));`;
+      })() : '');
 
     const emitFmas = (cStart, cEnd) => {
       const gStart = cStart / 4;
@@ -3519,8 +3539,8 @@ fn u4_hi(u : vec4<u32>) -> vec4<f16> {
 
     return `${f16Enable}${sgEnable}
 ${convParamsDecl}
-@group(0) @binding(0) var<storage, read> act8_0 : array<u32>;
-@group(0) @binding(1) var<storage, read> act8_1 : array<u32>;
+@group(0) @binding(0) var<storage, read> act8_0 : array<${EXP.act16 ? 'vec4<f16>' : 'u32'}>;
+@group(0) @binding(1) var<storage, read> act8_1 : array<${EXP.act16 ? 'vec4<f16>' : 'u32'}>;
 @group(0) @binding(2) var<storage, read_write> y8_0 : array<u32>;
 @group(0) @binding(3) var<storage, read_write> y8_1 : array<u32>;
 @group(0) @binding(4) var<storage, read_write> mom_main : array<vec4<f32>>;
@@ -5775,7 +5795,7 @@ async function setupNetInner(device, safetensorBytes, callbackUI, modelEntry = {
   const outBufBytes = probCfg ? nvox * 4 : nvox;
   const splitHalves = d.cs >= 16;
   const csHalf = splitHalves ? d.cs / 2 : d.cs;
-  const actBytes = DIM * DIM * csHalf * X4_PAD * 4;
+  const actBytes = DIM * DIM * csHalf * X4_PAD * 4 * (EXP.act16 ? 2 : 1);
   const y8Bytes = DIM * DIM * csHalf * X4_VALID * 4;
 
   const lim = device.limits || {};

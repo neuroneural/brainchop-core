@@ -27,6 +27,7 @@
 
 #include "chan_stride.h"
 #include "pve_constants.h"
+#include "turbo_cone.h"
 
 #define BC_TS2(x) #x
 #define BC_TS(x) BC_TS2(x)
@@ -119,9 +120,17 @@ BC_MSL_CONV("conv0", "device const half *in [[buffer(0)]]",
 "    for(uint o=0;o<CS4;o++) a[v][o]=fma(half4(wt[o]),sv,a[v][o]); }\n")
 /* Each lane owns adjacent columns of an 8x8 matrix (the export's layout).
    Fully unroll matrix-array indices: the compiler's default was 8x slower. */
+#if EXP_ACT16
+"kernel void conv(device const half2 *src [[buffer(0)]], device uchar4 *dst [[buffer(1)]],\n"
+#else
 "kernel void conv(device const uchar2 *src [[buffer(0)]], device uchar4 *dst [[buffer(1)]],\n"
+#endif
 " device float4 *mom [[buffer(2)]], device const half2 *w [[buffer(3)]],\n"
+#if EXP_ASYM
+" constant Layer &L [[buffer(4)]], device const uint *list [[buffer(6)]], device const float4 *stats [[buffer(8)]],\n"
+#else
 " constant Layer &L [[buffer(4)]], device const uint *list [[buffer(6)]],\n"
+#endif
 " uint g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],\n"
 " uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n"
 " uint row=simd_broadcast_first(list[L.list_off+g]);\n"
@@ -141,10 +150,21 @@ BC_MSL_CONV("conv0", "device const half *in [[buffer(0)]]",
 "     half2 h=w[((tap*CS+i+mr)*CS+o*8+mc)/2];\n"
 "     wt[o].thread_elements()[0]=h.x; wt[o].thread_elements()[1]=h.y;\n"
 "    }\n"
+#if EXP_ASYM
+"    half2 rn=half2(" "0.1705f/(ZP*ZP)" "/stats[i+mc].w, " "0.1705f/(ZP*ZP)" "/stats[i+mc+1].w);\n"
+#endif
 "    _Pragma(\"clang loop unroll(full)\") for(uint v=0;v<BLK/8;v++){\n"
 "     int sx=int(sg*BLK+v*8u+mr)+dx*d;\n"
+#if EXP_ACT16
+"     half2 h=src[((plane+uint(clamp(sx,0,255)))*CS+i+mc)/2]*half(uint(sx)<256u);\n"
+#else
 "     half2 u=fma(half2(src[((plane+uint(clamp(sx,0,255)))*CS+i+mc)/2]),0.0625h,-half(ZP/16.0f))*half(uint(sx)<256u);\n"
+#if EXP_ASYM
+"     half2 h=u*abs(u)*select(half2(1.0h),rn,u<0.0h);\n"
+#else
 "     half2 h=u*abs(u);\n"
+#endif
+#endif
 "     simdgroup_half8x8 a;\n"
 "     a.thread_elements()[0]=h.x; a.thread_elements()[1]=h.y;\n"
 "     _Pragma(\"clang loop unroll(full)\") for(uint o=0;o<CS/8;o++) simdgroup_multiply_accumulate(acc[v][o],a,wt[o],acc[v][o]);\n"
@@ -190,7 +210,11 @@ BC_MSL_CONV("conv0", "device const half *in [[buffer(0)]]",
 " if(AFFINE){ gamma=w[L.aff_off+c]; beta=w[L.bias_off+c]; }\n"
 " float scale=inv*gamma, shift=beta-mean*scale;\n"
 " float vmax=max(0.25f,max(gelu(r.z*scale+shift),gelu(r.w*scale+shift)));\n"
+#if EXP_ASYM
+" float qs=c<CHAN?vmax/(223.0f*223.0f):1.0f;\n"
+#else
 " float qs=c<CHAN?max(vmax/(223.0f*223.0f),0.1705f/(ZP*ZP)):1.0f;\n"
+#endif
 " stats[c]=float4(scale,shift,1.0f/qs,qs);\n"
 "}\n"
 /* Next layer's weights times its input channel's qs (x256 for the /16 decode). */
@@ -198,12 +222,28 @@ BC_MSL_CONV("conv0", "device const half *in [[buffer(0)]]",
 "  device half *weff [[buffer(2)]], constant Layer &L [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n"
 " if(i<27u*CS*CS) weff[i]=half(w[L.next_w_off+i]*stats[(i/CS)%CS].w*256.0f);\n"
 "}\n"
+#if EXP_ACT16
+"kernel void norm(device const uchar4 *y8 [[buffer(0)]], device const float4 *mom [[buffer(1)]],\n"
+"  device const float4 *stats [[buffer(2)]], constant Layer &L [[buffer(3)]], device half4 *act [[buffer(5)]],\n"
+"  device const uint *list [[buffer(6)]], uint t [[thread_position_in_grid]]) {\n"
+" uint i=list[L.list_off+t/ROW]*ROW+t%ROW, v=i/CS4, c0=(i%CS4)*4u; float4 q=float4(y8[i]), r;\n"
+" for(uint j=0;j<4;j++){ float4 st=stats[c0+j]; r[j]=gelu(pre(v,c0+j,q[j],mom)*st.x+st.y)*st.z*(1.0f/256.0f); }\n"
+" act[i]=half4(r);\n"
+"}\n"
+"kernel void fill(device half4 *act [[buffer(0)]], constant Layer &L [[buffer(3)]],\n"
+"  device const uint *list [[buffer(6)]], uint t [[thread_position_in_grid]]) {\n"
+" act[list[L.pure_off+t/ROW]*ROW+t%ROW]=act[L.rep*ROW+t%ROW];\n"
+"}\n"
+#else
 "kernel void norm(device uchar4 *act [[buffer(0)]], device const float4 *mom [[buffer(1)]],\n"
 "  device const float4 *stats [[buffer(2)]], constant Layer &L [[buffer(3)]],\n"
 "  device const uint *list [[buffer(6)]], uint t [[thread_position_in_grid]]) {\n"
 " uint i=list[L.list_off+t/ROW]*ROW+t%ROW, v=i/CS4, c0=(i%CS4)*4u; float4 q=float4(act[i]), r;\n"
 " for(uint j=0;j<4;j++){ float4 st=stats[c0+j];\n"
 "  float a=gelu(pre(v,c0+j,q[j],mom)*st.x+st.y)*st.z;\n"
+#if EXP_ASYM
+"  if(a<0.0f) a*=st.w/(0.1705f/(ZP*ZP));\n"
+#endif
 "  r[j]=clamp(rint(sign(a)*sqrt(abs(a))+ZP),0.0f,255.0f); }\n"
 " act[i]=uchar4(r);\n"
 "}\n"
@@ -211,6 +251,7 @@ BC_MSL_CONV("conv0", "device const half *in [[buffer(0)]]",
 "  device const uint *list [[buffer(6)]], uint t [[thread_position_in_grid]]) {\n"
 " act[list[L.pure_off+t/ROW]*ROW+t%ROW]=act[L.rep*ROW+t%ROW];\n"
 "}\n"
+#endif
 "kernel void fill_labels(device uchar *labels [[buffer(5)]], constant Layer &L [[buffer(3)]],\n"
 "  device const uint *list [[buffer(6)]], uint t [[thread_position_in_grid]]) {\n"
 " labels[list[L.pure_off+t/256u]*256u+t%256u]=labels[L.rep*256u+t%256u];\n"
@@ -301,7 +342,6 @@ typedef struct {
 	uint32_t w_off, aff_off, bias_off, next_w_off, list_off, count, pure_off, npure, rep, cls_off;
 } bc_turbo_layer;
 
-#include "turbo_cone.h"
 
 static int run_turbo(id<MTLDevice> metal, const unsigned char *conformed, float *result,
 		const float *weights, float *tissue_planes, int *priors_prepared) {
@@ -358,8 +398,13 @@ static int run_turbo(id<MTLDevice> metal, const unsigned char *conformed, float 
 	id<MTLBuffer> lbuf=[metal newBufferWithBytes:plan.list length:plan.n*sizeof(uint32_t) options:shared];
 	id<MTLBuffer> rwbuf=[metal newBufferWithBytes:plan.weight length:plan.n*sizeof(float) options:shared];
 	free(input); free(packed);
+#if EXP_ACT16
+	id<MTLBuffer> a16=[metal newBufferWithLength:BC_NVOX*CS*2 options:priv];
+	id<MTLBuffer> act[2]={[metal newBufferWithLength:BC_NVOX*CS options:priv],a16};
+#else
 	id<MTLBuffer> act[2]={[metal newBufferWithLength:BC_NVOX*CS options:priv],
 		[metal newBufferWithLength:BC_NVOX*CS options:priv]};
+#endif
 	id<MTLBuffer> mom=[metal newBufferWithLength:BC_NVOX/BC_MT_BLK*CS*16 options:priv];
 	id<MTLBuffer> stats=[metal newBufferWithLength:CS*16 options:priv];
 	id<MTLBuffer> weff=[metal newBufferWithLength:27*CS*CS*2 options:priv];
@@ -402,13 +447,22 @@ static int run_turbo(id<MTLDevice> metal, const unsigned char *conformed, float 
 		bc_turbo_layer layer={dilation[l],off[l].kernel_off,off[l].affine_off,off[l].bias_off,
 			l+1<NL?off[l+1].kernel_off:0,t->list_off,t->count,t->pure_off,t->npure,t->rep,plan.cls_off},
 			*p=&layer;
+#if EXP_ACT16
+		id<MTLBuffer> dst=act[0];
+		stage(l?K_CONV:K_CONV0);
+		[e setBuffer:l?a16:in offset:0 atIndex:0];
+#else
 		id<MTLBuffer> dst=act[l&1];
 		stage(l?K_CONV:K_CONV0);
 		[e setBuffer:l?act[(l+1)&1]:in offset:0 atIndex:0];
+#endif
 		[e setBuffer:dst offset:0 atIndex:1];
 		[e setBuffer:mom offset:0 atIndex:2];
 		[e setBuffer:l?weff:wbuf offset:0 atIndex:3];
 		[e setBytes:p length:sizeof *p atIndex:4];
+#if EXP_ASYM
+		[e setBuffer:stats offset:0 atIndex:8];
+#endif
 		[e dispatchThreadgroups:MTLSizeMake(t->count,1,1) threadsPerThreadgroup:row];
 		[e memoryBarrierWithScope:MTLBarrierScopeBuffers];
 		stage(K_FINISH);
@@ -430,11 +484,18 @@ static int run_turbo(id<MTLDevice> metal, const unsigned char *conformed, float 
 			[e setBuffer:mom offset:0 atIndex:1];
 			[e setBuffer:stats offset:0 atIndex:2];
 			[e setBytes:p length:sizeof *p atIndex:3];
+#if EXP_ACT16
+			[e setBuffer:a16 offset:0 atIndex:5];
+#endif
 			[e dispatchThreadgroups:MTLSizeMake(t->count*rowq,1,1) threadsPerThreadgroup:g256];
 			if(t->npure) {
 				[e memoryBarrierWithScope:MTLBarrierScopeBuffers];
 				stage(K_FILL);
+#if EXP_ACT16
+				[e setBuffer:a16 offset:0 atIndex:0];
+#else
 				[e setBuffer:dst offset:0 atIndex:0];
+#endif
 				[e setBytes:p length:sizeof *p atIndex:3];
 				[e dispatchThreadgroups:MTLSizeMake(t->npure*rowq,1,1) threadsPerThreadgroup:g256];
 			}

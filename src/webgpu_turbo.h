@@ -15,6 +15,42 @@
 #ifndef BRAINCHOPC_WEBGPU_TURBO_H
 #define BRAINCHOPC_WEBGPU_TURBO_H
 
+#include "turbo_cone.h"
+
+#if EXP_ACT16
+#define EXP_SRC "@group(0) @binding(0) var<storage, read> src : array<vec4<f16>>;\n" \
+  "@group(0) @binding(13) var<storage, read> src8 : array<u32>;\n" \
+  "@group(0) @binding(14) var<storage, read_write> a16 : array<vec4<f16>>;\n"
+#define EXP_LOAD "        let s0 = src[p0 * CS4 + i4] * f16(m0); let s1 = src[p1 * CS4 + i4] * f16(m1);\n"
+#define EXP_STORE "    r[j] = gelu((q[j] * m.w + m.z) * st.x + st.y) * st.z * (1.0 / 256.0);\n  }\n  a16[i] = vec4<f16>(r);\n"
+#define EXP_FILL "a16[list[tp.pure_off + ri] * ROW + gid.x] = a16[tp.rep * ROW + gid.x];"
+#define EXP_CLS "src8"
+#else
+#define EXP_SRC "@group(0) @binding(0) var<storage, read> src : array<u32>;\n"
+#define EXP_FILL "dst[list[tp.pure_off + ri] * ROW + gid.x] = dst[tp.rep * ROW + gid.x];"
+#define EXP_CLS "src"
+#if EXP_ASYM
+#define EXP_NEG "(0.1705 / (ZP * ZP))"
+#define EXP_LOAD \
+  "        let u0 = vec4<f16>((unpack4x8unorm(src[p0 * CS4 + i4]) * 15.9375 - 2.0) * m0);\n" \
+  "        let u1 = vec4<f16>((unpack4x8unorm(src[p1 * CS4 + i4]) * 15.9375 - 2.0) * m1);\n" \
+  "        let rn = vec4<f16>(weff[27u * CS * CS4 + i4]);\n" \
+  "        let s0 = u0 * abs(u0) * select(vec4<f16>(1.0h), rn, u0 < vec4<f16>(0.0h));\n" \
+  "        let s1 = u1 * abs(u1) * select(vec4<f16>(1.0h), rn, u1 < vec4<f16>(0.0h));\n"
+#define EXP_STORE \
+  "    var a = gelu((q[j] * m.w + m.z) * st.x + st.y); a = a * select(st.z, 1.0 / " EXP_NEG ", a < 0.0);\n" \
+  "    r[j] = clamp(round(sign(a) * sqrt(abs(a)) + ZP), 0.0, 255.0);\n  }\n  dst[i] = pack4x8unorm(r * (1.0 / 255.0));\n"
+#else
+#define EXP_LOAD \
+  "        let u0 = vec4<f16>((unpack4x8unorm(src[p0 * CS4 + i4]) * 15.9375 - 2.0) * m0);\n" \
+  "        let u1 = vec4<f16>((unpack4x8unorm(src[p1 * CS4 + i4]) * 15.9375 - 2.0) * m1);\n" \
+  "        let s0 = u0 * abs(u0); let s1 = u1 * abs(u1);\n"
+#define EXP_STORE \
+  "    let a = gelu((q[j] * m.w + m.z) * st.x + st.y) * st.z;\n" \
+  "    r[j] = clamp(round(sign(a) * sqrt(abs(a)) + ZP), 0.0, 255.0);\n  }\n  dst[i] = pack4x8unorm(r * (1.0 / 255.0));\n"
+#endif
+#endif
+
 /* Accumulators a<voxel><quad>: named, not an array (see webgpu_kernels.h). */
 #define BC_TB_DECL(n, b) "  var a0" n " = vec4<f16>(0.0h); var a1" n " = vec4<f16>(0.0h);\n"
 #define BC_TB_FMA(n, b, c) \
@@ -85,7 +121,7 @@ BC_WGSL_GELU
 "  next_w_off : u32, cls_off : u32, cls_bias_off : u32, list_off : u32,\n"
 "  count : u32, pure_off : u32, npure : u32, rep : u32, rows_off : u32, nrows : u32 };\n"
 "const ROW : u32 = 256u * CS4;\n"
-"@group(0) @binding(0) var<storage, read> src : array<u32>;\n"
+EXP_SRC
 "@group(0) @binding(1) var<storage, read_write> dst : array<u32>;\n"
 "@group(0) @binding(2) var<storage, read_write> mom : array<vec4<f32>>;\n"
 "@group(0) @binding(3) var<storage, read> weff : array<vec4<f16>>;\n"
@@ -110,9 +146,7 @@ BC_TB_CONV_TAIL
 BC_TB_CONV_HEAD("conv")
 "      for (var i4 = 0u; i4 < CS4; i4++) {\n"
 /* code q decodes to (q/16 - 2)^2 signed; unpack gives q/255. */
-"        let u0 = vec4<f16>((unpack4x8unorm(src[p0 * CS4 + i4]) * 15.9375 - 2.0) * m0);\n"
-"        let u1 = vec4<f16>((unpack4x8unorm(src[p1 * CS4 + i4]) * 15.9375 - 2.0) * m1);\n"
-"        let s0 = u0 * abs(u0); let s1 = u1 * abs(u1);\n"
+EXP_LOAD
 "        let wq = (tap * CS + i4 * 4u) * CS4;\n"
 BC_WG_ACC_N(BC_TB_FMAJ)
 "      }\n"
@@ -141,7 +175,11 @@ BC_TB_CONV_TAIL
 "  let scale = inv * gamma; let shift = beta - mean * scale;\n"
 "  let vmax = max(0.25, max(gelu(t.z * scale + shift), gelu(t.w * scale + shift)));\n"
 "  var qs = 1.0;\n"
+#if EXP_ASYM
+"  if (c < CHAN) { qs = vmax / (223.0 * 223.0); }\n"
+#else
 "  if (c < CHAN) { qs = max(vmax / (223.0 * 223.0), 0.1705 / (ZP * ZP)); }\n"
+#endif
 "  stats[c] = vec4<f32>(scale, shift, 1.0 / qs, qs);\n"
 "}\n"
 /* Next layer's weights times its input channel's qs (x256 for the /16 decode). */
@@ -149,6 +187,9 @@ BC_TB_CONV_TAIL
 "fn prep(@builtin(global_invocation_id) gid : vec3<u32>) {\n"
 "  let i = gid.x;\n"
 "  if (i < 27u * CS * CS) { weffw[i] = f16(f32(wts[tp.next_w_off + i]) * stats[(i / CS) % CS].w * 256.0); }\n"
+#if EXP_ASYM
+"  else if (i < 27u * CS * CS + CS) { weffw[i] = f16(" EXP_NEG " / stats[i - 27u * CS * CS].w); }\n"
+#endif
 "}\n"
 "@compute @workgroup_size(64, 1, 1)\n"
 "fn norm(@builtin(global_invocation_id) gid : vec3<u32>) {\n"
@@ -160,15 +201,12 @@ BC_TB_CONV_TAIL
 "  var r = vec4<f32>(0.0);\n"
 "  for (var j = 0u; j < 4u; j++) {\n"
 "    let m = mom[(c0 + j) * NBLK + blk]; let st = stats[c0 + j];\n"
-"    let a = gelu((q[j] * m.w + m.z) * st.x + st.y) * st.z;\n"
-"    r[j] = clamp(round(sign(a) * sqrt(abs(a)) + ZP), 0.0, 255.0);\n"
-"  }\n"
-"  dst[i] = pack4x8unorm(r * (1.0 / 255.0));\n"
+EXP_STORE
 "}\n"
 "@compute @workgroup_size(64, 1, 1)\n"
 "fn fill(@builtin(global_invocation_id) gid : vec3<u32>) {\n"
 "  let ri = gid.z * 256u + gid.y;\n"
-"  if (ri < tp.npure) { dst[list[tp.pure_off + ri] * ROW + gid.x] = dst[tp.rep * ROW + gid.x]; }\n"
+"  if (ri < tp.npure) { " EXP_FILL " }\n"
 "}\n"
 "@compute @workgroup_size(64, 1, 1)\n"
 "fn fill_labels(@builtin(global_invocation_id) gid : vec3<u32>) {\n"
@@ -182,7 +220,7 @@ BC_TB_CONV_TAIL
 "  if (ri >= tp.nrows) { return; }\n"
 "  let v = list[tp.rows_off + ri] * 256u + gid.x; let blk = v / BLK;\n"
 "  var a : array<f32, CS>;\n"
-"  for (var o = 0u; o < CS4; o++) { let q = unpack4x8unorm(src[v * CS4 + o]);\n"
+"  for (var o = 0u; o < CS4; o++) { let q = unpack4x8unorm(" EXP_CLS "[v * CS4 + o]);\n"
 "    for (var j = 0u; j < 4u; j++) { let c = o * 4u + j; let m = mom[c * NBLK + blk]; let st = stats[c];\n"
 "      a[c] = gelu((q[j] * m.w + m.z) * st.x + st.y); } }\n"
 "  var best = 0u; var bv = -3.0e38;\n"
@@ -200,8 +238,6 @@ typedef struct {
 	uint32_t w_off, aff_off, bias_off, next_w_off, cls_off, cls_bias_off, list_off,
 		count, pure_off, npure, rep, rows_off, nrows;
 } bc_turbo_params;
-
-#include "turbo_cone.h"
 
 /* A bind group for one auto-layout pipeline: `n` (binding, buffer) pairs. */
 static WGPUBindGroup turbo_group(WGPUDevice device, WGPUComputePipeline pipe,
@@ -274,14 +310,14 @@ static int webgpu_turbo(WGPUDevice device, WGPUQueue queue, const unsigned char 
 	const WGPUBufferUsage st = WGPUBufferUsage_Storage;
 	input_buf = make_buffer(device, BC_NVOX * sizeof(bc_store), st | WGPUBufferUsage_CopyDst);
 	act_a = make_buffer(device, act_bytes, st);
-	act_b = make_buffer(device, act_bytes, st);
+	act_b = make_buffer(device, act_bytes * (1 + EXP_ACT16), st);
 	/* Whole vec4s (pad_to 4 above): wts is also bound as vec4<f16>. */
 	const size_t weight_bytes = ((weight_count + 3) & ~(size_t)3) * sizeof(bc_store);
 	weight_buf = make_buffer(device, weight_bytes, st | WGPUBufferUsage_CopyDst);
 	param_buf = make_buffer(device, sizeof(bc_turbo_params), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
 	mom_buf = make_buffer(device, mom_bytes, st);
 	stats_buf = make_buffer(device, BC_CS * 16, st);
-	weff_buf = make_buffer(device, 27 * BC_CS * BC_CS * sizeof(uint16_t), st);
+	weff_buf = make_buffer(device, (27 * BC_CS * BC_CS + BC_CS) * sizeof(uint16_t), st);
 	label_buf = make_buffer(device, BC_NVOX * sizeof(uint32_t), st | WGPUBufferUsage_CopySrc);
 	readback = make_buffer(device, BC_NVOX * sizeof(uint32_t), WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
 	list_buf = make_buffer(device, plan.n * sizeof(uint32_t), st | WGPUBufferUsage_CopyDst);
@@ -312,17 +348,53 @@ static int webgpu_turbo(WGPUDevice device, WGPUQueue queue, const unsigned char 
 		WGPUBuffer cb[] = { act_b, mom_buf, param_buf, weight_buf, stats_buf, label_buf, list_buf };
 		WGPUBuffer fa[] = { act_a, param_buf, list_buf }, fb[] = { act_b, param_buf, list_buf };
 		WGPUBuffer fl[] = { param_buf, label_buf, list_buf };
+#if EXP_ACT16
+		static const uint32_t b_norm16[] = { 1, 2, 4, 6, 11, 14 }, b_fill16[] = { 4, 11, 14 },
+			b_cls16[] = { 2, 4, 5, 6, 9, 11, 13 };
+		WGPUBuffer n16[] = { act_a, mom_buf, param_buf, stats_buf, list_buf, act_b };
+		WGPUBuffer f16[] = { param_buf, list_buf, act_b };
+		WGPUBuffer c16[] = { mom_buf, param_buf, weight_buf, stats_buf, label_buf, list_buf, act_a };
+		(void)b_norm; (void)b_fill; (void)b_cls; (void)na; (void)nb; (void)ca; (void)cb; (void)fa; (void)fb; (void)ab;
+#endif
 		group[G_CONV0] = turbo_group(device, pipe[P_CONV0], 6, b_conv0, conv0);
+#if EXP_ACT16
+		group[G_CONV_AB] = turbo_group(device, pipe[P_CONV], 6, b_conv, ba);
+#else
 		group[G_CONV_AB] = turbo_group(device, pipe[P_CONV], 6, b_conv, ab);
+#endif
 		group[G_CONV_BA] = turbo_group(device, pipe[P_CONV], 6, b_conv, ba);
 		group[G_FINISH] = turbo_group(device, pipe[P_FINISH], 6, b_finish, fin);
 		group[G_PREP] = turbo_group(device, pipe[P_PREP], 4, b_prep, prep);
+#if EXP_ACT16
+		group[G_NORM_A] = turbo_group(device, pipe[P_NORM], 6, b_norm16, n16);
+#else
 		group[G_NORM_A] = turbo_group(device, pipe[P_NORM], 5, b_norm, na);
+#endif
+#if EXP_ACT16
+		group[G_NORM_B] = turbo_group(device, pipe[P_NORM], 6, b_norm16, n16);
+#else
 		group[G_NORM_B] = turbo_group(device, pipe[P_NORM], 5, b_norm, nb);
+#endif
+#if EXP_ACT16
+		group[G_CLS_A] = turbo_group(device, pipe[P_CLASSIFY], 7, b_cls16, c16);
+#else
 		group[G_CLS_A] = turbo_group(device, pipe[P_CLASSIFY], 7, b_cls, ca);
+#endif
+#if EXP_ACT16
+		group[G_CLS_B] = turbo_group(device, pipe[P_CLASSIFY], 7, b_cls16, c16);
+#else
 		group[G_CLS_B] = turbo_group(device, pipe[P_CLASSIFY], 7, b_cls, cb);
+#endif
+#if EXP_ACT16
+		group[G_FILL_A] = turbo_group(device, pipe[P_FILL], 3, b_fill16, f16);
+#else
 		group[G_FILL_A] = turbo_group(device, pipe[P_FILL], 3, b_fill, fa);
+#endif
+#if EXP_ACT16
+		group[G_FILL_B] = turbo_group(device, pipe[P_FILL], 3, b_fill16, f16);
+#else
 		group[G_FILL_B] = turbo_group(device, pipe[P_FILL], 3, b_fill, fb);
+#endif
 		group[G_FILL_LABELS] = turbo_group(device, pipe[P_FILL_LABELS], 3, b_fill_labels, fl);
 		for (int g = 0; g < G_N; g++)
 			if (!group[g]) { printfx("webgpu: turbo bind group %d failed\n", g); goto cleanup; }
@@ -332,7 +404,7 @@ static int webgpu_turbo(WGPUDevice device, WGPUQueue queue, const unsigned char 
 	/* Layer l writes act_a when l is even. Params change per layer, so each
 	   layer is its own submission (the queue write orders against it). */
 	for (int l = 0; l < BC_MODEL_NHIDDEN; l++) {
-		const int last = l + 1 == BC_MODEL_NHIDDEN, even = !(l & 1);
+		const int last = l + 1 == BC_MODEL_NHIDDEN, even = EXP_ACT16 || !(l & 1);
 		const bc_tc_layer *t = &plan.layer[l];
 		bc_turbo_params p = { brainchop_model_dilation[l], offsets[l].kernel_off,
 			offsets[l].affine_off, offsets[l].bias_off, last ? 0 : offsets[l + 1].kernel_off,
@@ -350,7 +422,7 @@ static int webgpu_turbo(WGPUDevice device, WGPUQueue queue, const unsigned char 
 			BC_TB_ZN(t->count));
 		BC_TB_RUN(P_FINISH, G_FINISH, BC_CS, 1, 1);
 		if (!last) {
-			BC_TB_RUN(P_PREP, G_PREP, (27 * BC_CS * BC_CS + 63) / 64, 1, 1);
+			BC_TB_RUN(P_PREP, G_PREP, (27 * BC_CS * BC_CS + BC_CS + 63) / 64, 1, 1);
 			BC_TB_RUN(P_NORM, even ? G_NORM_A : G_NORM_B, BC_CS, 256, BC_TB_ZN(t->count));
 			if (t->npure)
 				BC_TB_RUN(P_FILL, even ? G_FILL_A : G_FILL_B, BC_CS, 256, BC_TB_ZN(t->npure));

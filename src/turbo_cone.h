@@ -26,6 +26,24 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* EXPERIMENTS, default off. NOCONE keeps the exact PURE skip; LAT4 samples 4096
+   exterior rows. ACT16 (fp16 activations) and ASYM (separate negative scale)
+   are Metal and WebGPU labels only; do not combine them. */
+#ifndef EXP_NOCONE
+#define EXP_NOCONE 0
+#endif
+#ifndef EXP_LAT4
+#define EXP_LAT4 0
+#endif
+#ifndef EXP_ACT16
+#define EXP_ACT16 0
+#endif
+#ifndef EXP_ASYM
+#define EXP_ASYM 0
+#endif
+#if EXP_ACT16 && EXP_ASYM
+#error "EXP_ACT16 and EXP_ASYM are mutually exclusive"
+#endif
 #ifndef BC_TURBO_CONE
 #define BC_TURBO_CONE 1
 #endif
@@ -145,6 +163,8 @@ static int bc_tc_make_ex(const unsigned char *conformed, const int *dilation,
 			}
 			/* 1024 rows, one per 8x8 cell, jittered (V4: a Korobov lattice of
 			   256-512 four-row strips). */
+			if (EXP_LAT4) { for (int i = 0; i < 64; i++) for (int j = 0; j < 64; j++)
+				lat[(4 * i + ((3 * i + 5 * j) & 3)) * 256 + 4 * j + ((5 * i + 3 * j) & 3)] = 1; } else
 			for (int i = 0; i < 32; i++) for (int j = 0; j < 32; j++)
 				lat[(8 * i + ((3 * i + 5 * j) & 7)) * 256 + 8 * j + ((5 * i + 3 * j) & 7)] = 1;
 			/* V4's thresholds: cone only if it skips >3.6% of labels, per layer
@@ -222,7 +242,7 @@ static int bc_tc_make_ex(const unsigned char *conformed, const int *dilation,
 }
 
 static inline int bc_tc_make(const unsigned char *conformed, const int *dilation, bc_tc_plan *p) {
-	return bc_tc_make_ex(conformed, dilation, p, 1);
+	return bc_tc_make_ex(conformed, dilation, p, !EXP_NOCONE);
 }
 
 #endif

@@ -84,6 +84,10 @@ static int bc_webgl2_prepare_priors(const GLuint activation[BC_PLANES], GLuint w
             glFramebufferTextureLayer(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,texture[stage%2],0,z);
             if(glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)goto done;
             glUniform1i(uz,z);glDrawArrays(GL_TRIANGLES,0,3);
+            if(((z+1)%64)==0) {
+                gl_sync(fbo,GL_FLOAT);
+                if(gl_failed("tissue pace sync"))goto done;
+            }
         }
         if(gl_failed("tissue draw"))goto done;
     }

@@ -1,5 +1,6 @@
 import { BrainchopError } from './error.js'
 import { canonicalModelName } from './device.js'
+import { hasWebgl2ContextLossLog } from './webgl2-errors.js'
 import type { ModelName } from './types.js'
 import { MODULES, type WasmBackend } from './modules.js'
 
@@ -294,13 +295,16 @@ export async function run(request: RunRequest): Promise<RunResult> {
    * An independent context-loss detector, which is the whole point of it.
    *
    * The C side's only notice is glGetError, which reports
-   * GL_CONTEXT_LOST_WEBGL exactly once -- so any drain anywhere can consume it
-   * and leave the module reporting success over a volume it never wrote.
-   * isContextLost() queries the object's own state and cannot be swallowed by
-   * anything. Checked BEFORE the exit status so a lost context is named as
-   * such rather than as a generic failure.
+   * GL_CONTEXT_LOST_WEBGL (0x9242) or GL_CONTEXT_LOST (0x0507 on Linux/Mesa)
+   * exactly once -- so any drain anywhere can consume it and leave the module
+   * reporting success over a volume it never wrote. isContextLost() queries
+   * the object's own state and cannot be swallowed by anything, while the log
+   * check also catches Firefox returning 0x0507 synchronously from glReadPixels
+   * before its async contextlost event flips isContextLost(). Checked BEFORE
+   * the exit status so a lost context is named as such rather than as a
+   * generic failure.
    */
-  if (request.backend === 'webgl2' && request.glContext?.isContextLost())
+  if (request.backend === 'webgl2' && (request.glContext?.isContextLost() || hasWebgl2ContextLossLog(log)))
     throw new BrainchopError('inference-failed',
       `the WebGL2 context was lost while running ${request.model}; the GPU or ` +
       'its driver reset. Any output from this run is meaningless.', log)

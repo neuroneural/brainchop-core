@@ -17,10 +17,15 @@ import {
 } from '../src/webgpu/weights.js'
 import { DESCRIPTORS } from '../src/webgpu/descriptors.js'
 import {
+  detectV4Platform,
   resolveV4ExecutionPlan,
   executeWithWebGpuSafeModeRetry,
   clearV4ProfileCache,
 } from '../src/webgpu/gpu-compatibility.js'
+import {
+  hasWebgl2ContextLossLog,
+  isWebgl2RuntimeFailure,
+} from '../src/webgl2-errors.ts'
 import {
   readNifti1,
   writeNifti1,
@@ -1110,4 +1115,63 @@ test('streaming 2x2x2 trilinear label reslicing eliminates oblique Moire spikes 
   })
   assert.equal(resEmpty.hdrPatch.cal_max, 77)
   assert.ok(resEmpty.img.every((v) => v === 77), 'non-zero labelLut[0] must fill skipped background voxels')
+})
+
+test('WebGL2 context-loss log detection covers Linux/Mesa 0x0507 and WebGL 0x9242', () => {
+  assert.equal(hasWebgl2ContextLossLog(undefined), false)
+  assert.equal(hasWebgl2ContextLossLog(['brainchop :: [1/1] /in.nii', 'brainchop-core: v1.1.4, using webgl2 backend']), false)
+  assert.equal(hasWebgl2ContextLossLog([
+    'brainchop :: [1/1] /in.nii',
+    'brainchop-core: v1.1.4, using webgl2 backend',
+    'webgl2: label readback failed (GL error 0x0507)',
+  ]), true)
+  assert.equal(hasWebgl2ContextLossLog(['webgl2: layer draw failed (GL error 0x9242)']), true)
+  assert.equal(hasWebgl2ContextLossLog([
+    'webgl2: the GL context was lost during conv pace sync; the device or its driver reset.',
+  ]), true)
+})
+
+test('isWebgl2RuntimeFailure distinguishes GPU/driver failures from bad or empty inputs', () => {
+  const err = (code, message, log) => ({ code, message, log })
+
+  // True WebGL2 runtime failures (should trigger auto -> CPU fallback)
+  assert.equal(isWebgl2RuntimeFailure(err('inference-failed', 'the mindgrab module exited with status 1', [
+    'brainchop-core: v1.1.4, using webgl2 backend',
+    'webgl2: label readback failed (GL error 0x0507)',
+  ])), true)
+  assert.equal(isWebgl2RuntimeFailure(err('inference-failed', 'the WebGL2 context was lost while running mindgrab')), true)
+  assert.equal(isWebgl2RuntimeFailure(err('inference-failed', 'the mindgrab module exited with status 1', [
+    'webgl2: activation texture allocation failed (GL error 0x0505)',
+  ])), true)
+  assert.equal(isWebgl2RuntimeFailure(err('inference-failed', 'the mindgrab module exited with status 1', [
+    'webgl2: GPU too slow for WebGL2 inference (6200 ms for 8/128 draws of layer 1, ~99 s/layer; likely software rasteriser)',
+  ])), true)
+  assert.equal(isWebgl2RuntimeFailure(err('initialization-failed', 'timed out loading module')), true)
+  assert.equal(isWebgl2RuntimeFailure(new Error('unexpected wasm trap')), true)
+
+  // Non-WebGL2 failures (must NOT trigger CPU fallback)
+  assert.equal(isWebgl2RuntimeFailure(err('bad-input', 'the input is empty')), false)
+  assert.equal(isWebgl2RuntimeFailure(err('unsupported-option', 'mask not supported')), false)
+  assert.equal(isWebgl2RuntimeFailure(err('inference-failed', 'the mindgrab module exited with status 1', [
+    'brainchop :: [1/1] /in.nii',
+    'brainchop-core: v1.1.4, using webgl2 backend',
+    'brainchop: found no brain in input volume',
+  ])), false)
+  assert.equal(isWebgl2RuntimeFailure(err('inference-failed', 'the mindmap module exited with status 1', [
+    'brainchop: failed to load /in.nii: invalid NIfTI header',
+  ])), false)
+})
+
+test('detectV4Platform treats Firefox Fingerprinting Protection "or similar" GPU strings as masked', () => {
+  const mkDevice = (glRenderer) => ({
+    __glRenderer: glRenderer,
+    adapterInfo: { vendor: '', architecture: '', device: '', description: '' },
+    limits: {},
+    features: new Set(),
+  })
+  const envLinux = { navigator: { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0', platform: 'Linux x86_64' }, skipGlProbe: true }
+  assert.equal(detectV4Platform(mkDevice('Intel(R) HD Graphics 400, or similar'), envLinux).isMaskedGpu, true)
+  assert.equal(detectV4Platform(mkDevice('GeForce GTX 980, or similar'), envLinux).isMaskedGpu, true)
+  assert.equal(detectV4Platform(mkDevice('Mesa Intel(R) UHD Graphics 620 (KBL GT2)'), envLinux).isMaskedGpu, false)
+  assert.equal(detectV4Platform(mkDevice('Mesa Intel(R) UHD Graphics 620 (KBL GT2)'), envLinux).isLinuxIntelGen9, true)
 })

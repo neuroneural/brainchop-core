@@ -228,6 +228,7 @@ export function detectV4Platform(device, env = null) {
   const isMaskedGpu = !isApple && (
     identityBlob === '' ||
     /^(?:brave|unknown|generic|webgl|webgpu|default|\s)+$/i.test(identityBlob) ||
+    /,\s*or similar\b/i.test(identityBlob) ||
     (!RECOGNIZED_GPU_RE.test(identityBlob) && !/^gen-\d/i.test(arch))
   );
 

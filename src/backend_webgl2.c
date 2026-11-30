@@ -73,7 +73,10 @@
 #define BC_UNIT_SQ    (BC_PLANES + 2)
 
 /*
- * WebGL's own error code, which GLES3/gl3.h does not declare.
+ * WebGL's own error code, which GLES3/gl3.h does not declare, plus OpenGL ES
+ * 3.2 / GL_KHR_robustness's GL_CONTEXT_LOST (0x0507). Firefox on Linux/Mesa
+ * surfaces 0x0507 directly through glGetError() when a kernel DRM hangcheck
+ * resets the GPU context.
  *
  * It is reported by glGetError EXACTLY ONCE and then never again until the
  * context is restored, so whoever consumes it owns the only notice there will
@@ -81,6 +84,33 @@
  */
 #ifndef GL_CONTEXT_LOST_WEBGL
 #define GL_CONTEXT_LOST_WEBGL 0x9242
+#endif
+#ifndef GL_CONTEXT_LOST
+#define GL_CONTEXT_LOST 0x0507
+#endif
+#define BC_IS_CONTEXT_LOST(e) \
+	((e) == GL_CONTEXT_LOST_WEBGL || (e) == GL_CONTEXT_LOST)
+
+/*
+ * Adaptive GPU pacing thresholds, matching WebGPU V4's ~150-200 ms chunking.
+ *
+ * Slow integrated GPUs (e.g. Intel UHD 620 on Linux i915 or macOS IntelKBL)
+ * take 2-5+ s per hidden layer and trip the OS GPU watchdog when all 25 layers
+ * (~30k draws) are queued without a sync until label readback. Layer 1
+ * calibrates burst duration; fast GPUs (<= BC_WGL_FAST_LAYER_MS) keep zero
+ * mid-layer syncs and only drain once per layer, while slow GPUs pace bursts
+ * to ~BC_WGL_PACE_MS. A 1/16-layer calibration burst above BC_WGL_SLOW_ABORT_MS
+ * indicates a masked software rasteriser (e.g. llvmpipe behind Firefox
+ * Fingerprinting Protection) and aborts early so auto can fall back to CPU.
+ */
+#ifndef BC_WGL_PACE_MS
+#define BC_WGL_PACE_MS 180.0
+#endif
+#ifndef BC_WGL_FAST_LAYER_MS
+#define BC_WGL_FAST_LAYER_MS 200.0
+#endif
+#ifndef BC_WGL_SLOW_ABORT_MS
+#define BC_WGL_SLOW_ABORT_MS 5000.0
 #endif
 
 _Static_assert(BC_CS % 4 == 0, "the channel stride must divide into RGBA texels");
@@ -236,36 +266,31 @@ static int gl_failed(const char *where) {
 		if (!count) first = e;
 		if (++count > 8) break;
 	}
-	if (first == GL_CONTEXT_LOST_WEBGL)
+	int lost = BC_IS_CONTEXT_LOST(first);
+	if (!lost) {
+		EMSCRIPTEN_WEBGL_CONTEXT_HANDLE ctx = emscripten_webgl_get_current_context();
+		if (ctx > 0 && emscripten_is_webgl_context_lost(ctx)) lost = 1;
+	}
+	if (lost)
 		printfx("webgl2: the GL context was lost during %s; the device or its "
 			"driver reset. No result can be trusted after this.\n", where);
 	else if (count)
 		printfx("webgl2: %s failed (GL error 0x%04x%s)\n", where,
 			(unsigned)first, count > 1 ? ", and more pending" : "");
-	return count != 0;
+	return lost || count != 0;
 }
 
 /*
- * A real GPU sync, for per-stage timing only.
+ * A real GPU sync, used for adaptive watchdog pacing and per-stage profiling.
  *
  * glFinish alone is NOT one here: measured, 256 draws "completed" in 0.1 ms,
  * which they cannot have. WebGL defers and emscripten's glFinish is just
  * another queued command. A one-pixel readback is a genuine round trip and
- * forces the queue to drain. Without it any timing in this file measures
- * nothing, which is worse than not measuring.
+ * forces the queue to drain.
  *
- * The whole-run number needs no help: it is taken after the label readback,
- * which is itself a full sync. Only the per-stage breakdown has to insert
- * these, and each one stalls the pipeline -- which is why they are compiled out
- * unless BC_WEBGL2_PROFILE asks for them.
- */
-/*
  * The read type must match the attachment: GL_FLOAT from the RGBA8 label
- * texture is GL_INVALID_OPERATION, not a lenient conversion. The first
- * profiling build failed exactly there, which is a small argument for running
- * the diagnostic builds rather than only shipping the default one.
+ * texture is GL_INVALID_OPERATION, not a lenient conversion.
  */
-#if BC_WEBGL2_PROFILE
 static void gl_sync(GLuint fbo, GLenum type) {
 	unsigned char bytes[4];
 	float pixel[4];
@@ -277,7 +302,6 @@ static void gl_sync(GLuint fbo, GLenum type) {
 	else
 		glReadPixels(0, 0, 1, 1, GL_RGBA, GL_FLOAT, pixel);
 }
-#endif
 
 static GLuint compile_shader(GLenum type, const char *source, const char *name) {
 	GLuint shader = glCreateShader(type);
@@ -753,7 +777,7 @@ static int webgl2_segment(const unsigned char *conformed, float *result,
 					if (e != GL_INVALID_FRAMEBUFFER_OPERATION) {
 						printfx("webgl2: %s while building the eight-attachment "
 							"framebuffers; refusing to continue\n",
-							e == GL_CONTEXT_LOST_WEBGL
+							BC_IS_CONTEXT_LOST(e)
 								? "the GL context was lost"
 								: "an unexpected GL error");
 						goto cleanup;
@@ -844,7 +868,7 @@ static int webgl2_segment(const unsigned char *conformed, float *result,
 			if (unexpected == GL_NO_ERROR) unexpected = e;
 		}
 		if (unexpected != GL_NO_ERROR) {
-			if (unexpected == GL_CONTEXT_LOST_WEBGL)
+			if (BC_IS_CONTEXT_LOST(unexpected))
 				printfx("webgl2: the GL context was lost during framebuffer "
 					"setup; refusing to continue\n");
 			else
@@ -1007,6 +1031,7 @@ static int webgl2_segment(const unsigned char *conformed, float *result,
 #define BC_STAGE_MARK(acc, fbo, type) ((void)0)
 #endif
 
+	int pace_slices = 0;
 	for (int layer = 0; layer < BC_MODEL_NHIDDEN; layer++) {
 #if BC_STAGE_CONV
 		GLuint conv;
@@ -1033,12 +1058,64 @@ static int webgl2_segment(const unsigned char *conformed, float *result,
 			(GLint)(offsets[layer].kernel_off / 4));
 		GLint u_z = glGetUniformLocation(conv, "uZ");
 		glViewport(0, 0, BC_DIM, BC_DIM);
-		for (int k = 0; k < BC_DIM / vox; k++) {
+		int n_draws = BC_DIM / vox;
+		int slice_sync = (layer == 0) ? 64
+			: (layer == 1) ? (n_draws >= 16 ? n_draws / 16 : 1)
+			: pace_slices;
+		int since_sync = 0;
+		int calib_checked = 0;
+		double t_conv1 = (layer == 1) ? emscripten_get_now() : 0.0;
+		double t_burst = t_conv1;
+		for (int k = 0; k < n_draws; k++) {
 			glBindFramebuffer(GL_FRAMEBUFFER,
 				vox == 2 ? vox2_fbo[k] : act_fbo[Q][k]);
 			glUniform1i(u_z, k * vox);
 			glDrawArrays(GL_TRIANGLES, 0, 3);
 			gl_calls += 3;
+			since_sync++;
+			if (slice_sync > 0 && since_sync >= slice_sync) {
+				/* Sync through the 4-attachment act_fbo for this slice rather
+				   than an 8-attachment vox2_fbo; it binds the exact texture
+				   layer just written, creating a true GPU read-after-write
+				   dependency while avoiding 8-MRT readback driver quirks. */
+				gl_sync(act_fbo[Q][k * vox], GL_FLOAT);
+				if (gl_failed("conv pace sync")) goto cleanup;
+				if (layer == 1 && !calib_checked) {
+					calib_checked = 1;
+					double burst_ms = emscripten_get_now() - t_burst;
+					if (BC_WGL_SLOW_ABORT_MS > 0.0 && burst_ms > BC_WGL_SLOW_ABORT_MS) {
+						double est_layer_ms =
+							burst_ms * ((double)n_draws / (double)since_sync);
+						printfx("webgl2: GPU too slow for WebGL2 inference (%.0f ms "
+							"for %d/%d draws of layer 1, ~%.0f s/layer; likely "
+							"software rasteriser)\n",
+							burst_ms, since_sync, n_draws, est_layer_ms / 1000.0);
+						goto cleanup;
+					}
+					if (burst_ms > BC_WGL_PACE_MS) {
+						int target = (int)((double)since_sync * (BC_WGL_PACE_MS / burst_ms));
+						if (target < 1) target = 1;
+						slice_sync = target;
+					}
+				}
+				t_burst = emscripten_get_now();
+				since_sync = 0;
+			}
+		}
+		if (since_sync > 0 && (layer == 1 || pace_slices > 0)) {
+			gl_sync(act_fbo[Q][(n_draws - 1) * vox], GL_FLOAT);
+			if (gl_failed("conv sync")) goto cleanup;
+		}
+		if (layer == 1) {
+			double conv1_ms = emscripten_get_now() - t_conv1;
+			if (conv1_ms > BC_WGL_FAST_LAYER_MS) {
+				int target = (int)((double)n_draws * (BC_WGL_PACE_MS / conv1_ms));
+				if (target < 1) target = 1;
+				if (target > n_draws / 2) target = n_draws / 2;
+				pace_slices = target;
+				printfx("webgl2: pacing GPU bursts every %d/%d draws "
+					"(layer 1 conv %.0f ms)\n", pace_slices, n_draws, conv1_ms);
+			}
 		}
 		BC_STAGE_MARK(t_conv, act_fbo[Q][0], GL_FLOAT);
 #endif
@@ -1143,6 +1220,12 @@ static int webgl2_segment(const unsigned char *conformed, float *result,
 		glViewport(0, 0, 1, BC_PLANES);
 		glDrawArrays(GL_TRIANGLES, 0, 3);
 		gl_calls += 12;
+#if !BC_WEBGL2_PROFILE
+		if (pace_slices > 0) {
+			gl_sync(mom_fbo, GL_FLOAT);
+			if (gl_failed("moments pace sync")) goto cleanup;
+		}
+#endif
 		BC_STAGE_MARK(t_moments, mom_fbo, GL_FLOAT);
 #endif
 
@@ -1169,8 +1252,20 @@ static int webgl2_segment(const unsigned char *conformed, float *result,
 			glUniform1i(u_nz, z);
 			glDrawArrays(GL_TRIANGLES, 0, 3);
 			gl_calls += 3;
+			if (pace_slices > 0 && ((z + 1) % 64 == 0) && (z + 1) < BC_DIM) {
+				gl_sync(act_fbo[P][z], GL_FLOAT);
+				if (gl_failed("norm pace sync")) goto cleanup;
+			}
 		}
+#if !BC_WEBGL2_PROFILE
+		/* Drain at least once per layer so 25 layers never pile into one
+		   monolithic burst at label readback and layer 0 is finished before
+		   layer 1 calibrates. */
+		gl_sync(act_fbo[P][BC_DIM - 1], GL_FLOAT);
+#endif
 		BC_STAGE_MARK(t_norm, act_fbo[P][0], GL_FLOAT);
+#elif !BC_WEBGL2_PROFILE && BC_STAGE_CONV
+		gl_sync(act_fbo[Q][0], GL_FLOAT);
 #endif
 		if (gl_failed("layer draw")) goto cleanup;
 	}

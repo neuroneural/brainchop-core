@@ -6,6 +6,7 @@ import {
   WEBGPU_MIN_BUFFER_BYTES,
 } from './device.js'
 import { acquireGlContext, checkWebgl2Support, releaseGlContext } from './webgl2.js'
+import { isWebgl2RuntimeFailure } from './webgl2-errors.js'
 import { gunzip, gzip, isGzip } from './gzip.js'
 import { assetUrl, CPU_TIMEOUT_MS, run } from './run.js'
 import { MODEL_BINS, MODULES } from './modules.js'
@@ -199,6 +200,10 @@ interface PersistentWorkerEntry {
 
 let singletonWorker: PersistentWorkerEntry | null = null
 let workerQueue: Promise<unknown> = Promise.resolve()
+// Sticky per-session marker set when `auto` observes a WebGL2 runtime failure
+// (context loss / OOM / software-rasteriser abort) and falls back to CPU, so
+// subsequent auto calls skip repeatedly resetting the user's GPU driver.
+let webgl2RuntimeUnhealthy = false
 
 function terminateSingletonWorker(): void {
   const entry = singletonWorker
@@ -229,6 +234,7 @@ function scheduleWorkerIdleDispose(entry: PersistentWorkerEntry): void {
 export function disposeWorker(): void {
   terminateSingletonWorker()
   disposeWebGpuResources()
+  webgl2RuntimeUnhealthy = false
 }
 
 /**
@@ -388,14 +394,23 @@ async function acquire(options: SegmentOptions): Promise<
   if (gpu.supported && !gpu.software)
     return { backend: 'webgpu', ownsContext: false }
 
-  const gl = checkWebgl2Support(options.model)
-  if (gl.supported && gl.software === false)
-    return { backend: 'webgl2', glContext: acquireGlContext(), ownsContext: true }
-
   const cpu = checkCpuSupport()
+  const gl = webgl2RuntimeUnhealthy && cpu.supported ? null : checkWebgl2Support(options.model)
+  if (gl && gl.supported && gl.software === false) {
+    try {
+      return { backend: 'webgl2', glContext: acquireGlContext(), ownsContext: true }
+    } catch (err) {
+      if (cpu.supported) {
+        webgl2RuntimeUnhealthy = true
+        return { backend: 'cpu', ownsContext: false }
+      }
+      throw err
+    }
+  }
+
   if (cpu.supported) return { backend: 'cpu', ownsContext: false }
 
-  if (gl.supported && !gl.software)
+  if (gl && gl.supported && !gl.software)
     return { backend: 'webgl2', glContext: acquireGlContext(), ownsContext: true }
 
   const soft = 'a software rasteriser, too slow and unreliable to run; make ' +
@@ -403,7 +418,7 @@ async function acquire(options: SegmentOptions): Promise<
   throw new BrainchopError('no-webgpu',
     'no backend can run here.\n' +
     `  WebGPU: ${gpu.supported ? soft : gpu.reasons.join('; ')}\n` +
-    `  WebGL2: ${gl.supported ? soft : gl.reasons.join('; ')}\n` +
+    `  WebGL2: ${gl ? (gl.supported ? soft : gl.reasons.join('; ')) : 'previously failed on this device'}\n` +
     `  CPU:    ${cpu.reasons.join('; ')}`)
 }
 
@@ -516,6 +531,7 @@ async function segmentInternal(
       assetPath: options.assetPath,
       timeoutMs: options.timeoutMs,
       webgpuMode: options.webgpuMode,
+      disableSubgroups: options.disableSubgroups,
       onLog: options.onLog,
       onProgress: options.onProgress,
     }
@@ -547,41 +563,73 @@ async function segmentInternal(
   }
 
   // --- WebGL2 / CPU WASM fallback paths ------------------------------------
-  options.onProgress?.({ stage: 'load', progress: 0, message: `Loading ${backend} module` })
-  let reportedFallbackInference = false
+  const isAuto = !options.device && !options.glContext && (!options.backend || options.backend === 'auto')
+  const runWasm = async (
+    targetBackend: 'webgl2' | 'cpu',
+    ctx?: WebGL2RenderingContext,
+    owns = false,
+  ) => {
+    options.onProgress?.({ stage: 'load', progress: 0, message: `Loading ${targetBackend} module` })
+    let reportedFallbackInference = false
+    try {
+      return await run({
+        model: options.model,
+        backend: targetBackend,
+        glContext: ctx,
+        input: bytes,
+        args: options.noTurbo ? [...args, '--no-turbo'] : args,
+        primaryOutput: tissueMode ? '/out_gm.nii' : undefined,
+        extraOutputs: tissueMode ? ['/out_wm.nii', '/out_csf.nii', '/out_brain.nii'] : maskPath ? [maskPath] : [],
+        assetPath: options.assetPath,
+        timeoutMs: options.timeoutMs,
+        onLog: (line) => {
+          options.onLog?.(line)
+          if (!reportedFallbackInference && /using\s+(cpu|webgl2)\s+backend/i.test(line)) {
+            reportedFallbackInference = true
+            options.onProgress?.({
+              stage: 'inference',
+              progress: 0.15,
+              message: `Running ${options.model} (${targetBackend})`,
+            })
+          }
+        },
+      })
+    } finally {
+      if (owns && ctx) releaseGlContext(ctx)
+    }
+  }
+
+  let activeBackend: Backend = backend
   let result
   try {
-    result = await run({
-      model: options.model,
-      backend,
-      glContext,
-      input: bytes,
-      args: options.noTurbo ? [...args, '--no-turbo'] : args,
-      primaryOutput: tissueMode ? '/out_gm.nii' : undefined,
-      extraOutputs: tissueMode ? ['/out_wm.nii', '/out_csf.nii', '/out_brain.nii'] : maskPath ? [maskPath] : [],
-      assetPath: options.assetPath,
-      timeoutMs: options.timeoutMs,
-      onLog: (line) => {
-        options.onLog?.(line)
-        if (!reportedFallbackInference && /using\s+(cpu|webgl2)\s+backend/i.test(line)) {
-          reportedFallbackInference = true
-          options.onProgress?.({
-            stage: 'inference',
-            progress: 0.15,
-            message: `Running ${options.model} (${backend})`,
-          })
-        }
-      },
-    })
-  } finally {
-    if (ownsContext && glContext) releaseGlContext(glContext)
+    result = await runWasm(backend, glContext, ownsContext)
+  } catch (err) {
+    if (
+      isAuto &&
+      backend === 'webgl2' &&
+      isWebgl2RuntimeFailure(err) &&
+      checkCpuSupport().supported
+    ) {
+      webgl2RuntimeUnhealthy = true
+      const reason = err instanceof Error ? err.message : String(err)
+      options.onLog?.(`webgl2 failed (${reason}); falling back to threaded CPU backend`)
+      options.onProgress?.({
+        stage: 'load',
+        progress: 0,
+        message: 'WebGL2 unavailable — switching to CPU',
+      })
+      activeBackend = 'cpu'
+      result = await runWasm('cpu')
+    } else {
+      throw err
+    }
   }
   options.onProgress?.({ stage: 'complete', progress: 1, message: 'Done' })
 
   const segmented: SegmentResult & { tissues?: TissueMaps } = {
     image: await pack(result.image),
     elapsedMs: result.elapsedMs,
-    backend,
+    backend: activeBackend,
     ranInWorker: false,
   }
   const mask = maskPath ? result.extras.get(maskPath) : undefined

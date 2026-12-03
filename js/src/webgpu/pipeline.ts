@@ -42,7 +42,7 @@ import { setupNet, releaseV4Workspace, type V4ExecuteFn } from './meshnet_fast_v
 
 /** Set by esbuild from js/package.json; falls back when run unbundled in tests. */
 declare const __BC_VERSION__: string | undefined
-const BC_VERSION = typeof __BC_VERSION__ === 'string' ? __BC_VERSION__ : '1.1.4'
+const BC_VERSION = typeof __BC_VERSION__ === 'string' ? __BC_VERSION__ : '1.1.6'
 
 const CONFORM_DIM = 256
 const CONFORM_SHAPE: [number, number, number] = [CONFORM_DIM, CONFORM_DIM, CONFORM_DIM]
@@ -274,6 +274,7 @@ function isSameGrid(
 function buildV4ModelEntry(
   canonical: CanonicalModelName,
   webgpuMode: WebGpuMode | undefined,
+  disableSubgroups: boolean | undefined,
   tissueMode: boolean,
 ): Record<string, unknown> {
   const entry: Record<string, unknown> = {
@@ -282,6 +283,10 @@ function buildV4ModelEntry(
     quantize8Bit: true,
     enableTranspose: true,
     ...(tissueMode ? PVE_MODEL_OPTIONS : {}),
+  }
+
+  if (disableSubgroups) {
+    entry.disableSubgroups = true
   }
 
   if (webgpuMode === 'low-memory') {
@@ -333,6 +338,7 @@ export interface WebGpuSegmentRequest {
   assetPath?: string
   timeoutMs?: number
   webgpuMode?: WebGpuMode
+  disableSubgroups?: boolean
   onLog?: (line: string) => void
   onProgress?: (event: ProgressEvent) => void
 }
@@ -362,6 +368,7 @@ async function runV4Inference(params: {
   tissueMode: boolean
   device?: GPUDevice
   webgpuMode?: WebGpuMode
+  disableSubgroups?: boolean
   timeoutMs: number
   log: string[]
   record: (line: string) => void
@@ -378,6 +385,7 @@ async function runV4Inference(params: {
     tissueMode,
     device: callerDevice,
     webgpuMode,
+    disableSubgroups,
     timeoutMs,
     log,
     record,
@@ -386,7 +394,7 @@ async function runV4Inference(params: {
 
   const ownsDevice = !callerDevice
   const initialDevice = callerDevice ?? await getOwnedDevice(model)
-  const modelEntry = buildV4ModelEntry(canonical, webgpuMode, tissueMode)
+  const modelEntry = buildV4ModelEntry(canonical, webgpuMode, disableSubgroups, tissueMode)
   const totalLayers = canonical === 'mindgrab' ? 25 : 13
 
   const runAttempt = async (dev: GPUDevice, entry: Record<string, unknown>) => {
@@ -658,6 +666,7 @@ export async function runWebGpuSegment(request: WebGpuSegmentRequest): Promise<W
     tissueMode: false,
     device: request.device,
     webgpuMode: request.webgpuMode,
+    disableSubgroups: request.disableSubgroups,
     timeoutMs: limit,
     log,
     record,
@@ -977,6 +986,7 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
     tissueMode: true,
     device: request.device,
     webgpuMode: request.webgpuMode,
+    disableSubgroups: request.disableSubgroups,
     timeoutMs: limit,
     log,
     record,

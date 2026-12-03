@@ -109,7 +109,7 @@ export function parseWebGpuUrlOverrides(search = undefined) {
       rawSearch = '';
     }
   }
-  const result = { mode: '', exec: '' };
+  const result = { mode: '', exec: '', disableSubgroups: false };
   if (!rawSearch) return result;
   try {
     const params = new URLSearchParams(rawSearch);
@@ -124,6 +124,8 @@ export function parseWebGpuUrlOverrides(search = undefined) {
       result.mode = 'probe';
     }
     result.exec = normalizeV4ExecMode(params.get('webgpuExec'));
+    const rawNoSg = (params.get('disableSubgroups') || '').trim().toLowerCase();
+    result.disableSubgroups = rawNoSg === '1' || rawNoSg === 'true' || rawNoSg === 'yes';
   } catch { /* ignore malformed query */ }
   return result;
 }
@@ -131,9 +133,12 @@ export function parseWebGpuUrlOverrides(search = undefined) {
 export function applyWebGpuUrlOverrides(modelEntry, search = undefined) {
   if (!modelEntry || !modelEntry.quantize8Bit) return modelEntry;
   const parsed = parseWebGpuUrlOverrides(search);
-  if (!parsed.mode && !parsed.exec) return modelEntry;
+  if (!parsed.mode && !parsed.exec && !parsed.disableSubgroups) return modelEntry;
 
   const next = { ...modelEntry };
+  if (parsed.disableSubgroups) {
+    next.disableSubgroups = true;
+  }
   if (parsed.mode === 'low-memory') {
     next.forceLowMem128 = true;
     next.webgpuExecMode = parsed.exec || 'paced';
@@ -228,6 +233,7 @@ export function detectV4Platform(device, env = null) {
   const isMaskedGpu = !isApple && (
     identityBlob === '' ||
     /^(?:brave|unknown|generic|webgl|webgpu|default|\s)+$/i.test(identityBlob) ||
+    /,\s*or similar\b/i.test(identityBlob) ||
     (!RECOGNIZED_GPU_RE.test(identityBlob) && !/^gen-\d/i.test(arch))
   );
 
@@ -1105,10 +1111,13 @@ export async function resolveV4ExecutionPlan(device, d, modelEntry = null, opts 
 
 export function formatV4PlanDiagnostic(plan, d = null) {
   const modelPart = d ? ` | ${d.chan}ch(cs=${d.cs})/${d.dilations?.length ?? '?'}L` : '';
+  const sgPart = plan?.subgroupMode
+    ? ` sg=${plan.subgroupMode}${plan.subgroupRange && plan.subgroupRange !== 'none' ? `(${plan.subgroupRange})` : ''}`
+    : '';
   const estPart = Number.isFinite(plan?.estFullLayerMs)
     ? ` | est24ch=${Math.round(plan.estFullLayerMs)}ms(${plan.tier})`
     : '';
-  return `[WebGPU-V4] layout=${plan.layout} exec=${plan.execMode} reason=${plan.reason}${estPart}${modelPart}`;
+  return `[WebGPU-V4] layout=${plan.layout} exec=${plan.execMode} reason=${plan.reason}${sgPart}${estPart}${modelPart}`;
 }
 
 // ---------------------------------------------------------------------------

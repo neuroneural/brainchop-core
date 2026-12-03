@@ -2,6 +2,27 @@
 
 All notable changes to BrainChop Core are documented in this file.
 
+## [1.1.6] - 2026-12-03
+
+Fixes WebGPU frontal-only / anterior-extrusion segmentation corruption on Windows Chrome + NVIDIA Ampere (`neuroneural/brainchop#83`) by switching all subgroup conv shaders to 1D `@workgroup_size(256, 1, 1)` and hoisting divergent moment stores, and adds Metal 4 `matmul2d` convolution acceleration for Apple10 (M5) GPUs.
+
+### WebGPU Portability & Diagnostics (`@brainchop/core`)
+- **1D `@workgroup_size(256, 1, 1)` Conv Workgroups (`#12`):** Converted all four subgroup conv entrypoints (`conv0` and `conv_int8` in both `std` and `LowMem128`) from 2D `@workgroup_size(64, 4, 1)` to 1D `@workgroup_size(256, 1, 1)` (`lidx → (lidx & 63u, lidx >> 6u)`). Prevents HLSL Shader Model 6.6+ / NVIDIA D3D12 drivers from swizzling 2D workgroups into `16 × 2` warps that split each 32-lane half-row across two subgroups (verified on live Windows Chrome 158 + NVIDIA Ampere: `bad=117, maxErr=638` → `bad=0, maxErr=1.2e-4`).
+- **Hoisted Branchless Coalesced Subgroup Epilogues (`#12`):** Eliminated all interleaved per-channel `if (slane == 0u)` moment writes across `buildStdEpilogue`, `build128Epilogue`, and `buildSgSmallDecls` (defense-in-depth against `crbug.com/535116173`), accumulating moments branchlessly via `select()` and emitting one coalesced warp store after all subgroup reductions finish.
+- **Subgroup Diagnostics & Escape Hatch (`#12`):** Surfaced active subgroup mode and hardware subgroup range (`sg=<mode>(<min>-<max>)`) in `[WebGPU-V4]` plan logs, and exposed `disableSubgroups?: boolean` in `SegmentOptions` and `?disableSubgroups=1` URL overrides.
+
+### Apple Silicon Performance (`C` / Metal)
+- **Metal 4 `matmul2d` Conv on Apple10 / M5 (`#9`):** Added implicit-GEMM tensor-unit convolution kernel in `src/metal_turbo.h` for Apple10 (M5) GPUs (e.g., M5 Max `mindmap` 2.63 → 2.06 s, `mindsnap` 2.62 → 2.05 s, `mindgrab` 2.88 → 2.13 s), with automatic fallback on M1–M4 and pre-macOS 26 SDK compatibility (`BRAINCHOPC_METAL_NO_TENSOR=1` override).
+
+## [1.1.5] - 2026-11-30
+
+Hardens the WebGL2 browser fallback against OS GPU hangcheck watchdogs (`GL_CONTEXT_LOST` `0x0507`) on integrated GPUs such as Intel UHD 620 in Firefox (Linux and macOS), and adds automatic runtime fallback from WebGL2 to threaded WASM CPU under `backend: 'auto'` on cross-origin-isolated pages.
+
+### WebGL2 & Browser Resilience (`C` & `@brainchop/core`)
+- **Adaptive WebGL2 GPU Pacing (`#10`):** `src/backend_webgl2.c` calibrates GPU burst pacing on layer 1 (~180 ms chunks on slow iGPUs, single per-layer drain on fast GPUs with ~0.5% measured overhead in Firefox on Apple M1) and `src/webgl2_pve.h` paces PVE prior stages every 64 slices, preventing un-flushed 25-layer bursts from tripping Linux `i915`, macOS, or Windows TDR GPU watchdogs.
+- **Linux/Mesa `0x0507` Context-Loss Detection & Masked Software-Rasteriser Guard (`#10`):** Recognizes OpenGL ES 3.2 / Mesa `GL_CONTEXT_LOST` (`0x0507`) alongside `GL_CONTEXT_LOST_WEBGL` (`0x9242`), checks `emscripten_is_webgl_context_lost()` in `gl_failed()`, detects context-loss logs in `js/src/run.ts` before Firefox flips `gl.isContextLost()`, aborts early if a masked software rasteriser crawls past layer 1's calibration guard, and recognizes Firefox's `, or similar` spoofed GPU strings as masked in `detectV4Platform()`.
+- **Automatic `webgl2 → cpu` Runtime Fallback (`#10`):** Under `backend: 'auto'`, `@brainchop/core` catches WebGL2 runtime failures (context loss, VRAM OOM, slow-software abort, init stall), releases the GL context, marks WebGL2 unhealthy for the session until `disposeWorker()`, and completes transparently on threaded WASM CPU when cross-origin isolated. Explicit `backend: 'webgl2'` and bad/empty input errors still throw without silent fallback.
+
 ## [1.1.4] - 2026-11-27
 
 Replaces nearest-neighbor native label reslicing on thin/isotropic grids with streaming 2×2×2 fixed-point trilinear one-hot label voting (eliminating cortical Moiré terraces and 1-voxel spikes on oblique scans with zero extra volume RAM) and accelerates ARM64 CPU Turbo via whole-row SME convolutions and NEON double-precision block moments.

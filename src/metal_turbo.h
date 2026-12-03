@@ -119,6 +119,7 @@ BC_MSL_CONV("conv0", "device const half *in [[buffer(0)]]",
 "    for(uint o=0;o<CS4;o++) a[v][o]=fma(half4(wt[o]),sv,a[v][o]); }\n")
 /* Each lane owns adjacent columns of an 8x8 matrix (the export's layout).
    Fully unroll matrix-array indices: the compiler's default was 8x slower. */
+"#if !defined(BC_MT_TENSOR)\n"
 "kernel void conv(device const uchar2 *src [[buffer(0)]], device uchar4 *dst [[buffer(1)]],\n"
 " device float4 *mom [[buffer(2)]], device const half2 *w [[buffer(3)]],\n"
 " constant Layer &L [[buffer(4)]], device const uint *list [[buffer(6)]],\n"
@@ -166,6 +167,52 @@ BC_MSL_CONV("conv0", "device const half *in [[buffer(0)]]",
 " for(uint v=0;v<VOX;v++) for(uint o=0;o<CS4;o++) a[v][o]=((threadgroup half4 *)out)[(t*VOX+v)*CS4+o];\n"
 " epilogue(a,row*256u+t*VOX,row*(256u/BLK)+sg,lane,dst,mom);\n"
 "}\n"
+/* Metal 4 (Apple10+) conv: implicit GEMM [256 voxels]x[K=CS]x[N=CS] per tap on the
+   matrix units. Each (dz,dy) plane is decoded once into threadgroup half, x-padded by
+   d zero rows each side, and the 3 dx taps are row-offset views of it. */
+"#else\n"
+"#include <metal_tensor>\n"
+"#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+"using namespace mpp::tensor_ops;\n"
+"constant constexpr uint DMAX=BC_MT_DMAX, AROWS=256u+2u*DMAX, TPG=256u; /* 8 simdgroups: CS24 conv 271->243 ms on M5 Max, CS16 neutral */\n"
+"template<class E> static inline E ext(){ if constexpr(E::rank_dynamic()==0) return E(); else return E(int(CS)); }\n"
+"kernel void conv_t(device const uchar4 *src [[buffer(0)]], device uchar4 *dst [[buffer(1)]],\n"
+" device float4 *mom [[buffer(2)]], device half *w [[buffer(3)]],\n"
+" constant Layer &L [[buffer(4)]], device const uint *list [[buffer(6)]],\n"
+" uint g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],\n"
+" uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n"
+" threadgroup half4 a4[AROWS*CS4]; /* 8-byte aligned; reused as out once the GEMMs finish */\n"
+" threadgroup half *a=(threadgroup half *)a4, *out=a;\n"
+" uint row=list[L.list_off+g];\n"
+" int y=int(row%256u), z=int(row/256u), d=L.dil;\n"
+" for(uint i=t;i<uint(d)*CS4;i+=TPG){ a4[i]=0.0h; a4[(256u+uint(d))*CS4+i]=0.0h; }\n"
+" constexpr size_t KX=CS%16u?dynamic_extent:CS; /* static K must be a multiple of 16 */\n"
+" constexpr auto desc=matmul2d_descriptor(256,CS,static_cast<int>(KX),false,false,false,matmul2d_descriptor::mode::multiply_accumulate);\n"
+" matmul2d<desc, execution_simdgroups<TPG/32u>> op;\n"
+" using TA=tensor<threadgroup half, extents<int,KX,256>, tensor_inline>;\n"
+" using TB=tensor<device half, extents<int,CS,KX>, tensor_inline>;\n"
+" auto c=op.get_destination_cooperative_tensor<TA,TB,float>();\n"
+" _Pragma(\"unroll\") for(uint16_t i=0;i<c.get_capacity();i++) if(c.is_valid_element(i)) c[i]=0.0f;\n"
+" uint tap=0;\n"
+" for(int dz=-1;dz<=1;dz++) for(int dy=-1;dy<=1;dy++,tap+=3){\n"
+"  int sz=z+dz*d, sy=y+dy*d;\n"
+"  if(sz<0||sz>=256||sy<0||sy>=256) continue;\n"
+"  device const uchar4 *p=src+(uint(sz)*256u+uint(sy))*ROW;\n"
+"  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"  for(uint i=t;i<ROW;i+=TPG){ half4 u=fma(half4(p[i]),0.0625h,-half(ZP/16.0f)); a4[uint(d)*CS4+i]=u*abs(u); }\n"
+"  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"  for(uint k=0;k<3u;k++){ TA tA(a+k*uint(d)*CS,ext<extents<int,KX,256>>()); TB tB(w+(tap+k)*CS*CS,ext<extents<int,CS,KX>>()); op.run(tA,tB,c); }\n"
+" }\n"
+" threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+" _Pragma(\"unroll\") for(uint16_t i=0;i<c.get_capacity();i++) if(c.is_valid_element(i)){\n"
+"  auto ix=c.get_multidimensional_index(i); out[ix[1]*CS+ix[0]]=half(c[i]); }\n"
+" threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+" if(t>=256u/VOX) return; /* the epilogue owns 128 threads */\n"
+" half4 v[VOX][CS4];\n"
+" for(uint j=0;j<VOX;j++) for(uint o=0;o<CS4;o++) v[j][o]=a4[(t*VOX+j)*CS4+o];\n"
+" epilogue(v,row*256u+t*VOX,row*(256u/BLK)+sg,lane,dst,mom);\n"
+"}\n"
+"#endif\n"
 /* One threadgroup per channel: fold the block moments, derive the
    GroupNorm scale/shift and the u8 activation scale qs.
    stats[c] = (scale, shift, 1/qs, qs). */
@@ -317,12 +364,6 @@ static int run_turbo(id<MTLDevice> metal, const unsigned char *conformed, float 
 	bc_tc_plan plan;
 	if(!packed||!input||bc_tc_make(conformed,dilation,&plan)) { free(packed); free(input); return 1; }
 
-	NSError *error=nil;
-	/* Fast math (the default) is 3-5% faster; the kernels therefore use finite
-	   min/max sentinels, never INFINITY. */
-	MTLCompileOptions *options=[MTLCompileOptions new];
-	id<MTLLibrary> library=[metal newLibraryWithSource:
-		[NSString stringWithUTF8String:bc_metal_turbo_source] options:options error:&error];
 	enum {
 		K_CONV0, K_CONV, K_FINISH, K_PREP, K_NORM, K_CLASSIFY, K_FILL, K_FILL_LABELS,
 #if BC_HAS_PVE
@@ -336,19 +377,58 @@ static int run_turbo(id<MTLDevice> metal, const unsigned char *conformed, float 
 		,"priors_turbo","fill_priors","pve_blur_turbo","pve_support_turbo"
 #endif
 	};
+	NSString *source=[NSString stringWithUTF8String:bc_metal_turbo_source];
 	id<MTLComputePipelineState> pipe[K_N];
-	for(int k=0;k<K_N&&library;k++) {
-		id<MTLFunction> f=[library newFunctionWithName:[NSString stringWithUTF8String:names[k]]];
-		pipe[k]=f?[metal newComputePipelineStateWithFunction:f error:&error]:nil;
-		/* The epilogue, finish and matrix lane layout assume 32-wide simdgroups. */
-		if(!pipe[k]||pipe[k].maxTotalThreadsPerThreadgroup<(k==K_FINISH?1024u:256u)||
-				pipe[k].threadExecutionWidth!=32) library=nil;
-	}
-	if(!library) {
-		fprintf(stderr,"brainchop-core: Metal turbo pipeline failed: %s\n",
-			error?error.localizedDescription.UTF8String:"missing kernel or unsupported threadgroup/SIMD width");
-		free(packed); free(input); bc_tc_free(&plan);
+	auto build=[&](MTLCompileOptions *opts, int tensor, NSError *__autoreleasing *err) -> int {
+		*err=nil;
+		id<MTLLibrary> lib=[metal newLibraryWithSource:source options:opts error:err];
+		if(!lib) return 0;
+		for(int k=0;k<K_N;k++) {
+			const char *fn=k==K_CONV&&tensor?"conv_t":names[k];
+			id<MTLFunction> f=[lib newFunctionWithName:[NSString stringWithUTF8String:fn]];
+			*err=nil;
+			pipe[k]=f?[metal newComputePipelineStateWithFunction:f error:err]:nil;
+			/* The epilogue, finish and matrix lane layout assume 32-wide simdgroups. */
+			if(!pipe[k]||pipe[k].maxTotalThreadsPerThreadgroup<(k==K_FINISH?1024u:256u)||
+					pipe[k].threadExecutionWidth!=32) return 0;
+		}
 		return 1;
+	};
+	NSUInteger conv_threads=256/BC_MT_VOX;
+	int built=0;
+	const char *nt=getenv("BRAINCHOPC_METAL_NO_TENSOR");
+	/* Apple10 (M5) matrix units: compile once at Metal 4 when available.
+	   BRAINCHOPC_METAL_NO_TENSOR=1 keeps the simdgroup kernel M1-M4 run. */
+	if(@available(macOS 26.0,*)) {
+#ifdef __MAC_26_0
+		const MTLGPUFamily apple10=MTLGPUFamilyApple10;
+		const MTLLanguageVersion msl40=MTLLanguageVersion4_0;
+#else
+		const MTLGPUFamily apple10=(MTLGPUFamily)1010;
+		const MTLLanguageVersion msl40=(MTLLanguageVersion)(4u<<16);
+#endif
+		if([metal supportsFamily:apple10]&&!(nt&&nt[0]&&strcmp(nt,"0"))) {
+			int dmax=0;
+			for(int l=1;l<NL;l++) dmax=dilation[l]>dmax?dilation[l]:dmax;
+			MTLCompileOptions *o4=[MTLCompileOptions new];
+			o4.languageVersion=msl40;
+			o4.preprocessorMacros=@{@"BC_MT_TENSOR":@1,@"BC_MT_DMAX":@(dmax)};
+			NSError *err4=nil;
+			if(build(o4,1,&err4)) { built=1; conv_threads=256; }
+			else fprintf(stderr,"brainchop-core: Metal 4 conv unavailable, using simdgroup kernel: %s\n",
+				err4?err4.localizedDescription.UTF8String:"missing kernel or unsupported threadgroup/SIMD width");
+		}
+	}
+	if(!built) {
+		/* Fast math (the default) is 3-5% faster; the kernels therefore use finite
+		   min/max sentinels, never INFINITY. */
+		NSError *error=nil;
+		if(!build([MTLCompileOptions new],0,&error)) {
+			fprintf(stderr,"brainchop-core: Metal turbo pipeline failed: %s\n",
+				error?error.localizedDescription.UTF8String:"missing kernel or unsupported threadgroup/SIMD width");
+			free(packed); free(input); bc_tc_free(&plan);
+			return 1;
+		}
 	}
 	NSTimeInterval compiled=[NSDate timeIntervalSinceReferenceDate];
 
@@ -409,7 +489,7 @@ static int run_turbo(id<MTLDevice> metal, const unsigned char *conformed, float 
 		[e setBuffer:mom offset:0 atIndex:2];
 		[e setBuffer:l?weff:wbuf offset:0 atIndex:3];
 		[e setBytes:p length:sizeof *p atIndex:4];
-		[e dispatchThreadgroups:MTLSizeMake(t->count,1,1) threadsPerThreadgroup:row];
+		[e dispatchThreadgroups:MTLSizeMake(t->count,1,1) threadsPerThreadgroup:l?MTLSizeMake(conv_threads,1,1):row];
 		[e memoryBarrierWithScope:MTLBarrierScopeBuffers];
 		stage(K_FINISH);
 		[e setBuffer:mom offset:0 atIndex:0];

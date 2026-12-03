@@ -17,10 +17,19 @@ import {
 } from '../src/webgpu/weights.js'
 import { DESCRIPTORS } from '../src/webgpu/descriptors.js'
 import {
+  detectV4Platform,
   resolveV4ExecutionPlan,
   executeWithWebGpuSafeModeRetry,
   clearV4ProfileCache,
+  formatV4PlanDiagnostic,
+  parseWebGpuUrlOverrides,
+  applyWebGpuUrlOverrides,
 } from '../src/webgpu/gpu-compatibility.js'
+import { __buildShadersForTest } from '../src/webgpu/meshnet_fast_v4_runner.js'
+import {
+  hasWebgl2ContextLossLog,
+  isWebgl2RuntimeFailure,
+} from '../src/webgl2-errors.ts'
 import {
   readNifti1,
   writeNifti1,
@@ -1183,4 +1192,164 @@ test('detectRawHuCt triggers on raw-HU CT (incl. soft_iqr=148) and rejects Corma
   })
   assert.equal(mriAuto.autoCtApplied, false)
   assert.deepEqual(mriAuto.img, mriPlain.img, 'autoCt must be a no-op on non-CT MRI')
+})
+
+test('WebGL2 context-loss log detection covers Linux/Mesa 0x0507 and WebGL 0x9242', () => {
+  assert.equal(hasWebgl2ContextLossLog(undefined), false)
+  assert.equal(hasWebgl2ContextLossLog(['brainchop :: [1/1] /in.nii', 'brainchop-core: v1.1.4, using webgl2 backend']), false)
+  assert.equal(hasWebgl2ContextLossLog([
+    'brainchop :: [1/1] /in.nii',
+    'brainchop-core: v1.1.4, using webgl2 backend',
+    'webgl2: label readback failed (GL error 0x0507)',
+  ]), true)
+  assert.equal(hasWebgl2ContextLossLog(['webgl2: layer draw failed (GL error 0x9242)']), true)
+  assert.equal(hasWebgl2ContextLossLog([
+    'webgl2: the GL context was lost during conv pace sync; the device or its driver reset.',
+  ]), true)
+})
+
+test('isWebgl2RuntimeFailure distinguishes GPU/driver failures from bad or empty inputs', () => {
+  const err = (code, message, log) => ({ code, message, log })
+
+  // True WebGL2 runtime failures (should trigger auto -> CPU fallback)
+  assert.equal(isWebgl2RuntimeFailure(err('inference-failed', 'the mindgrab module exited with status 1', [
+    'brainchop-core: v1.1.4, using webgl2 backend',
+    'webgl2: label readback failed (GL error 0x0507)',
+  ])), true)
+  assert.equal(isWebgl2RuntimeFailure(err('inference-failed', 'the WebGL2 context was lost while running mindgrab')), true)
+  assert.equal(isWebgl2RuntimeFailure(err('inference-failed', 'the mindgrab module exited with status 1', [
+    'webgl2: activation texture allocation failed (GL error 0x0505)',
+  ])), true)
+  assert.equal(isWebgl2RuntimeFailure(err('inference-failed', 'the mindgrab module exited with status 1', [
+    'webgl2: GPU too slow for WebGL2 inference (6200 ms for 8/128 draws of layer 1, ~99 s/layer; likely software rasteriser)',
+  ])), true)
+  assert.equal(isWebgl2RuntimeFailure(err('initialization-failed', 'timed out loading module')), true)
+  assert.equal(isWebgl2RuntimeFailure(new Error('unexpected wasm trap')), true)
+
+  // Non-WebGL2 failures (must NOT trigger CPU fallback)
+  assert.equal(isWebgl2RuntimeFailure(err('bad-input', 'the input is empty')), false)
+  assert.equal(isWebgl2RuntimeFailure(err('unsupported-option', 'mask not supported')), false)
+  assert.equal(isWebgl2RuntimeFailure(err('inference-failed', 'the mindgrab module exited with status 1', [
+    'brainchop :: [1/1] /in.nii',
+    'brainchop-core: v1.1.4, using webgl2 backend',
+    'brainchop: found no brain in input volume',
+  ])), false)
+  assert.equal(isWebgl2RuntimeFailure(err('inference-failed', 'the mindmap module exited with status 1', [
+    'brainchop: failed to load /in.nii: invalid NIfTI header',
+  ])), false)
+})
+
+test('detectV4Platform treats Firefox Fingerprinting Protection "or similar" GPU strings as masked', () => {
+  const mkDevice = (glRenderer) => ({
+    __glRenderer: glRenderer,
+    adapterInfo: { vendor: '', architecture: '', device: '', description: '' },
+    limits: {},
+    features: new Set(),
+  })
+  const envLinux = { navigator: { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0', platform: 'Linux x86_64' }, skipGlProbe: true }
+  assert.equal(detectV4Platform(mkDevice('Intel(R) HD Graphics 400, or similar'), envLinux).isMaskedGpu, true)
+  assert.equal(detectV4Platform(mkDevice('GeForce GTX 980, or similar'), envLinux).isMaskedGpu, true)
+  assert.equal(detectV4Platform(mkDevice('Mesa Intel(R) UHD Graphics 620 (KBL GT2)'), envLinux).isMaskedGpu, false)
+  assert.equal(detectV4Platform(mkDevice('Mesa Intel(R) UHD Graphics 620 (KBL GT2)'), envLinux).isLinuxIntelGen9, true)
+})
+
+test('WebGPU V4 subgroup epilogues hoist all divergent moment stores after subgroup reductions (crbug.com/535116173)', () => {
+  const dilations = [1, 3, 5, 7, 13, 19, 31, 19, 13, 7, 5, 3, 1]
+  const modes = ['sg32', 'sg64', 'sg32_64', 'sg_small']
+  const norms = ['gn', 'none']
+  const chans = [16, 24, 32]
+
+  for (const lowMem128 of [false, true]) {
+    for (const subgroupMode of modes) {
+      for (const norm of norms) {
+        for (const cs of chans) {
+          const shaders = __buildShadersForTest({
+            cs,
+            chan: cs,
+            nclass: 18,
+            clsK4: 5,
+            dilations,
+            activation: norm === 'gn' ? 'gelu_tanh' : 'relu',
+            norm,
+            hasF16: true,
+            subgroupMode,
+            splitHalves: cs >= 16,
+            numConvs: dilations.length,
+            probCfg: null,
+            chunkableStd: false,
+          }, lowMem128)
+
+          for (const [label, wgsl] of [['conv0', shaders.conv0Wgsl()], ['conv', shaders.convWgsl()]]) {
+            const tag = `${lowMem128 ? '128' : 'std'}/${subgroupMode}/${norm}/${cs}ch/${label}`
+            // Never emit 2D @workgroup_size(64, 4, 1) (NVIDIA D3D12 SM 6.6+ tiles 2D
+            // workgroups into 16x2 warps, splitting 32-lane half-rows across subgroups)
+            // or interleaved per-channel `if (slane == 0u)` stores.
+            assert.equal(wgsl.includes('@workgroup_size(64, 4, 1)'), false, `${tag} must use 1D @workgroup_size(256, 1, 1)`)
+            assert.equal(wgsl.includes('if (slane == 0u)'), false, `${tag} must not emit if (slane == 0u)`)
+
+            // Split by @compute entrypoints and verify every divergent moment store
+            // occurs strictly after the last subgroup reduction call in that entry.
+            const entries = wgsl.split('@compute @workgroup_size(256, 1, 1)').slice(1)
+            assert.ok(entries.length >= 2, `${tag} expected >=2 compute entries`)
+            for (const entry of entries) {
+              const storeIdx = subgroupMode === 'sg_small'
+                ? entry.indexOf('if (sg_size == 32u && slane <')
+                : entry.indexOf('if (slane <')
+              assert.ok(storeIdx > 0, `${tag} missing hoisted coalesced moment store`)
+              const sgOpsRe = /(?:subgroup(?:Add|Min|Max|ShuffleXor)|sg32_(?:add|min|max)|reduce_pack4_sg)\s*\(/g
+              let lastOpEnd = -1
+              for (const m of entry.matchAll(sgOpsRe)) {
+                lastOpEnd = m.index + m[0].length
+              }
+              assert.ok(lastOpEnd > 0, `${tag} expected subgroup reduction ops before store`)
+              assert.ok(
+                storeIdx > lastOpEnd,
+                `${tag} has subgroup op after divergent store (store=${storeIdx}, lastOp=${lastOpEnd})`,
+              )
+            }
+
+            if (subgroupMode === 'sg_small') {
+              // Helper `sg32_pack1` must be branchless; `sg_id == 0u` must follow all 4 `sg_sub_reduce` calls.
+              const helperBody = wgsl.split('@compute @workgroup_size(256, 1, 1)')[0]
+              const sgIdStore = helperBody.indexOf('if (sg_id == 0u)')
+              assert.ok(sgIdStore > 0, `${tag} missing hoisted sg_id == 0u store`)
+              const lastSubReduce = helperBody.lastIndexOf('sg_sub_reduce(')
+              assert.ok(sgIdStore > lastSubReduce, `${tag} has sg_sub_reduce after sg_id == 0u`)
+            }
+          }
+        }
+      }
+    }
+  }
+})
+
+test('formatV4PlanDiagnostic and URL overrides surface subgroup mode and disableSubgroups', () => {
+  const line = formatV4PlanDiagnostic({
+    layout: 'std',
+    execMode: 'pipelined',
+    reason: 'probe:3.9ms',
+    tier: 'fast',
+    estFullLayerMs: 124,
+    subgroupMode: 'subgroups32',
+    subgroupRange: '32-32',
+  })
+  assert.match(line, /\bsg=subgroups32\(32-32\)(?:\s|$)/)
+
+  const lineNoSg = formatV4PlanDiagnostic({
+    layout: 'LowMem128',
+    execMode: 'paced',
+    reason: 'hint:win-igpu',
+    tier: 'very-slow',
+    estFullLayerMs: null,
+    subgroupMode: 'shared-8KiB',
+    subgroupRange: 'none',
+  })
+  assert.match(lineNoSg, /\bsg=shared-8KiB\b/)
+  assert.doesNotMatch(lineNoSg, /\(none\)/)
+
+  const parsed = parseWebGpuUrlOverrides('?webgpuMode=standard&disableSubgroups=1')
+  assert.equal(parsed.mode, 'standard')
+  assert.equal(parsed.disableSubgroups, true)
+  const applied = applyWebGpuUrlOverrides({ quantize8Bit: true }, '?disableSubgroups=1')
+  assert.equal(applied.disableSubgroups, true)
 })

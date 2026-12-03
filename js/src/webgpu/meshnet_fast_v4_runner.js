@@ -3005,10 +3005,14 @@ ${fmaRange(cStart, cEnd)}
         ? '  let y = i32(p0.bg_y0 + lid.y);\n  let z = i32(p0.bg_z0);'
         : `  var y : i32;\n  var z : i32;\n  if (p0.is_full != 0u) {\n    y = i32(wid.y * 4u + lid.y);\n    z = i32(wid.z);\n  } else {\n    let pk = strips0[wid.z];\n    y = i32((pk & 255u) * 4u + lid.y);\n    z = i32(pk >> 8u);\n  }`;
       const hrExpr = isBgEntry ? 'lid.y * 2u + sg' : 'row_idx * 2u + sg';
+      // Use 1D @workgroup_size(256, 1, 1) instead of 2D (64, 4, 1): HLSL SM 6.6+
+      // / NVIDIA D3D12 tiles 2D (64, 4, 1) workgroups into 16x2 warps, splitting
+      // each 32-lane half-row across two subgroups (neuroneural/brainchop#83).
       return `
-@compute @workgroup_size(64, 4, 1)
-fn ${fnName}(@builtin(local_invocation_id) lid : vec3<u32>,
+@compute @workgroup_size(256, 1, 1)
+fn ${fnName}(@builtin(local_invocation_index) lidx : u32,
              @builtin(workgroup_id) wid : vec3<u32>${ep0.entryArgs || ''}) {
+  let lid = vec3<u32>(lidx & 63u, lidx >> 6u, 0u);
   let sg = lid.x >> 5u;
   let slane = lid.x & 31u;
 ${ep0.localHeader}  let x_pad = lid.x + ${X4_HALO}u;
@@ -3511,9 +3515,10 @@ ${wLoopLo}
         : 'row_idx * 2u + sg';
       const writeY8Expr = isExtEntry ? '(((dp >> 24u) & 1u) != 0u)' : 'true';
       return `
-@compute @workgroup_size(64, 4, 1)
-fn ${fnName}(@builtin(local_invocation_id) lid : vec3<u32>,
+@compute @workgroup_size(256, 1, 1)
+fn ${fnName}(@builtin(local_invocation_index) lidx : u32,
              @builtin(workgroup_id) wid : vec3<u32>${epC.entryArgs || ''}) {
+  let lid = vec3<u32>(lidx & 63u, lidx >> 6u, 0u);
   let x4 = lid.x;
   let sg = x4 >> 5u;
   let slane = x4 & 31u;
@@ -4290,9 +4295,10 @@ ${fmaRange(cStart, cEnd)}
   let a_row_base = row_idx * ${rowStrideAct}u + x_pad;
   let s_row_base = ((u32(z) & 63u) * 256u + u32(y)) * ${rowStrideStage}u + lid.x;`;
       return `
-@compute @workgroup_size(64, 4, 1)
-fn ${fnName}(@builtin(local_invocation_id) lid : vec3<u32>,
+@compute @workgroup_size(256, 1, 1)
+fn ${fnName}(@builtin(local_invocation_index) lidx : u32,
              @builtin(workgroup_id) wid : vec3<u32>${ep0.entryArgs || ''}) {
+  let lid = vec3<u32>(lidx & 63u, lidx >> 6u, 0u);
   let sg = lid.x >> 5u;
   let slane = lid.x & 31u;
 ${ep0.localHeader}  let x_pad = lid.x + ${X4_HALO}u;
@@ -4791,9 +4797,10 @@ ${tapHeader}${rep(4, (q) => emitQuarterLoop(q, cStart, cEnd))}      }
   let s_row_base = ((u32(z) & 63u) * 256u + u32(y)) * ${rowStrideStage}u + x4;`;
 
       return `
-@compute @workgroup_size(64, 4, 1)
-fn ${fnName}(@builtin(local_invocation_id) lid : vec3<u32>,
+@compute @workgroup_size(256, 1, 1)
+fn ${fnName}(@builtin(local_invocation_index) lidx : u32,
              @builtin(workgroup_id) wid : vec3<u32>${epC.entryArgs || ''}) {
+  let lid = vec3<u32>(lidx & 63u, lidx >> 6u, 0u);
   let x4 = lid.x;
   let sg = x4 >> 5u;
   let slane = x4 & 31u;

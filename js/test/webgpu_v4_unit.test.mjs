@@ -1208,12 +1208,15 @@ test('WebGPU V4 subgroup epilogues hoist all divergent moment stores after subgr
 
           for (const [label, wgsl] of [['conv0', shaders.conv0Wgsl()], ['conv', shaders.convWgsl()]]) {
             const tag = `${lowMem128 ? '128' : 'std'}/${subgroupMode}/${norm}/${cs}ch/${label}`
-            // Never emit interleaved per-channel `if (slane == 0u)` stores.
+            // Never emit 2D @workgroup_size(64, 4, 1) (NVIDIA D3D12 SM 6.6+ tiles 2D
+            // workgroups into 16x2 warps, splitting 32-lane half-rows across subgroups)
+            // or interleaved per-channel `if (slane == 0u)` stores.
+            assert.equal(wgsl.includes('@workgroup_size(64, 4, 1)'), false, `${tag} must use 1D @workgroup_size(256, 1, 1)`)
             assert.equal(wgsl.includes('if (slane == 0u)'), false, `${tag} must not emit if (slane == 0u)`)
 
             // Split by @compute entrypoints and verify every divergent moment store
             // occurs strictly after the last subgroup reduction call in that entry.
-            const entries = wgsl.split('@compute @workgroup_size(64, 4, 1)').slice(1)
+            const entries = wgsl.split('@compute @workgroup_size(256, 1, 1)').slice(1)
             assert.ok(entries.length >= 2, `${tag} expected >=2 compute entries`)
             for (const entry of entries) {
               const storeIdx = subgroupMode === 'sg_small'
@@ -1234,7 +1237,7 @@ test('WebGPU V4 subgroup epilogues hoist all divergent moment stores after subgr
 
             if (subgroupMode === 'sg_small') {
               // Helper `sg32_pack1` must be branchless; `sg_id == 0u` must follow all 4 `sg_sub_reduce` calls.
-              const helperBody = wgsl.split('@compute @workgroup_size(64, 4, 1)')[0]
+              const helperBody = wgsl.split('@compute @workgroup_size(256, 1, 1)')[0]
               const sgIdStore = helperBody.indexOf('if (sg_id == 0u)')
               assert.ok(sgIdStore > 0, `${tag} missing hoisted sg_id == 0u store`)
               const lastSubReduce = helperBody.lastIndexOf('sg_sub_reduce(')

@@ -11,6 +11,8 @@ export interface V4ExecutionPlan {
   safeMode: boolean
   fingerprint: string
   storageKey: string
+  subgroupMode?: string
+  subgroupRange?: string
 }
 
 export declare function formatV4PlanDiagnostic(plan: V4ExecutionPlan, d?: unknown): string

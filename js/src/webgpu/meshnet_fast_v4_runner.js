@@ -2272,43 +2272,56 @@ ${step(1)}
 function buildSgSmallDecls({ V4, sw, norm, writeMomFn, momParams, momArgs }) {
   const isNone = norm === 'none';
   const shType = isNone ? 'vec2<f32>' : 'vec4<f32>';
+  // Keep all subgroup reductions free of interleaved lane-divergent stores
+  // (crbug.com/535116173 on Windows D3D12/NVIDIA): accumulate sg_size==32
+  // moments branchlessly into per-lane `ep_mv` via select() and emit one
+  // coalesced store after all channel batches finish, and hoist sg_id==0u
+  // shared-memory writes after all 4 sub-subgroup reductions in the else path.
   const sgPack1Fn = isNone
-    ? `fn sg32_pack1(a : ${V4}, slane : u32, c_out : u32, ${momParams}) -> u32 {
+    ? `struct Sg32PackOut {
+  q : u32,
+  mv : vec4<f32>,
+};
+fn sg32_pack1(a : ${V4}) -> Sg32PackOut {
   let f = vec4<f32>(a${sw});
   let mn = subgroupMin(min(min(f.x, f.y), min(f.z, f.w)));
   let mx = subgroupMax(max(max(f.x, f.y), max(f.z, f.w)));
   let sp = mx - mn;
-  if (slane == 0u) {
-    write_mom(c_out, vec4<f32>(0.0, 0.0, mn, sp), ${momArgs});
-  }
-  return pack4x8unorm((f - vec4<f32>(mn)) * select(0.0, 1.0 / sp, sp > 1e-7));
+  return Sg32PackOut(
+    pack4x8unorm((f - vec4<f32>(mn)) * select(0.0, 1.0 / sp, sp > 1e-7)),
+    vec4<f32>(0.0, 0.0, mn, sp)
+  );
 }\n`
-    : `fn sg32_pack1(a : ${V4}, slane : u32, c_out : u32, ${momParams}) -> u32 {
+    : `struct Sg32PackOut {
+  q : u32,
+  mv : vec4<f32>,
+};
+fn sg32_pack1(a : ${V4}) -> Sg32PackOut {
   let f = vec4<f32>(a${sw});
   let s = subgroupAdd(f.x + f.y + f.z + f.w);
   let q = subgroupAdd(dot(f, f));
   let mn = subgroupMin(min(min(f.x, f.y), min(f.z, f.w)));
   let mx = subgroupMax(max(max(f.x, f.y), max(f.z, f.w)));
   let sp = mx - mn;
-  if (slane == 0u) {
-    write_mom(c_out, vec4<f32>(s, q, mn, sp), ${momArgs});
-  }
-  return pack4x8unorm((f - vec4<f32>(mn)) * select(0.0, 1.0 / sp, sp > 1e-7));
+  return Sg32PackOut(
+    pack4x8unorm((f - vec4<f32>(mn)) * select(0.0, 1.0 / sp, sp > 1e-7)),
+    vec4<f32>(s, q, mn, sp)
+  );
 }\n`;
-  const sgSubStoreFn = isNone
-    ? `fn sg_sub_store(a : ${V4}, slot : u32, sg_id : u32) {
+  const sgSubReduceFn = isNone
+    ? `fn sg_sub_reduce(a : ${V4}) -> vec2<f32> {
   let f = vec4<f32>(a${sw});
   let mn = subgroupMin(min(min(f.x, f.y), min(f.z, f.w)));
   let mx = subgroupMax(max(max(f.x, f.y), max(f.z, f.w)));
-  if (sg_id == 0u) { sh_sg[slot] = vec2<f32>(mn, mx); }
+  return vec2<f32>(mn, mx);
 }\n`
-    : `fn sg_sub_store(a : ${V4}, slot : u32, sg_id : u32) {
+    : `fn sg_sub_reduce(a : ${V4}) -> vec4<f32> {
   let f = vec4<f32>(a${sw});
   let s = subgroupAdd(f.x + f.y + f.z + f.w);
   let q = subgroupAdd(dot(f, f));
   let mn = subgroupMin(min(min(f.x, f.y), min(f.z, f.w)));
   let mx = subgroupMax(max(max(f.x, f.y), max(f.z, f.w)));
-  if (sg_id == 0u) { sh_sg[slot] = vec4<f32>(s, q, mn, mx); }
+  return vec4<f32>(s, q, mn, mx);
 }\n`;
   const combineBody = isNone
     ? `      let p0 = sh_sg[rb];
@@ -2343,25 +2356,36 @@ function buildSgSmallDecls({ V4, sw, norm, writeMomFn, momParams, momArgs }) {
       write_mom(c_base + slane, vec4<f32>(rs, rq, rmn, sp), ${momArgs});`;
   return `var<workgroup> sh_sg  : array<${shType}, 128>;
 var<workgroup> sh_res : array<vec2<f32>, 32>;
-${writeMomFn}${sgPack1Fn}${sgSubStoreFn}fn reduce_pack4_sg(
+${writeMomFn}${sgPack1Fn}${sgSubReduceFn}fn reduce_pack4_sg(
   a0 : ${V4}, a1 : ${V4}, a2 : ${V4}, a3 : ${V4},
   h : u32, slane : u32, sg_size : u32, sg_id : u32,
-  c_base : u32, ${momParams}
+  c_base : u32, c_lane : u32, ep_mv : ptr<function, vec4<f32>>, ${momParams}
 ) -> vec4<u32> {
   var out_q : vec4<u32>;
   if (sg_size == 32u) {
-    out_q = vec4<u32>(
-      sg32_pack1(a0, slane, c_base + 0u, ${momArgs}),
-      sg32_pack1(a1, slane, c_base + 1u, ${momArgs}),
-      sg32_pack1(a2, slane, c_base + 2u, ${momArgs}),
-      sg32_pack1(a3, slane, c_base + 3u, ${momArgs})
-    );
+    let p0 = sg32_pack1(a0);
+    let p1 = sg32_pack1(a1);
+    let p2 = sg32_pack1(a2);
+    let p3 = sg32_pack1(a3);
+    var mv = *ep_mv;
+    mv = select(mv, p0.mv, slane == c_lane + 0u);
+    mv = select(mv, p1.mv, slane == c_lane + 1u);
+    mv = select(mv, p2.mv, slane == c_lane + 2u);
+    mv = select(mv, p3.mv, slane == c_lane + 3u);
+    *ep_mv = mv;
+    out_q = vec4<u32>(p0.q, p1.q, p2.q, p3.q);
   } else {
     let b0 = (h * 4u) * 4u + (slane / sg_size);
-    sg_sub_store(a0, b0 + 0u, sg_id);
-    sg_sub_store(a1, b0 + 4u, sg_id);
-    sg_sub_store(a2, b0 + 8u, sg_id);
-    sg_sub_store(a3, b0 + 12u, sg_id);
+    let s0 = sg_sub_reduce(a0);
+    let s1 = sg_sub_reduce(a1);
+    let s2 = sg_sub_reduce(a2);
+    let s3 = sg_sub_reduce(a3);
+    if (sg_id == 0u) {
+      sh_sg[b0 + 0u] = s0;
+      sh_sg[b0 + 4u] = s1;
+      sh_sg[b0 + 8u] = s2;
+      sh_sg[b0 + 12u] = s3;
+    }
     workgroupBarrier();
     if (slane < 4u) {
       let rb = (h * 4u + slane) * 4u;
@@ -2421,14 +2445,27 @@ function buildShaders(cfg) {
         decls: sgOps.decls,
         entryArgs: sgOps.entryArgs,
         localHeader: '',
-        emit: ({ accVar, cStart, cEnd, hrExpr, yRowExpr, momMode, writeY8Expr = 'true' }) =>
-          rep(cEnd - cStart, (idx) => {
+        emit: ({ accVar, cStart, cEnd, hrExpr, yRowExpr, momMode, writeY8Expr = 'true' }) => {
+          // Hoist all divergent moment stores out of the unrolled channel reductions
+          // (crbug.com/535116173 on Windows D3D12/NVIDIA): Phase 1 runs every
+          // subgroupAdd/Min/Max in uniform control flow and captures channel `idx`
+          // into lane `idx & 31` via branchless select(); Phase 2 issues a single
+          // coalesced warp store per <=32-channel batch after all reductions finish.
+          const nCh = cEnd - cStart;
+          const nReg = Math.ceil(nCh / 32);
+          const alwaysWriteY8 = writeY8Expr === 'true';
+          let out = rep(nReg, (b) => `  var ep_mv_${b} = vec4<f32>(0.0);\n`);
+          if (!alwaysWriteY8) {
+            out += `  let ep_write_y8 = ${writeY8Expr};\n`;
+          }
+          out += rep(nCh, (idx) => {
             const c = cStart + idx;
-            const momWrite = momMode === 'ext_and_main'
-              ? `mom_ext[(${hrExpr}) * ${cs}u + ${c}u] = mv;\n      mom_main[(row_idx * 2u + sg) * ${cs}u + ${c}u] = mv;`
-              : momMode === 'ext_only'
-                ? `mom_ext[(${hrExpr}) * ${cs}u + ${c}u] = mv;`
-                : `mom_main[(${hrExpr}) * ${cs}u + ${c}u] = mv;`;
+            const regIdx = Math.floor(idx / 32);
+            const laneIdx = idx & 31;
+            const yStore = storeY(yRowExpr, c, 'pack4x8unorm((f - vec4<f32>(lmn)) * inv)');
+            const yStoreBlock = alwaysWriteY8
+              ? `    ${yStore}`
+              : `    if (ep_write_y8) {\n      ${yStore}\n    }`;
             if (norm === 'none') {
               return `  {
     let f = vec4<f32>(${accVar}.v_${idx}${sw});
@@ -2436,13 +2473,8 @@ function buildShaders(cfg) {
     let lmx = ${sgOps.max('max(max(f.x, f.y), max(f.z, f.w))')};
     let sp = lmx - lmn;
     let inv = select(0.0, 1.0 / sp, sp > 1e-7);
-    if (${writeY8Expr}) {
-      ${storeY(yRowExpr, c, 'pack4x8unorm((f - vec4<f32>(lmn)) * inv)')}
-    }
-    if (slane == 0u) {
-      let mv = vec4<f32>(0.0, 0.0, lmn, sp);
-      ${momWrite}
-    }
+${yStoreBlock}
+    ep_mv_${regIdx} = select(ep_mv_${regIdx}, vec4<f32>(0.0, 0.0, lmn, sp), slane == ${laneIdx}u);
   }\n`;
             }
             return `  {
@@ -2453,15 +2485,25 @@ function buildShaders(cfg) {
     let lmx = ${sgOps.max('max(max(f.x, f.y), max(f.z, f.w))')};
     let sp = lmx - lmn;
     let inv = select(0.0, 1.0 / sp, sp > 1e-7);
-    if (${writeY8Expr}) {
-      ${storeY(yRowExpr, c, 'pack4x8unorm((f - vec4<f32>(lmn)) * inv)')}
-    }
-    if (slane == 0u) {
-      let mv = vec4<f32>(ls, lq, lmn, sp);
-      ${momWrite}
-    }
+${yStoreBlock}
+    ep_mv_${regIdx} = select(ep_mv_${regIdx}, vec4<f32>(ls, lq, lmn, sp), slane == ${laneIdx}u);
   }\n`;
-          }),
+          });
+          for (let b = 0; b < nReg; b++) {
+            const batchStart = cStart + b * 32;
+            const batchLen = Math.min(32, nCh - b * 32);
+            const momWrite = momMode === 'ext_and_main'
+              ? `mom_ext[(${hrExpr}) * ${cs}u + ep_c] = ep_mv_${b};\n    mom_main[(row_idx * 2u + sg) * ${cs}u + ep_c] = ep_mv_${b};`
+              : momMode === 'ext_only'
+                ? `mom_ext[(${hrExpr}) * ${cs}u + ep_c] = ep_mv_${b};`
+                : `mom_main[(${hrExpr}) * ${cs}u + ep_c] = ep_mv_${b};`;
+            out += `  if (slane < ${batchLen}u) {
+    let ep_c = ${batchStart}u + slane;
+    ${momWrite}
+  }\n`;
+          }
+          return out;
+        },
       };
     }
 
@@ -2486,20 +2528,38 @@ function buildShaders(cfg) {
         entryArgs: ',\n             @builtin(subgroup_size) sg_size : u32,\n             @builtin(subgroup_invocation_id) sg_id : u32',
         localHeader: '  let h = lid.y * 2u + sg;\n',
         emit: ({ accVar, cStart, cEnd, hrExpr, yRowExpr, momMode, writeY8Expr = 'true' }) => {
+          const nCh = cEnd - cStart;
+          const nReg = Math.ceil(nCh / 32);
+          const alwaysWriteY8 = writeY8Expr === 'true';
           const modeCode = momMode === 'ext_and_main' ? '1u' : momMode === 'ext_only' ? '2u' : '0u';
           const extOff = momMode === 'main' ? '0u' : `(${hrExpr}) * ${cs}u`;
           const mainOff = momMode === 'ext_only' ? '0u' : `(row_idx * 2u + sg) * ${cs}u`;
           let out = `  let ep_ext_off = ${extOff};\n  let ep_main_off = ${mainOff};\n`;
-          for (let idx = 0; idx < cEnd - cStart; idx += 4) {
+          out += rep(nReg, (b) => `  var ep_mv_${b} = vec4<f32>(0.0);\n`);
+          if (!alwaysWriteY8) {
+            out += `  let ep_write_y8 = ${writeY8Expr};\n`;
+          }
+          for (let idx = 0; idx < nCh; idx += 4) {
             const c = cStart + idx;
-            out += `  {
-    let qw = reduce_pack4_sg(${accVar}.v_${idx}, ${accVar}.v_${idx + 1}, ${accVar}.v_${idx + 2}, ${accVar}.v_${idx + 3}, h, slane, sg_size, sg_id, ${c}u, ep_ext_off, ep_main_off, ${modeCode});
-    if (${writeY8Expr}) {
-      ${storeY(yRowExpr, c, 'qw.x')}
+            const regIdx = Math.floor(idx / 32);
+            const laneBase = idx & 31;
+            const yStores = `      ${storeY(yRowExpr, c, 'qw.x')}
       ${storeY(yRowExpr, c + 1, 'qw.y')}
       ${storeY(yRowExpr, c + 2, 'qw.z')}
-      ${storeY(yRowExpr, c + 3, 'qw.w')}
-    }
+      ${storeY(yRowExpr, c + 3, 'qw.w')}`;
+            const yStoreBlock = alwaysWriteY8
+              ? yStores.replace(/^ {6}/gm, '    ')
+              : `    if (ep_write_y8) {\n${yStores}\n    }`;
+            out += `  {
+    let qw = reduce_pack4_sg(${accVar}.v_${idx}, ${accVar}.v_${idx + 1}, ${accVar}.v_${idx + 2}, ${accVar}.v_${idx + 3}, h, slane, sg_size, sg_id, ${c}u, ${laneBase}u, &ep_mv_${regIdx}, ep_ext_off, ep_main_off, ${modeCode});
+${yStoreBlock}
+  }\n`;
+          }
+          for (let b = 0; b < nReg; b++) {
+            const batchStart = cStart + b * 32;
+            const batchLen = Math.min(32, nCh - b * 32);
+            out += `  if (sg_size == 32u && slane < ${batchLen}u) {
+    write_mom(${batchStart}u + slane, ep_mv_${b}, ep_ext_off, ep_main_off, ${modeCode});
   }\n`;
           }
           return out;
@@ -3682,9 +3742,24 @@ function buildShadersLowMem128(cfg) {
         decls: sgOps.decls,
         entryArgs: sgOps.entryArgs,
         localHeader: '',
-        emit: ({ accVar, cStart, cEnd, hrExpr, storeMode, momOffExpr, alsoWriteMomMain = false, writeY8Expr = 'true' }) =>
-          rep(cEnd - cStart, (idx) => {
+        emit: ({ accVar, cStart, cEnd, hrExpr, storeMode, momOffExpr, alsoWriteMomMain = false, writeY8Expr = 'true' }) => {
+          // Hoist all divergent moment stores out of the unrolled channel reductions
+          // (crbug.com/535116173 on Windows D3D12/NVIDIA): see buildStdEpilogue.
+          const nCh = cEnd - cStart;
+          const nReg = Math.ceil(nCh / 32);
+          const alwaysWriteY8 = writeY8Expr === 'true';
+          let out = rep(nReg, (b) => `  var ep_mv_${b} = vec4<f32>(0.0);\n`);
+          if (!alwaysWriteY8) {
+            out += `  let ep_write_y8 = ${writeY8Expr};\n`;
+          }
+          out += rep(nCh, (idx) => {
             const c = cStart + idx;
+            const regIdx = Math.floor(idx / 32);
+            const laneIdx = idx & 31;
+            const yStore = storeY(storeMode, c, 'pack4x8unorm((f - vec4<f32>(lmn)) * inv)');
+            const yStoreBlock = alwaysWriteY8
+              ? `    ${yStore}`
+              : `    if (ep_write_y8) {\n      ${yStore}\n    }`;
             if (norm === 'none') {
               return `  {
     let f = vec4<f32>(${accVar}.v_${idx}${sw});
@@ -3692,14 +3767,8 @@ function buildShadersLowMem128(cfg) {
     let lmx = ${sgOps.max('max(max(f.x, f.y), max(f.z, f.w))')};
     let sp = lmx - lmn;
     let inv = select(0.0, 1.0 / sp, sp > 1e-7);
-    if (${writeY8Expr}) {
-      ${storeY(storeMode, c, 'pack4x8unorm((f - vec4<f32>(lmn)) * inv)')}
-    }
-    if (slane == 0u) {
-      let mv = vec4<f32>(0.0, 0.0, lmn, sp);
-      mom[${momOffExpr} + (${hrExpr}) * ${cs}u + ${c}u] = mv;
-      ${alsoWriteMomMain ? `mom[${MOM_MAIN_OFF}u + (row_idx * 2u + sg) * ${cs}u + ${c}u] = mv;` : ''}
-    }
+${yStoreBlock}
+    ep_mv_${regIdx} = select(ep_mv_${regIdx}, vec4<f32>(0.0, 0.0, lmn, sp), slane == ${laneIdx}u);
   }\n`;
             }
             return `  {
@@ -3710,16 +3779,21 @@ function buildShadersLowMem128(cfg) {
     let lmx = ${sgOps.max('max(max(f.x, f.y), max(f.z, f.w))')};
     let sp = lmx - lmn;
     let inv = select(0.0, 1.0 / sp, sp > 1e-7);
-    if (${writeY8Expr}) {
-      ${storeY(storeMode, c, 'pack4x8unorm((f - vec4<f32>(lmn)) * inv)')}
-    }
-    if (slane == 0u) {
-      let mv = vec4<f32>(ls, lq, lmn, sp);
-      mom[${momOffExpr} + (${hrExpr}) * ${cs}u + ${c}u] = mv;
-      ${alsoWriteMomMain ? `mom[${MOM_MAIN_OFF}u + (row_idx * 2u + sg) * ${cs}u + ${c}u] = mv;` : ''}
-    }
+${yStoreBlock}
+    ep_mv_${regIdx} = select(ep_mv_${regIdx}, vec4<f32>(ls, lq, lmn, sp), slane == ${laneIdx}u);
   }\n`;
-          }),
+          });
+          for (let b = 0; b < nReg; b++) {
+            const batchStart = cStart + b * 32;
+            const batchLen = Math.min(32, nCh - b * 32);
+            out += `  if (slane < ${batchLen}u) {
+    let ep_c = ${batchStart}u + slane;
+    mom[${momOffExpr} + (${hrExpr}) * ${cs}u + ep_c] = ep_mv_${b};
+    ${alsoWriteMomMain ? `mom[${MOM_MAIN_OFF}u + (row_idx * 2u + sg) * ${cs}u + ep_c] = ep_mv_${b};` : ''}
+  }\n`;
+          }
+          return out;
+        },
       };
     }
 
@@ -3740,19 +3814,37 @@ function buildShadersLowMem128(cfg) {
         entryArgs: ',\n             @builtin(subgroup_size) sg_size : u32,\n             @builtin(subgroup_invocation_id) sg_id : u32',
         localHeader: '  let h = lid.y * 2u + sg;\n',
         emit: ({ accVar, cStart, cEnd, hrExpr, storeMode, momOffExpr, alsoWriteMomMain = false, writeY8Expr = 'true' }) => {
+          const nCh = cEnd - cStart;
+          const nReg = Math.ceil(nCh / 32);
+          const alwaysWriteY8 = writeY8Expr === 'true';
           const momOff = `${momOffExpr} + (${hrExpr}) * ${cs}u`;
           const mainOff = alsoWriteMomMain ? `${MOM_MAIN_OFF}u + (row_idx * 2u + sg) * ${cs}u` : '0u';
           let out = `  let ep_mom_off = ${momOff};\n  let ep_main_off = ${mainOff};\n`;
-          for (let idx = 0; idx < cEnd - cStart; idx += 4) {
+          out += rep(nReg, (b) => `  var ep_mv_${b} = vec4<f32>(0.0);\n`);
+          if (!alwaysWriteY8) {
+            out += `  let ep_write_y8 = ${writeY8Expr};\n`;
+          }
+          for (let idx = 0; idx < nCh; idx += 4) {
             const c = cStart + idx;
-            out += `  {
-    let qw = reduce_pack4_sg(${accVar}.v_${idx}, ${accVar}.v_${idx + 1}, ${accVar}.v_${idx + 2}, ${accVar}.v_${idx + 3}, h, slane, sg_size, sg_id, ${c}u, ep_mom_off, ep_main_off, ${alsoWriteMomMain});
-    if (${writeY8Expr}) {
-      ${storeY(storeMode, c, 'qw.x')}
+            const regIdx = Math.floor(idx / 32);
+            const laneBase = idx & 31;
+            const yStores = `      ${storeY(storeMode, c, 'qw.x')}
       ${storeY(storeMode, c + 1, 'qw.y')}
       ${storeY(storeMode, c + 2, 'qw.z')}
-      ${storeY(storeMode, c + 3, 'qw.w')}
-    }
+      ${storeY(storeMode, c + 3, 'qw.w')}`;
+            const yStoreBlock = alwaysWriteY8
+              ? yStores.replace(/^ {6}/gm, '    ')
+              : `    if (ep_write_y8) {\n${yStores}\n    }`;
+            out += `  {
+    let qw = reduce_pack4_sg(${accVar}.v_${idx}, ${accVar}.v_${idx + 1}, ${accVar}.v_${idx + 2}, ${accVar}.v_${idx + 3}, h, slane, sg_size, sg_id, ${c}u, ${laneBase}u, &ep_mv_${regIdx}, ep_mom_off, ep_main_off, ${alsoWriteMomMain});
+${yStoreBlock}
+  }\n`;
+          }
+          for (let b = 0; b < nReg; b++) {
+            const batchStart = cStart + b * 32;
+            const batchLen = Math.min(32, nCh - b * 32);
+            out += `  if (sg_size == 32u && slane < ${batchLen}u) {
+    write_mom(${batchStart}u + slane, ep_mv_${b}, ep_mom_off, ep_main_off, ${alsoWriteMomMain});
   }\n`;
           }
           return out;
@@ -5785,6 +5877,13 @@ async function setupNetInner(device, safetensorBytes, callbackUI, modelEntry = {
     outBufBytes,
     hasF16,
   });
+  const adInfo = device.__adapterInfo || device.adapterInfo || {};
+  const sgMin = adInfo.subgroupMinSize | 0;
+  const sgMax = adInfo.subgroupMaxSize | 0;
+  plan.subgroupMode = subgroupModeLabel(hasF16 ? subgroupMode : 'none');
+  plan.subgroupRange = device.features?.has?.('subgroups') && sgMin > 0 && sgMax > 0
+    ? `${sgMin}-${sgMax}`
+    : 'none';
   device.__v4LastPlan = plan;
   console.info(formatV4PlanDiagnostic(plan, d));
 
@@ -6660,6 +6759,10 @@ const load = async (device, weightPath) => {
   const buf = await fetch(weightPath).then((r) => r.arrayBuffer());
   return setupNet(device, new Uint8Array(buf));
 };
+
+export function __buildShadersForTest(cfg, lowMem128 = false) {
+  return lowMem128 ? buildShadersLowMem128(cfg) : buildShaders(cfg);
+}
 
 export const supportsGpuNativeIO = true;
 export default { load, setupNet, warmupV4CorePipelines, supportsF32Fallback, supportsGpuNativeIO };

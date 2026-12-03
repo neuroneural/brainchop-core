@@ -522,6 +522,7 @@ async function segmentInternal(
       assetPath: options.assetPath,
       timeoutMs: options.timeoutMs,
       webgpuMode: options.webgpuMode,
+      disableSubgroups: options.disableSubgroups,
       onLog: options.onLog,
       onProgress: options.onProgress,
     }

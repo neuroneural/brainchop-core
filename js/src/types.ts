@@ -127,6 +127,11 @@ export interface SegmentOptions {
    */
   webgpuMode?: WebGpuMode
   /**
+   * Disable WebGPU Tier-1 subgroup reductions and use the loop-free shared-memory
+   * epilogue (`shared-8KiB`) instead. Diagnostic escape hatch for driver bugs.
+   */
+  disableSubgroups?: boolean
+  /**
    * Run the segmentation in a Web Worker instead of on the calling thread.
    * Strongly recommended in a page that must stay responsive, and required to
    * avoid blocking the main thread on `webgl2`.

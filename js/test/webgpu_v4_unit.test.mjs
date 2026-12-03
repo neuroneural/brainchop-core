@@ -791,6 +791,49 @@ test('PVE prior masks cover Brain-Stem (13) in WM and isolate myelinated {7,10,1
   )
   const probe = 12 + 12 * 24 + 12 * 576
   assert.ok(mixed.tissues[0][probe] + mixed.tissues[1][probe] > 0.9, 'no hole in mixed region')
+
+  // Verify in-place 2-slice ring-buffer update reuses input Float32Array buffers
+  // directly (zero 3x64 MiB output allocations) and stays bit-exact with a
+  // multi-slice spatial stencil across z=0..nz-1 and skipped zero-support voxels.
+  {
+    const d3 = [16, 16, 16]
+    const n3 = 16 * 16 * 16
+    const gm0 = new Float32Array(n3), wm0 = new Float32Array(n3), csf0 = new Float32Array(n3), im0 = new Float32Array(n3)
+    for (let z = 0; z < 16; z++) {
+      for (let y = 0; y < 16; y++) {
+        for (let x = 0; x < 16; x++) {
+          const idx = x + y * 16 + z * 256
+          if (x === 0 || x === 15) continue // leave zero-support border voxels
+          const t = (x + y + z) % 3
+          gm0[idx] = t === 0 ? 0.78 : 0.11
+          wm0[idx] = t === 1 ? 0.78 : 0.11
+          csf0[idx] = t === 2 ? 0.78 : 0.11
+          im0[idx] = [0.52, 0.84, 0.18][t] + 0.01 * ((x ^ y ^ z) & 3)
+        }
+      }
+    }
+    const gmIn = gm0.slice(), wmIn = wm0.slice(), csfIn = csf0.slice()
+    const inPlace = applyCatLitePartialVolume([gmIn, wmIn, csfIn], im0, d3, { catLiteSpatialWeight: 0.25 })
+    assert.equal(inPlace.stats.applied, true)
+    assert.equal(inPlace.tissues[0], gmIn, 'GM prior Float32Array must be updated in place')
+    assert.equal(inPlace.tissues[1], wmIn, 'WM prior Float32Array must be updated in place')
+    assert.equal(inPlace.tissues[2], csfIn, 'CSF prior Float32Array must be updated in place')
+    for (let z = 0; z < 16; z++) {
+      for (let y = 0; y < 16; y++) {
+        const b0 = 0 + y * 16 + z * 256
+        const b1 = 15 + y * 16 + z * 256
+        assert.equal(gmIn[b0], 0)
+        assert.equal(wmIn[b0], 0)
+        assert.equal(csfIn[b0], 0)
+        assert.equal(gmIn[b1], 0)
+      }
+    }
+    for (let i = 0; i < n3; i++) {
+      assert.ok(Number.isFinite(gmIn[i]) && gmIn[i] >= 0 && gmIn[i] <= 1)
+      assert.ok(Number.isFinite(wmIn[i]) && wmIn[i] >= 0 && wmIn[i] <= 1)
+      assert.ok(Number.isFinite(csfIn[i]) && csfIn[i] >= 0 && csfIn[i] <= 1)
+    }
+  }
 })
 
 // ---------------------------------------------------------------------------

@@ -314,7 +314,9 @@ function gaussianLogLikelihood(value, mean, sigma, logSigma) {
 /**
  * Return partial-volume [GM, WM, CSF] fractions (`tissues`) in native voxel order.
  * `volumes` must be [GM, WM, CSF] model probabilities in the same orientation
- * as `intensity`; they are modified in place by support cleanup.
+ * as `intensity`; they are updated in place (first by support cleanup, then via
+ * a 2-slice ring buffer so the 6-neighbor stencil sees unmodified priors without
+ * allocating three extra 64 MiB Float32Array volumes).
  */
 export function applyCatLitePartialVolume(volumes, intensity, shape, options = {}) {
   const {
@@ -332,7 +334,6 @@ export function applyCatLitePartialVolume(volumes, intensity, shape, options = {
   } = options;
   const statOptions = { priorPower, minSupport, minSeparation, sigmaFloor };
   const [nx, ny, nz] = shape;
-  const length = intensity.length;
   const useMask = minSupport > 0 && minSupport <= 1;
   const { componentCount, removedVoxels, supportMask } = retainPrincipalSupport(volumes, shape, minSupport);
   const supportCleanup = { componentCount, removedVoxels };
@@ -352,16 +353,18 @@ export function applyCatLitePartialVolume(volumes, intensity, shape, options = {
   const tissueStats = estimateStats(fit, statOptions);
   if (!tissueStats.applied) return { tissues: volumes, stats: tissueStats };
   // Only corrected values are needed from here on. Release the larger caches
-  // before allocating the three full-volume output maps.
+  // before updating the three prior volumes in place via a 2-slice ring buffer
+  // (1.5 MiB at 256^3 instead of 192 MiB for three extra full-volume outputs).
   fit.indices = fit.weightCsf = fit.weightGm = fit.weightWm = null;
 
   const [muCsf, muGm, muWm] = tissueStats.means;
   const [sigmaCsf, sigmaGm, sigmaWm] = tissueStats.sigmas;
   const [gm, wm, csf] = volumes;
-  const gmOutput = new Float32Array(length);
-  const wmOutput = new Float32Array(length);
-  const csfOutput = new Float32Array(length);
   const plane = nx * ny;
+  const sliceRing = [
+    [new Float32Array(plane), new Float32Array(plane), new Float32Array(plane)],
+    [new Float32Array(plane), new Float32Array(plane), new Float32Array(plane)],
+  ];
 
   const mixGcMean = 0.5 * (muCsf + muGm);
   const mixGwMean = 0.5 * (muGm + muWm);
@@ -377,9 +380,16 @@ export function applyCatLitePartialVolume(volumes, intensity, shape, options = {
   let fittedVoxel = 0;
 
   for (let z = 0; z < nz; z++) {
+    const cur = sliceRing[z & 1];
+    const curGm = cur[0], curWm = cur[1], curCsf = cur[2];
+    curGm.fill(0);
+    curWm.fill(0);
+    curCsf.fill(0);
+
     for (let y = 0; y < ny; y++) {
-      let index = z * plane + y * nx;
-      for (let x = 0; x < nx; x++, index++) {
+      let s = y * nx;
+      let index = z * plane + s;
+      for (let x = 0; x < nx; x++, index++, s++) {
         if (useMask && supportMask[index] !== 2) continue;
         const g = Math.max(0, gm[index]), w = Math.max(0, wm[index]), c = Math.max(0, csf[index]);
         const raw = g + w + c;
@@ -468,17 +478,34 @@ export function applyCatLitePartialVolume(volumes, intensity, shape, options = {
         const csfWmDominance = clamp((csfWmMinimum - pg) / (csfWmMinimum + EPSILON), 0, 1);
         const csfWmContact = clamp(4 * pc * pw, 0, 1);
         const topologyGate = (1 - csfWmContact * csfWmDominance) ** 2;
-        gmOutput[index] = clamp(gmFraction * support * topologyGate, 0, 1);
+        curGm[s] = clamp(gmFraction * support * topologyGate, 0, 1);
         // GM removed by the gate goes to WM/CSF so the three maps still sum to support.
         const restScale = (1 - gmFraction * topologyGate) / Math.max(wmFraction + csfFraction, EPSILON);
-        wmOutput[index] = clamp(wmFraction * restScale * support, 0, 1);
-        csfOutput[index] = clamp(csfFraction * restScale * support, 0, 1);
+        curWm[s] = clamp(wmFraction * restScale * support, 0, 1);
+        curCsf[s] = clamp(csfFraction * restScale * support, 0, 1);
       }
     }
+
+    // Slice z - 1 is never read by slices >= z + 1 (6-neighbor stencil only
+    // reaches z +/- 1), so flushing it in place is bit-exact with out-of-place.
+    if (z > 0) {
+      const prev = sliceRing[(z - 1) & 1];
+      const prevOff = (z - 1) * plane;
+      gm.set(prev[0], prevOff);
+      wm.set(prev[1], prevOff);
+      csf.set(prev[2], prevOff);
+    }
+  }
+  if (nz > 0) {
+    const last = sliceRing[(nz - 1) & 1];
+    const lastOff = (nz - 1) * plane;
+    gm.set(last[0], lastOff);
+    wm.set(last[1], lastOff);
+    csf.set(last[2], lastOff);
   }
 
   return {
-    tissues: [gmOutput, wmOutput, csfOutput],
+    tissues: volumes,
     stats: {
       applied: true,
       tissueMeans: { csf: muCsf, gray: muGm, white: muWm },

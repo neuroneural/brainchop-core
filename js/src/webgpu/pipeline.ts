@@ -158,9 +158,6 @@ async function popErrorScopeBounded(dev: GPUDevice, timeoutMs: number): Promise<
       scopePromise,
       new Promise<null>((resolve) => {
         timer = setTimeout(() => resolve(null), Math.max(1, timeoutMs))
-        if (typeof (timer as unknown as { unref?: () => void }).unref === 'function') {
-          ;(timer as unknown as { unref: () => void }).unref()
-        }
       }),
     ])
   } catch {
@@ -493,9 +490,6 @@ async function runV4Inference(params: {
               log,
             ))
           }, timeoutMs)
-          if (typeof (timer as unknown as { unref?: () => void }).unref === 'function') {
-            ;(timer as unknown as { unref: () => void }).unref()
-          }
         }),
       ]
       if (dev.lost && typeof dev.lost.then === 'function') {

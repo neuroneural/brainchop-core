@@ -60,9 +60,6 @@ function withBoundedTimeout<T>(
       timedOut = true
       reject(makeError())
     }, timeoutMs)
-    if (typeof (timer as unknown as { unref?: () => void }).unref === 'function') {
-      ;(timer as unknown as { unref: () => void }).unref()
-    }
   })
   return Promise.race([wrapped, timeoutPromise]).finally(() => {
     if (timer !== undefined) clearTimeout(timer)

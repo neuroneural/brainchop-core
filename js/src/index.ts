@@ -335,9 +335,6 @@ async function runInWorker(
           reject(new BrainchopError('inference-failed',
             `the segmentation did not finish within ${limit} ms`))
         }, limit)
-        if (typeof (timer as unknown as { unref?: () => void }).unref === 'function') {
-          ;(timer as unknown as { unref: () => void }).unref()
-        }
         const health = getSessionHealth()
         const hostContext = {
           maxTouchPoints: typeof navigator !== 'undefined' && typeof navigator.maxTouchPoints === 'number'

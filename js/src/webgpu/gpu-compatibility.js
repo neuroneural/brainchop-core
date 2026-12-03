@@ -134,7 +134,6 @@ function raceWithTimeout(promise, timeoutMs, makeTimeoutError, onLateResolve = n
       timedOut = true;
       reject(makeTimeoutError());
     }, timeoutMs);
-    if (typeof timer?.unref === 'function') timer.unref();
   });
   return Promise.race([wrapped, timeoutPromise]).finally(() => {
     clearTimeout(timer);
@@ -1333,16 +1332,18 @@ export async function checkDeviceLost(device, waitMs = 50) {
   if (!device) return false;
   if (device.__isLost) return true;
   if (!device.lost || typeof device.lost.then !== 'function') return false;
+  let timer;
   return Promise.race([
     device.lost.then((info) => {
       device.__isLost = true;
       return info?.reason !== 'destroyed';
     }).catch(() => Boolean(device.__isLost)),
     new Promise((resolve) => {
-      const t = setTimeout(() => resolve(Boolean(device.__isLost)), waitMs);
-      if (typeof t?.unref === 'function') t.unref();
+      timer = setTimeout(() => resolve(Boolean(device.__isLost)), waitMs);
     }),
-  ]);
+  ]).finally(() => {
+    clearTimeout(timer);
+  });
 }
 
 export function classifyWebGpuFailure(error, device = null, isLostHint = false) {

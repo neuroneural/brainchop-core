@@ -3,15 +3,24 @@ import {
   acquireDevice,
   canonicalModelName,
   checkSupport,
+  WEBGPU_ADAPTER_TIMEOUT_MS,
   WEBGPU_MIN_BUFFER_BYTES,
+  type DeviceReport,
 } from './device.js'
-import { acquireGlContext, checkWebgl2Support, releaseGlContext } from './webgl2.js'
+import { acquireGlContext, checkWebgl2Support, releaseGlContext, type Webgl2Report } from './webgl2.js'
 import { isWebgl2RuntimeFailure } from './webgl2-errors.js'
+import { isWebGpuRuntimeFailure } from './webgpu-errors.js'
+import { getSessionHealth, resetSessionHealth, setSessionHealth } from './session-state.js'
 import { gunzip, gzip, isGzip } from './gzip.js'
 import { assetUrl, CPU_TIMEOUT_MS, run } from './run.js'
 import { MODEL_BINS, MODULES } from './modules.js'
 import { COLORMAPS } from './colormaps.js'
 import { runWebGpuSegment, runWebGpuTissues, disposeWebGpuResources } from './webgpu/pipeline.js'
+import {
+  clearV4ProfileCache,
+  exportV4ProfileCacheEntries,
+  importV4ProfileCacheEntries,
+} from './webgpu/gpu-compatibility.js'
 import type {
   Backend, ModelInfo, ModelName, SegmentOptions, SegmentResult, TissueOptions, TissueResult, TissueMaps,
 } from './types.js'
@@ -24,10 +33,12 @@ export {
   ACTIVATION_BYTES,
   activationBytes,
   WEBGPU_MIN_BUFFER_BYTES,
+  WEBGPU_ADAPTER_TIMEOUT_MS,
+  WEBGPU_DEVICE_TIMEOUT_MS,
   v4StdBufferBytes,
   canonicalModelName,
 } from './device.js'
-export type { DeviceReport } from './device.js'
+export type { DeviceReport, DeviceAcquireOptions } from './device.js'
 export {
   checkWebgl2Support, acquireGlContext, releaseGlContext, GL_ACTIVATION_BYTES,
 } from './webgl2.js'
@@ -191,10 +202,6 @@ interface PersistentWorkerEntry {
 
 let singletonWorker: PersistentWorkerEntry | null = null
 let workerQueue: Promise<unknown> = Promise.resolve()
-// Sticky per-session marker set when `auto` observes a WebGL2 runtime failure
-// (context loss / OOM / software-rasteriser abort) and falls back to CPU, so
-// subsequent auto calls skip repeatedly resetting the user's GPU driver.
-let webgl2RuntimeUnhealthy = false
 
 function terminateSingletonWorker(): void {
   const entry = singletonWorker
@@ -225,7 +232,7 @@ function scheduleWorkerIdleDispose(entry: PersistentWorkerEntry): void {
 export function disposeWorker(): void {
   terminateSingletonWorker()
   disposeWebGpuResources()
-  webgl2RuntimeUnhealthy = false
+  resetSessionHealth()
 }
 
 /**
@@ -283,6 +290,21 @@ async function runInWorker(
           const message = event.data
           if (message.type === 'log') { onLog?.(message.line); return }
           if (message.type === 'progress') { onProgress?.(message.event); return }
+          if (message.type === 'profile-cache') {
+            if (message.action === 'write' && message.storageKey && message.payload) {
+              importV4ProfileCacheEntries({ [message.storageKey]: message.payload })
+            } else if (message.action === 'clear') {
+              clearV4ProfileCache(null, message.storageKey ?? null)
+            }
+            return
+          }
+          if (message.type === 'backend-health') {
+            setSessionHealth({
+              webgpuUnhealthy: Boolean(message.webgpuUnhealthy),
+              webgl2Unhealthy: Boolean(message.webgl2Unhealthy),
+            }, false)
+            return
+          }
           if (message.type === 'done') {
             resolve({
               image: message.image, mask: message.mask, tissues: message.tissues,
@@ -290,6 +312,7 @@ async function runInWorker(
             })
             return
           }
+          if (message.resetWorker) hardReset = true
           reject(new BrainchopError(message.code, message.message, message.log))
         }
         worker.onerror = (event) => {
@@ -304,13 +327,28 @@ async function runInWorker(
         }
 
         const named = options.backend && options.backend !== 'auto' ? options.backend : null
-        const limit = options.timeoutMs ?? (named && named !== 'cpu' ? 120_000 : CPU_TIMEOUT_MS)
+        // Give the worker's own 120s GPU watchdog a 5s head start when no
+        // explicit timeoutMs was passed so inner diagnostic logs & errors surface.
+        const limit = options.timeoutMs ?? (named && named !== 'cpu' ? 125_000 : CPU_TIMEOUT_MS)
         timer = setTimeout(() => {
           hardReset = true
           reject(new BrainchopError('inference-failed',
             `the segmentation did not finish within ${limit} ms`))
         }, limit)
-        worker.postMessage({ input, options: rest, tissueMode })
+        if (typeof (timer as unknown as { unref?: () => void }).unref === 'function') {
+          ;(timer as unknown as { unref: () => void }).unref()
+        }
+        const health = getSessionHealth()
+        const hostContext = {
+          maxTouchPoints: typeof navigator !== 'undefined' && typeof navigator.maxTouchPoints === 'number'
+            ? navigator.maxTouchPoints
+            : undefined,
+          search: typeof location !== 'undefined' ? (location.search || '') : '',
+          profileCache: exportV4ProfileCacheEntries(),
+          webgpuUnhealthy: health.webgpuUnhealthy,
+          webgl2Unhealthy: health.webgl2Unhealthy,
+        }
+        worker.postMessage({ input, options: rest, tissueMode, hostContext })
       })
     } finally {
       clearTimeout(timer)
@@ -329,6 +367,57 @@ async function runInWorker(
   const run = workerQueue.then(executeJob, executeJob)
   workerQueue = run.then(() => {}, () => {})
   return run
+}
+
+interface FallbackAcquisition {
+  acquired: { backend: 'webgl2' | 'cpu'; glContext?: WebGL2RenderingContext; ownsContext: boolean } | null
+  gl: Webgl2Report | null
+  cpu: { supported: boolean; reasons: string[] }
+}
+
+/**
+ * Select and acquire the best non-WebGPU fallback backend (`webgl2` when
+ * confirmed non-software, otherwise threaded `cpu`, otherwise unmasked
+ * non-software `webgl2`).
+ */
+function acquireNonWebGpuFallback(options: SegmentOptions): FallbackAcquisition {
+  const cpu = checkCpuSupport()
+  const { webgl2Unhealthy } = getSessionHealth()
+  const gl = webgl2Unhealthy && cpu.supported ? null : checkWebgl2Support(options.model)
+
+  if (gl && gl.supported && gl.software === false) {
+    try {
+      return {
+        acquired: { backend: 'webgl2', glContext: acquireGlContext(), ownsContext: true },
+        gl,
+        cpu,
+      }
+    } catch (err) {
+      if (cpu.supported) {
+        setSessionHealth({ webgl2Unhealthy: true })
+        return { acquired: { backend: 'cpu', ownsContext: false }, gl, cpu }
+      }
+      throw err
+    }
+  }
+
+  if (cpu.supported) {
+    return { acquired: { backend: 'cpu', ownsContext: false }, gl, cpu }
+  }
+
+  if (gl && gl.supported && !gl.software) {
+    try {
+      return {
+        acquired: { backend: 'webgl2', glContext: acquireGlContext(), ownsContext: true },
+        gl,
+        cpu,
+      }
+    } catch {
+      return { acquired: null, gl, cpu }
+    }
+  }
+
+  return { acquired: null, gl, cpu }
 }
 
 /**
@@ -361,14 +450,20 @@ async function acquire(options: SegmentOptions): Promise<
   if (options.glContext)
     return { backend: 'webgl2', glContext: options.glContext, ownsContext: false }
 
+  const probeTimeoutMs = options.timeoutMs !== undefined
+    ? Math.min(options.timeoutMs, WEBGPU_ADAPTER_TIMEOUT_MS)
+    : WEBGPU_ADAPTER_TIMEOUT_MS
   const want = options.backend ?? 'auto'
   if (want === 'webgpu') {
     // Let pipeline.ts manage the cached owned device + Layer 3 safe-mode retry;
     // still run checkSupport() upfront when unavailable so explicit errors
     // ('no-webgpu', 'no-adapter', 'device-too-small') throw identically.
-    const probe = await checkSupport(options.model)
+    const probe = await checkSupport(options.model, { timeoutMs: probeTimeoutMs })
     if (!probe.supported) {
-      await acquireDevice(options.model) // throws exact BrainchopError code
+      if (probe.timedOut) {
+        throw new BrainchopError('no-adapter', probe.reasons[0] ?? 'requestAdapter timed out')
+      }
+      await acquireDevice(options.model, { timeoutMs: probeTimeoutMs }) // throws exact BrainchopError code
     }
     return { backend: 'webgpu', ownsContext: false }
   }
@@ -381,34 +476,24 @@ async function acquire(options: SegmentOptions): Promise<
     return { backend: 'cpu', ownsContext: false }
   }
 
-  const gpu = await checkSupport(options.model)
-  if (gpu.supported && !gpu.software)
-    return { backend: 'webgpu', ownsContext: false }
-
-  const cpu = checkCpuSupport()
-  const gl = webgl2RuntimeUnhealthy && cpu.supported ? null : checkWebgl2Support(options.model)
-  if (gl && gl.supported && gl.software === false) {
-    try {
-      return { backend: 'webgl2', glContext: acquireGlContext(), ownsContext: true }
-    } catch (err) {
-      if (cpu.supported) {
-        webgl2RuntimeUnhealthy = true
-        return { backend: 'cpu', ownsContext: false }
-      }
-      throw err
+  let gpu: DeviceReport | null = null
+  if (!getSessionHealth().webgpuUnhealthy) {
+    gpu = await checkSupport(options.model, { timeoutMs: probeTimeoutMs })
+    if (gpu.supported && !gpu.software)
+      return { backend: 'webgpu', ownsContext: false }
+    if (gpu.timedOut) {
+      setSessionHealth({ webgpuUnhealthy: true })
     }
   }
 
-  if (cpu.supported) return { backend: 'cpu', ownsContext: false }
-
-  if (gl && gl.supported && !gl.software)
-    return { backend: 'webgl2', glContext: acquireGlContext(), ownsContext: true }
+  const { acquired, gl, cpu } = acquireNonWebGpuFallback(options)
+  if (acquired) return acquired
 
   const soft = 'a software rasteriser, too slow and unreliable to run; make ' +
     'the page cross-origin isolated so the cpu backend can'
   throw new BrainchopError('no-webgpu',
     'no backend can run here.\n' +
-    `  WebGPU: ${gpu.supported ? soft : gpu.reasons.join('; ')}\n` +
+    `  WebGPU: ${gpu ? (gpu.supported ? soft : gpu.reasons.join('; ')) : 'previously failed on this device'}\n` +
     `  WebGL2: ${gl ? (gl.supported ? soft : gl.reasons.join('; ')) : 'previously failed on this device'}\n` +
     `  CPU:    ${cpu.reasons.join('; ')}`)
 }
@@ -492,7 +577,8 @@ async function segmentInternal(
   const bytes = compressed ? await gunzip(raw) : raw
   const wantGzip = options.gzipOutput ?? compressed
 
-  const { backend, device, glContext, ownsContext } = await acquire(options)
+  const isAuto = !options.device && !options.glContext && (!options.backend || options.backend === 'auto')
+  let { backend, device, glContext, ownsContext } = await acquire(options)
 
   const pack = async (data: Uint8Array): Promise<ArrayBuffer> => {
     const out = wantGzip ? await gzip(data) : data
@@ -526,35 +612,68 @@ async function segmentInternal(
       onLog: options.onLog,
       onProgress: options.onProgress,
     }
-    if (tissueMode) {
-      const res = await runWebGpuTissues(req)
-      const [gm, wm, csf, brain] = await Promise.all([
-        pack(res.gm),
-        pack(res.wm),
-        pack(res.csf),
-        pack(res.brain),
-      ])
-      return {
-        image: gm,
-        tissues: { gm, wm, csf, brain },
+    try {
+      if (tissueMode) {
+        const res = await runWebGpuTissues(req)
+        const [gm, wm, csf, brain] = await Promise.all([
+          pack(res.gm),
+          pack(res.wm),
+          pack(res.csf),
+          pack(res.brain),
+        ])
+        return {
+          image: gm,
+          tissues: { gm, wm, csf, brain },
+          elapsedMs: res.elapsedMs,
+          backend: 'webgpu',
+          ranInWorker: false,
+        }
+      }
+      const res = await runWebGpuSegment(req)
+      const segmented: SegmentResult & { tissues?: TissueMaps } = {
+        image: await pack(res.image),
         elapsedMs: res.elapsedMs,
         backend: 'webgpu',
         ranInWorker: false,
       }
+      if (res.mask) segmented.mask = await pack(res.mask)
+      return segmented
+    } catch (err) {
+      if (isAuto && isWebGpuRuntimeFailure(err)) {
+        setSessionHealth({ webgpuUnhealthy: true })
+        disposeWebGpuResources()
+        let fallback: FallbackAcquisition | null = null
+        try {
+          fallback = acquireNonWebGpuFallback(options)
+        } catch {
+          fallback = null
+        }
+        if (fallback?.acquired) {
+          const reason = err instanceof Error ? err.message : String(err)
+          const target = fallback.acquired.backend
+          const label = target === 'webgl2' ? 'WebGL2' : 'threaded CPU'
+          options.onLog?.(`webgpu failed (${reason}); falling back to ${label} backend`)
+          options.onProgress?.({
+            stage: 'load',
+            progress: 0,
+            message: target === 'webgl2'
+              ? 'WebGPU unavailable — switching to WebGL2'
+              : 'WebGPU unavailable — switching to CPU',
+          })
+          backend = target
+          device = undefined
+          glContext = fallback.acquired.glContext
+          ownsContext = fallback.acquired.ownsContext
+        } else {
+          throw err
+        }
+      } else {
+        throw err
+      }
     }
-    const res = await runWebGpuSegment(req)
-    const segmented: SegmentResult & { tissues?: TissueMaps } = {
-      image: await pack(res.image),
-      elapsedMs: res.elapsedMs,
-      backend: 'webgpu',
-      ranInWorker: false,
-    }
-    if (res.mask) segmented.mask = await pack(res.mask)
-    return segmented
   }
 
   // --- WebGL2 / CPU WASM fallback paths ------------------------------------
-  const isAuto = !options.device && !options.glContext && (!options.backend || options.backend === 'auto')
   const runWasm = async (
     targetBackend: 'webgl2' | 'cpu',
     ctx?: WebGL2RenderingContext,
@@ -593,7 +712,7 @@ async function segmentInternal(
   let activeBackend: Backend = backend
   let result
   try {
-    result = await runWasm(backend, glContext, ownsContext)
+    result = await runWasm(backend as 'webgl2' | 'cpu', glContext, ownsContext)
   } catch (err) {
     if (
       isAuto &&
@@ -601,7 +720,7 @@ async function segmentInternal(
       isWebgl2RuntimeFailure(err) &&
       checkCpuSupport().supported
     ) {
-      webgl2RuntimeUnhealthy = true
+      setSessionHealth({ webgl2Unhealthy: true })
       const reason = err instanceof Error ? err.message : String(err)
       options.onLog?.(`webgl2 failed (${reason}); falling back to threaded CPU backend`)
       options.onProgress?.({

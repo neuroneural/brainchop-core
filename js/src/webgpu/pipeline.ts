@@ -4,7 +4,7 @@
 // reslicing entirely in JS + WebGPU with zero WASM binaries.
 
 import { BrainchopError } from '../error.js'
-import { acquireDevice, canonicalModelName } from '../device.js'
+import { acquireDevice, canonicalModelName, WEBGPU_DEVICE_TIMEOUT_MS } from '../device.js'
 import { MODEL_BINS } from '../modules.js'
 import { assetUrl } from '../run.js'
 import type {
@@ -49,6 +49,7 @@ const CONFORM_SHAPE: [number, number, number] = [CONFORM_DIM, CONFORM_DIM, CONFO
 const CONFORM_NVOX = CONFORM_DIM * CONFORM_DIM * CONFORM_DIM
 const DEFAULT_WEBGPU_TIMEOUT_MS = 120_000
 const INITIALIZATION_TIMEOUT_MS = 120_000
+const ERROR_SCOPE_TIMEOUT_MS = 2_000
 
 const TARGET_CLASSES_18 = new Set([1, 2, 5, 6, 13])
 const DK104_CORTICAL_FAMILY_OF = (cls: number): number =>
@@ -146,12 +147,35 @@ export function disposeWebGpuResources(): void {
   releaseBwLabelScratch()
 }
 
-async function getOwnedDevice(model: ModelName): Promise<GPUDevice> {
+async function popErrorScopeBounded(dev: GPUDevice, timeoutMs: number): Promise<GPUError | null> {
+  if ((dev as GPUDevice & { __isLost?: boolean }).__isLost) return null
+  if (typeof dev.popErrorScope !== 'function') return null
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const scopePromise = Promise.resolve().then(() => dev.popErrorScope())
+  scopePromise.catch(() => {})
+  try {
+    return await Promise.race([
+      scopePromise,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), Math.max(1, timeoutMs))
+        if (typeof (timer as unknown as { unref?: () => void }).unref === 'function') {
+          ;(timer as unknown as { unref: () => void }).unref()
+        }
+      }),
+    ])
+  } catch {
+    return null
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+async function getOwnedDevice(model: ModelName, timeoutMs?: number): Promise<GPUDevice> {
   if (sharedOwnedDevice && !(sharedOwnedDevice as GPUDevice & { __isLost?: boolean }).__isLost) {
     return sharedOwnedDevice
   }
   sharedOwnedDevice = null
-  const dev = await acquireDevice(model)
+  const dev = await acquireDevice(model, timeoutMs !== undefined ? { timeoutMs } : undefined)
   sharedOwnedDevice = dev
   return dev
 }
@@ -393,18 +417,25 @@ async function runV4Inference(params: {
   } = params
 
   const ownsDevice = !callerDevice
-  const initialDevice = callerDevice ?? await getOwnedDevice(model)
+  const acquireLimit = Math.min(
+    WEBGPU_DEVICE_TIMEOUT_MS,
+    Math.max(50, Math.floor(timeoutMs / 3)),
+  )
+  const initialDevice = callerDevice ?? await getOwnedDevice(model, acquireLimit)
   const modelEntry = buildV4ModelEntry(canonical, webgpuMode, disableSubgroups, tissueMode)
   const totalLayers = canonical === 'mindgrab' ? 25 : 13
 
   const runAttempt = async (dev: GPUDevice, entry: Record<string, unknown>) => {
     clearWorkspaceTimer(dev)
+    const devTagged = dev as GPUDevice & { __isLost?: boolean }
     const hasScopes =
       typeof dev.pushErrorScope === 'function' && typeof dev.popErrorScope === 'function'
     let oomScopeOpen = false
     let execute: V4ExecuteFn | null = null
     let timer: ReturnType<typeof setTimeout> | undefined
     let succeeded = false
+    let timedOut = false
+    let settled = false
 
     if (hasScopes) {
       dev.pushErrorScope('out-of-memory')
@@ -448,23 +479,44 @@ async function runV4Inference(params: {
         })
         return outputs
       })()
+      // Suppress late rejections if timeout or device.lost wins the race.
+      work.catch(() => {})
 
-      const outputs = await Promise.race([
+      const racers: Array<Promise<Array<Uint8Array | Float32Array>>> = [
         work,
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
+            timedOut = true
             reject(new BrainchopError(
               'inference-failed',
               `the ${model} WebGPU inference did not finish within ${timeoutMs} ms; the GPU device may have been lost`,
               log,
             ))
           }, timeoutMs)
+          if (typeof (timer as unknown as { unref?: () => void }).unref === 'function') {
+            ;(timer as unknown as { unref: () => void }).unref()
+          }
         }),
-      ])
+      ]
+      if (dev.lost && typeof dev.lost.then === 'function') {
+        racers.push(new Promise<never>((_, reject) => {
+          dev.lost.then((info) => {
+            devTagged.__isLost = true
+            if (!settled) {
+              reject(new Error(
+                `GPU device was lost during ${canonical} inference (${info?.message || info?.reason || 'unknown'})`,
+              ))
+            }
+          }).catch(() => {})
+        }))
+      }
+
+      const outputs = await Promise.race(racers)
+      settled = true
 
       if (oomScopeOpen) {
         oomScopeOpen = false
-        const oomError = await dev.popErrorScope()
+        const oomError = await popErrorScopeBounded(dev, Math.min(ERROR_SCOPE_TIMEOUT_MS, timeoutMs))
         if (oomError) {
           const err = new Error(
             `WebGPU out of memory (${oomError.message || 'allocation failed'})`,
@@ -477,18 +529,23 @@ async function runV4Inference(params: {
       succeeded = true
       return { outputs, device: dev }
     } catch (error) {
+      settled = true
       if (oomScopeOpen) {
         oomScopeOpen = false
-        try {
-          const scopedOom = await dev.popErrorScope()
+        if (!timedOut && !devTagged.__isLost) {
+          const scopedOom = await popErrorScopeBounded(dev, Math.min(ERROR_SCOPE_TIMEOUT_MS, timeoutMs))
           if (scopedOom && error && typeof error === 'object' && !('oomError' in error)) {
             ;(error as { oomError?: unknown }).oomError = scopedOom
           }
-        } catch { /* device may already be lost */ }
+        }
       }
       throw error
     } finally {
+      settled = true
       clearTimeout(timer)
+      if (timedOut) {
+        devTagged.__isLost = true
+      }
       const exec = execute as V4ExecuteFn | null
       if (exec) {
         try {
@@ -507,12 +564,13 @@ async function runV4Inference(params: {
     return await executeWithWebGpuSafeModeRetry({
       device: initialDevice,
       modelEntry,
+      freshDeviceTimeoutMs: acquireLimit,
       runAttempt: (dev, entry) => runAttempt(dev, entry),
       requestFreshDevice: ownsDevice
         ? async ({ failedDevice }) => {
             resetOwnedDevice(failedDevice)
             try {
-              return await getOwnedDevice(model)
+              return await getOwnedDevice(model, acquireLimit)
             } catch {
               return null
             }
@@ -525,6 +583,10 @@ async function runV4Inference(params: {
       },
     })
   } catch (err) {
+    if (ownsDevice) {
+      if (sharedOwnedDevice) resetOwnedDevice(sharedOwnedDevice)
+      if (initialDevice !== sharedOwnedDevice) resetOwnedDevice(initialDevice)
+    }
     if (err instanceof BrainchopError) throw err
     const msg = err instanceof Error ? err.message : String(err)
     record(`brainchop-core: webgpu inference error: ${msg}`)

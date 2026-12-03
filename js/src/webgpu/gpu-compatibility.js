@@ -46,15 +46,60 @@ const memoryProfileStore = new Map();
 const probePipeCache = new WeakMap();
 const inflightProbeByDevice = new WeakMap();
 
+// Optional host-thread environment hints forwarded into Web Workers (where
+// `navigator.maxTouchPoints` and `window.location.search` are absent), and an
+// optional observer so workers can mirror safe-mode / calibration writes back
+// to the main thread's localStorage and in-memory fallback immediately.
+let defaultEnvHints = null;
+let profileWriteObserver = null;
+
+export const V4_DEFAULT_FRESH_DEVICE_TIMEOUT_MS = 10_000;
+export const V4_DEFAULT_PROBE_TIMEOUT_MS = 10_000;
+const V4_DEFAULT_ERROR_SCOPE_TIMEOUT_MS = 2_000;
+
 const RECOGNIZED_GPU_RE = /\b(?:nvidia|geforce|rtx|gtx|quadro|tesla|amd|radeon|ryzen|intel|arc|uhd|iris|apple|qualcomm|adreno|arm|mali|immortalis|powervr|microsoft|swiftshader|llvmpipe|mesa)\b/i;
+
+export function configureV4HostEnv(hints = null) {
+  defaultEnvHints = hints && typeof hints === 'object' ? { ...hints } : null;
+}
+
+export function setV4ProfileWriteObserver(fn = null) {
+  profileWriteObserver = typeof fn === 'function' ? fn : null;
+}
 
 function getEnvNavigator(env) {
   return env?.navigator ?? globalThis.navigator;
 }
 
+function hasExplicitNavigatorEnv(env) {
+  return Boolean(env && ('userAgent' in env || 'platform' in env || 'navigator' in env));
+}
+
+function getEnvMaxTouchPoints(env, nav) {
+  if (env && 'maxTouchPoints' in env) return Number(env.maxTouchPoints) || 0;
+  if (env?.navigator && 'maxTouchPoints' in env.navigator) return Number(env.navigator.maxTouchPoints) || 0;
+  if (hasExplicitNavigatorEnv(env)) return 0;
+  if (typeof nav?.maxTouchPoints === 'number') return nav.maxTouchPoints;
+  if (typeof defaultEnvHints?.maxTouchPoints === 'number') return defaultEnvHints.maxTouchPoints;
+  return 0;
+}
+
+function getEnvIsIOSHint(env) {
+  if (env && 'isIOS' in env) return Boolean(env.isIOS);
+  if (hasExplicitNavigatorEnv(env)) return false;
+  if (defaultEnvHints && 'isIOS' in defaultEnvHints) return Boolean(defaultEnvHints.isIOS);
+  return false;
+}
+
 function getEnvStorage(env) {
   if (env && 'storage' in env) return env.storage;
   try {
+    // Avoid Node's built-in ExperimentalWarning getter when running outside a
+    // browser (unless a test explicitly replaced globalThis.localStorage).
+    if (typeof window === 'undefined' && typeof process !== 'undefined' && process?.versions?.node) {
+      const desc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+      if (!desc || typeof desc.get === 'function') return null;
+    }
     return globalThis.localStorage ?? null;
   } catch {
     return null;
@@ -64,10 +109,36 @@ function getEnvStorage(env) {
 function getEnvSearch(env) {
   if (env && typeof env.search === 'string') return env.search;
   try {
-    return globalThis.location?.search || '';
+    const s = globalThis.location?.search || '';
+    if (s) return s;
   } catch {
-    return '';
+    // ignore
   }
+  return typeof defaultEnvHints?.search === 'string' ? defaultEnvHints.search : '';
+}
+
+function raceWithTimeout(promise, timeoutMs, makeTimeoutError, onLateResolve = null) {
+  if (!(timeoutMs > 0) || !Number.isFinite(timeoutMs)) return promise;
+  let timer;
+  let timedOut = false;
+  const wrapped = Promise.resolve(promise).then((value) => {
+    if (timedOut && typeof onLateResolve === 'function') {
+      try { onLateResolve(value); } catch { /* ignore */ }
+    }
+    return value;
+  });
+  // Prevent unhandled rejections if the underlying promise rejects after timeout.
+  wrapped.catch(() => {});
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      reject(makeTimeoutError());
+    }, timeoutMs);
+    if (typeof timer?.unref === 'function') timer.unref();
+  });
+  return Promise.race([wrapped, timeoutPromise]).finally(() => {
+    clearTimeout(timer);
+  });
 }
 
 function getNow(env) {
@@ -193,18 +264,32 @@ export function detectV4Platform(device, env = null) {
   const nav = getEnvNavigator(env);
   const ua = String(env?.userAgent ?? nav?.userAgent ?? '');
   const plat = String(env?.platform ?? nav?.userAgentData?.platform ?? nav?.platform ?? '');
+  const maxTouchPoints = getEnvMaxTouchPoints(env, nav);
 
   const isAndroid = /Android/i.test(ua) || /Android/i.test(plat);
-  const isApple = !isAndroid && (
-    vendor === 'apple' ||
-    (/Mac|iPhone|iPad|iPod/i.test(`${plat} ${ua}`) && !['intel', 'amd', 'nvidia', 'microsoft'].includes(vendor))
+  // Detect iOS / iPadOS cleanly before desktop macOS Apple Silicon:
+  //   - iPhone / iPad / iPod UA or platform strings
+  //   - iOS third-party WebKit browsers (CriOS, FxiOS, EdgiOS, OPiOS), even in
+  //     desktop-site mode where UA contains Macintosh and workers lack maxTouchPoints
+  //   - iPadOS desktop-mode Safari (`Macintosh` / `MacIntel` + `maxTouchPoints > 1`,
+  //     propagated from the main thread into workers via configureV4HostEnv)
+  const isIOS = !isAndroid && (
+    getEnvIsIOSHint(env) ||
+    /^iOS$/i.test(plat.trim()) ||
+    /iPhone|iPad|iPod|\b(?:CriOS|FxiOS|EdgiOS|OPiOS)\b/i.test(`${plat} ${ua}`) ||
+    (/Macintosh|MacIntel/i.test(`${plat} ${ua}`) && maxTouchPoints > 1)
   );
-  const isWindows = !isApple && !isAndroid && (/Win/i.test(plat) || /Windows/i.test(ua));
-  const isLinux = !isApple && !isWindows && !isAndroid && (/Linux/i.test(plat) || /Linux/i.test(ua));
+  // Desktop macOS Apple Silicon ONLY (never iOS/iPadOS).
+  const isApple = !isAndroid && !isIOS && (
+    vendor === 'apple' ||
+    (/Mac/i.test(`${plat} ${ua}`) && !['intel', 'amd', 'nvidia', 'microsoft'].includes(vendor))
+  );
+  const isWindows = !isApple && !isIOS && !isAndroid && (/Win/i.test(plat) || /Windows/i.test(ua));
+  const isLinux = !isApple && !isIOS && !isWindows && !isAndroid && (/Linux/i.test(plat) || /Linux/i.test(ua));
 
   const glRenderer = typeof device?.__glRenderer === 'string'
     ? device.__glRenderer
-    : (!isApple && !vendor && !env?.skipGlProbe ? probeGlRendererHint(device, env) : '');
+    : (!isApple && !isIOS && !vendor && !env?.skipGlProbe ? probeGlRendererHint(device, env) : '');
 
   const desc = `${adInfo.device || ''} ${adInfo.description || ''} ${glRenderer}`.trim();
   const effVendor = vendor || (
@@ -230,20 +315,21 @@ export function detectV4Platform(device, env = null) {
   );
 
   const identityBlob = `${vendor} ${arch} ${adInfo.device || ''} ${adInfo.description || ''} ${glRenderer}`.trim();
-  const isMaskedGpu = !isApple && (
+  const isMaskedGpu = !isApple && !isIOS && (
     identityBlob === '' ||
     /^(?:brave|unknown|generic|webgl|webgpu|default|\s)+$/i.test(identityBlob) ||
     /,\s*or similar\b/i.test(identityBlob) ||
     (!RECOGNIZED_GPU_RE.test(identityBlob) && !/^gen-\d/i.test(arch))
   );
 
-  const os = isApple ? 'apple' : isWindows ? 'windows' : isAndroid ? 'android' : isLinux ? 'linux' : 'other';
+  const os = isIOS ? 'ios' : isApple ? 'apple' : isWindows ? 'windows' : isAndroid ? 'android' : isLinux ? 'linux' : 'other';
   return {
     os,
     vendor: effVendor,
     arch,
     desc,
     glRenderer,
+    isIOS,
     isApple,
     isWindows,
     isLinux,
@@ -363,6 +449,11 @@ export function writeV4ProfileCache(device, storageKey, record, env = null) {
   if (!wroteStorage) {
     memoryProfileStore.set(storageKey, payload);
   }
+  if (profileWriteObserver && !(env && 'storage' in env)) {
+    try {
+      profileWriteObserver({ action: 'write', storageKey, payload });
+    } catch { /* ignore observer failure */ }
+  }
   return payload;
 }
 
@@ -390,6 +481,76 @@ export function clearV4ProfileCache(device, storageKey = null, env = null) {
   } else {
     memoryProfileStore.clear();
   }
+  if (profileWriteObserver && !(env && 'storage' in env)) {
+    try {
+      profileWriteObserver({ action: 'clear', storageKey: key });
+    } catch { /* ignore observer failure */ }
+  }
+}
+
+export function exportV4ProfileCacheEntries(env = null) {
+  const nowMs = getWallClockMs(env);
+  const out = {};
+  const storage = getEnvStorage(env);
+  let storageAccessible = false;
+  if (storage && typeof storage.length === 'number' && typeof storage.key === 'function' && typeof storage.getItem === 'function') {
+    try {
+      const len = storage.length;
+      storageAccessible = true;
+      for (let i = 0; i < len; i++) {
+        const k = storage.key(i);
+        if (typeof k !== 'string' || !k.startsWith(V4_CALIB_STORAGE_PREFIX)) continue;
+        try {
+          const raw = storage.getItem(k);
+          if (!raw) continue;
+          const parsed = JSON.parse(raw);
+          if (isRecordFresh(parsed, nowMs)) out[k] = parsed;
+        } catch { /* ignore corrupt entry */ }
+      }
+    } catch { /* storage blocked */ }
+  }
+  if (!storageAccessible) {
+    for (const [k, rec] of memoryProfileStore.entries()) {
+      if (k.startsWith(V4_CALIB_STORAGE_PREFIX) && isRecordFresh(rec, nowMs)) {
+        out[k] = rec;
+      }
+    }
+  }
+  return out;
+}
+
+export function importV4ProfileCacheEntries(entries, env = null) {
+  if (!entries || typeof entries !== 'object') return 0;
+  const nowMs = getWallClockMs(env);
+  const storage = getEnvStorage(env);
+  let imported = 0;
+  for (const [key, rec] of Object.entries(entries)) {
+    if (typeof key !== 'string' || !key.startsWith(V4_CALIB_STORAGE_PREFIX)) continue;
+    if (!isRecordFresh(rec, nowMs)) continue;
+
+    let wroteStorage = false;
+    if (storage && typeof storage.getItem === 'function' && typeof storage.setItem === 'function') {
+      try {
+        let existing = null;
+        const raw = storage.getItem(key);
+        if (raw) {
+          try { existing = JSON.parse(raw); } catch { existing = null; }
+        }
+        if (!isRecordFresh(existing, nowMs) || rec.ts >= existing.ts) {
+          storage.setItem(key, JSON.stringify(rec));
+        }
+        wroteStorage = true;
+      } catch { /* private mode / quota */ }
+    }
+    if (!wroteStorage) {
+      const existing = memoryProfileStore.get(key);
+      if (!isRecordFresh(existing, nowMs) || rec.ts >= existing.ts) {
+        memoryProfileStore.set(key, rec);
+      }
+    }
+    imported++;
+  }
+  return imported;
 }
 
 export function persistV4SafeMode(device, safeModeReason = 'device-lost', env = null) {
@@ -719,13 +880,21 @@ export async function runV4GpuMicroProbe(device, opts = {}) {
         }
       };
 
+      const probeTimeoutMs = env?.probeTimeoutMs ?? V4_DEFAULT_PROBE_TIMEOUT_MS;
+      const scopeTimeoutMs = env?.errorScopeTimeoutMs ?? V4_DEFAULT_ERROR_SCOPE_TIMEOUT_MS;
+      const waitWorkDone = () => raceWithTimeout(
+        device.queue.onSubmittedWorkDone(),
+        probeTimeoutMs,
+        () => new Error(`WebGPU micro-probe timed out after ${probeTimeoutMs} ms`),
+      );
+
       // 1. Tiny warmup dispatch (16 strips) so pipeline compilation / residency /
       //    GPU clock ramp is excluded from the throughput timing.
       const wEnc = device.createCommandEncoder();
       encodePasses(wEnc, V4_PROBE_WARMUP_STRIPS, 1, 1);
       const tW0 = getNow(env);
       device.queue.submit([wEnc.finish()]);
-      await device.queue.onSubmittedWorkDone();
+      await waitWorkDone();
       const warmupMs = Math.max(0.1, getNow(env) - tW0);
 
       let result;
@@ -749,7 +918,7 @@ export async function runV4GpuMicroProbe(device, opts = {}) {
           encodePasses(tEnc, 64, V4_PROBE_Z_SLAB, V4_PROBE_PASSES);
           const t0 = getNow(env);
           device.queue.submit([tEnc.finish()]);
-          await device.queue.onSubmittedWorkDone();
+          await waitWorkDone();
           return Math.max(0.1, getNow(env) - t0);
         };
         const sample1Ms = await runSample();
@@ -770,7 +939,11 @@ export async function runV4GpuMicroProbe(device, opts = {}) {
 
       if (scopeOpen) {
         scopeOpen = false;
-        const oomErr = await device.popErrorScope();
+        const oomErr = await raceWithTimeout(
+          device.popErrorScope(),
+          scopeTimeoutMs,
+          () => new Error('WebGPU popErrorScope timed out'),
+        ).catch(() => null);
         if (oomErr) {
           const err = new Error(`WebGPU micro-probe out of memory: ${oomErr.message || 'allocation failed'}`);
           err.oomError = oomErr;
@@ -784,7 +957,15 @@ export async function runV4GpuMicroProbe(device, opts = {}) {
       }
       if (scopeOpen) {
         scopeOpen = false;
-        try { await device.popErrorScope(); } catch { /* device may be lost */ }
+        if (!device.__isLost) {
+          try {
+            await raceWithTimeout(
+              device.popErrorScope(),
+              env?.errorScopeTimeoutMs ?? V4_DEFAULT_ERROR_SCOPE_TIMEOUT_MS,
+              () => new Error('WebGPU popErrorScope timed out'),
+            );
+          } catch { /* device may be lost */ }
+        }
       }
     }
   })().finally(() => {
@@ -922,6 +1103,9 @@ export async function resolveV4ExecutionPlan(device, d, modelEntry = null, opts 
       layout = canLowMem128 ? 'LowMem128' : 'std';
     } else if (explicitLowMem === false) {
       layout = 'std';
+    } else if (plat.isIOS && canLowMem128) {
+      layout = 'LowMem128';
+      layoutHintReason = 'ios';
     } else if (plat.isWindowsSharedIgpu && d.cs >= 24 && canLowMem128) {
       layout = 'LowMem128';
       layoutHintReason = 'hint:win-igpu';
@@ -940,7 +1124,7 @@ export async function resolveV4ExecutionPlan(device, d, modelEntry = null, opts 
     if (!execMode) {
       if (explicitLowMem === true) execMode = 'paced';
       else if (plat.isApple) execMode = 'single';
-      else if (plat.isWindowsSharedIgpu || plat.isLinuxIntelGen9) execMode = 'paced';
+      else if (plat.isIOS || plat.isWindowsSharedIgpu || plat.isLinuxIntelGen9) execMode = 'paced';
       else execMode = 'pipelined';
     }
 
@@ -963,7 +1147,7 @@ export async function resolveV4ExecutionPlan(device, d, modelEntry = null, opts 
     });
   }
 
-  // Priority 2: Apple Silicon untouched fast single-encoder path (zero micro-probe!)
+  // Priority 2: Desktop macOS Apple Silicon untouched fast single-encoder path (zero micro-probe!)
   if (plat.isApple && !forceProbe) {
     if (cached?.safeMode === 'low-memory-paced') {
       return finalize({
@@ -978,6 +1162,27 @@ export async function resolveV4ExecutionPlan(device, d, modelEntry = null, opts 
       layout: mustLowMem128 ? 'LowMem128' : 'std',
       execMode: 'single',
       reason: mustLowMem128 ? formatLimitReason(maxAllowed) : 'apple',
+    });
+  }
+
+  // Priority 2b: iOS / iPadOS safe LowMem128 + paced default (zero micro-probe!).
+  // iOS WebKit enforces strict per-process Jetsam memory caps and short Metal
+  // command-buffer watchdogs, so 24-ch std (~1 GiB, single encoder) crashes the
+  // GPU process even when reported buffer limits exceed 256 MiB.
+  if (plat.isIOS && !forceProbe) {
+    if (cached?.safeMode === 'low-memory-paced') {
+      return finalize({
+        layout: canLowMem128 ? 'LowMem128' : 'std',
+        execMode: 'paced',
+        reason: 'cached-safe-mode',
+        fromCache: true,
+        safeMode: true,
+      });
+    }
+    return finalize({
+      layout: canLowMem128 ? 'LowMem128' : 'std',
+      execMode: 'paced',
+      reason: mustLowMem128 ? `ios:${formatLimitReason(maxAllowed)}` : 'ios',
     });
   }
 
@@ -1124,7 +1329,7 @@ export function formatV4PlanDiagnostic(plan, d = null) {
 // Layer 3: Device-Lost / OOM Failure Classification & Single Safe-Mode Retry
 // ---------------------------------------------------------------------------
 
-export async function checkDeviceLost(device, waitMs = 10) {
+export async function checkDeviceLost(device, waitMs = 50) {
   if (!device) return false;
   if (device.__isLost) return true;
   if (!device.lost || typeof device.lost.then !== 'function') return false;
@@ -1132,8 +1337,11 @@ export async function checkDeviceLost(device, waitMs = 10) {
     device.lost.then((info) => {
       device.__isLost = true;
       return info?.reason !== 'destroyed';
+    }).catch(() => Boolean(device.__isLost)),
+    new Promise((resolve) => {
+      const t = setTimeout(() => resolve(Boolean(device.__isLost)), waitMs);
+      if (typeof t?.unref === 'function') t.unref();
     }),
-    new Promise((resolve) => setTimeout(() => resolve(Boolean(device.__isLost)), waitMs)),
   ]);
 }
 
@@ -1141,7 +1349,7 @@ export function classifyWebGpuFailure(error, device = null, isLostHint = false) 
   if (isLostHint || device?.__isLost) return 'device-lost';
   if (error?.oomError) return 'oom';
   const msg = String(error?.message || error || '');
-  if (/\bdevice(?:\s+was|\s+is)?\s+lost\b|gpu\s+reset|engine\s+reset|\btdr\b|instance\s+dropped|device\s+destroyed/i.test(msg)) {
+  if (/\bdevice(?:\s+was|\s+is)?\s+lost\b|gpu\s+reset|engine\s+reset|\btdr\b|instance\s+dropped|device\s+destroyed|map\s*async\s+was\s+not\s+successful|could\s+not\s+acquire\s+fresh\s+gpudevice|request(?:adapter|device)\s+timed\s+out|gpu\s+device\s+may\s+have\s+been\s+lost|webgpu\s+micro-probe\s+timed\s+out/i.test(msg)) {
     return 'device-lost';
   }
   if (/out[- ]of[- ]memory|\boom\b|allocation\s+failed|failed\s+to\s+allocate|exceeds\s+device\s+limit|binding\s+size|maxbuffersize|maxstoragebufferbinding/i.test(msg)) {
@@ -1154,8 +1362,8 @@ export function classifyWebGpuFailure(error, device = null, isLostHint = false) 
  * Executes a WebGPU inference attempt with Layer 3 automatic safe-mode recovery:
  * if a V4 run outside `LowMem128 + paced` fails due to `device.lost` or OOM,
  * persists `safeMode = 'low-memory-paced'` for the device profile, requests a
- * fresh GPUDevice, and retries ONCE in `LowMem128 + paced` before failing over
- * to native WebGL2.
+ * fresh GPUDevice (with a bounded timeout so a dead GPU process cannot wedge
+ * the tab), and retries ONCE in `LowMem128 + paced` before failing over.
  */
 export async function executeWithWebGpuSafeModeRetry({
   device,
@@ -1163,13 +1371,14 @@ export async function executeWithWebGpuSafeModeRetry({
   runAttempt,
   requestFreshDevice,
   onRetry = null,
+  freshDeviceTimeoutMs = undefined,
   env = null,
 }) {
   try {
     return await runAttempt(device, modelEntry, { isRetry: false });
   } catch (err1) {
     const isV4 = Boolean(modelEntry?.quantize8Bit);
-    const lostNow = await checkDeviceLost(device, env?.lostWaitMs ?? 10);
+    const lostNow = await checkDeviceLost(device, env?.lostWaitMs ?? 50);
     const failureKind = classifyWebGpuFailure(err1, device, lostNow);
     const lastPlan = device?.__v4LastPlan || null;
     const alreadySafe = Boolean(
@@ -1185,12 +1394,31 @@ export async function executeWithWebGpuSafeModeRetry({
 
     persistV4SafeMode(device, failureKind, env);
 
-    const freshDevice = await requestFreshDevice({ failedDevice: device, failureKind, error: err1 });
+    const freshTimeout = freshDeviceTimeoutMs ?? env?.freshDeviceTimeoutMs ?? V4_DEFAULT_FRESH_DEVICE_TIMEOUT_MS;
+    let freshDevice = null;
+    let freshError = null;
+    try {
+      freshDevice = await raceWithTimeout(
+        Promise.resolve().then(() => requestFreshDevice({ failedDevice: device, failureKind, error: err1 })),
+        freshTimeout,
+        () => new Error(`requestFreshDevice timed out after ${freshTimeout} ms`),
+        (lateDev) => {
+          if (lateDev && typeof lateDev.destroy === 'function') lateDev.destroy();
+        },
+      );
+    } catch (err) {
+      freshError = err;
+    }
+
     if (!freshDevice || freshDevice.__isLost) {
+      const detail = freshError
+        ? `${freshError instanceof Error ? freshError.message : String(freshError)}; original: ${err1?.message || err1}`
+        : `${err1?.message || err1}`;
       const noDevErr = new Error(
-        `WebGPU safe-mode retry aborted: could not acquire fresh GPUDevice after ${failureKind} (${err1?.message || err1})`
+        `WebGPU safe-mode retry aborted: could not acquire fresh GPUDevice after ${failureKind} (${detail})`
       );
       noDevErr.priorWebGpuError = err1;
+      noDevErr.webgpuFailureKind = failureKind;
       throw noDevErr;
     }
 
@@ -1207,6 +1435,7 @@ export async function executeWithWebGpuSafeModeRetry({
     } catch (err2) {
       if (err2 && typeof err2 === 'object') {
         err2.priorWebGpuError = err1;
+        if (!('webgpuFailureKind' in err2)) err2.webgpuFailureKind = failureKind;
       }
       throw err2;
     }

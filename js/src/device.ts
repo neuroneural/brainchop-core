@@ -27,6 +27,48 @@ const MODEL_CHANNELS: Record<ModelName, number> = {
 /** Minimum WebGPU buffer / storage binding size required by V4 LowMem128 (128 MiB). */
 export const WEBGPU_MIN_BUFFER_BYTES = 128 * 1024 * 1024
 
+/** Bounded timeout for `navigator.gpu.requestAdapter()` to prevent hangs after GPU crashes. */
+export const WEBGPU_ADAPTER_TIMEOUT_MS = 10_000
+
+/** Bounded timeout for `adapter.requestDevice()` to prevent hangs after GPU crashes. */
+export const WEBGPU_DEVICE_TIMEOUT_MS = 10_000
+
+export interface DeviceAcquireOptions {
+  /** Abort adapter/device acquisition if WebGPU does not respond within this many ms. */
+  timeoutMs?: number
+}
+
+function withBoundedTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  makeError: () => Error,
+  onLateResolve?: (value: T) => void,
+): Promise<T> {
+  if (!(timeoutMs > 0) || !Number.isFinite(timeoutMs)) return promise
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let timedOut = false
+  const wrapped = Promise.resolve(promise).then((value) => {
+    if (timedOut && onLateResolve) {
+      try { onLateResolve(value) } catch { /* ignore */ }
+    }
+    return value
+  })
+  // Prevent unhandled rejections if the underlying promise rejects after timeout.
+  wrapped.catch(() => {})
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true
+      reject(makeError())
+    }, timeoutMs)
+    if (typeof (timer as unknown as { unref?: () => void }).unref === 'function') {
+      ;(timer as unknown as { unref: () => void }).unref()
+    }
+  })
+  return Promise.race([wrapped, timeoutPromise]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer)
+  })
+}
+
 /** Largest single activation buffer used by V4 standard layout before LowMem128 kicks in. */
 export function v4StdBufferBytes(model: ModelName = 'mindmap-fast'): number {
   const cs = MODEL_CHANNELS[model] ?? 16
@@ -66,14 +108,20 @@ export interface DeviceReport {
   lowMemoryRequired?: boolean
   /** A fallback or software adapter, which `auto` never picks. */
   software?: boolean
+  /** True when `navigator.gpu.requestAdapter()` hung past its bounded timeout. */
+  timedOut?: boolean
 }
 
 /**
  * Ask whether this browser can run the models on WebGPU V4, without running one.
  *
- * Cheap and side-effect free: requests an adapter but never creates a device.
+ * Cheap and side-effect free: requests an adapter (with a bounded timeout so a
+ * wedged GPU process cannot hang callers) and never creates a device.
  */
-export async function checkSupport(model: ModelName = 'mindmap-fast'): Promise<DeviceReport> {
+export async function checkSupport(
+  model: ModelName = 'mindmap-fast',
+  options?: DeviceAcquireOptions,
+): Promise<DeviceReport> {
   if (typeof navigator === 'undefined' || !navigator.gpu)
     return {
       supported: false,
@@ -85,7 +133,23 @@ export async function checkSupport(model: ModelName = 'mindmap-fast'): Promise<D
       ],
     }
 
-  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
+  const adapterTimeoutMs = options?.timeoutMs ?? WEBGPU_ADAPTER_TIMEOUT_MS
+  let adapter: GPUAdapter | null
+  try {
+    adapter = await withBoundedTimeout(
+      navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }),
+      adapterTimeoutMs,
+      () => new BrainchopError('no-adapter', `requestAdapter timed out after ${adapterTimeoutMs} ms`),
+    )
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    const timedOut = /timed out/i.test(msg)
+    return {
+      supported: false,
+      timedOut,
+      reasons: [timedOut ? msg : `requestAdapter failed: ${msg}`],
+    }
+  }
   if (!adapter) return { supported: false, reasons: ['requestAdapter returned null'] }
 
   const reasons: string[] = []
@@ -126,14 +190,36 @@ export async function checkSupport(model: ModelName = 'mindmap-fast'): Promise<D
  * Acquire a WebGPU device suitable for the V4 engine, requesting optional
  * `shader-f16` and `subgroups` features and the adapter's reported limits.
  */
-export async function acquireDevice(model: ModelName = 'mindmap-fast'): Promise<GPUDevice> {
+export async function acquireDevice(
+  model: ModelName = 'mindmap-fast',
+  options?: DeviceAcquireOptions,
+): Promise<GPUDevice> {
   void model
   if (typeof navigator === 'undefined' || !navigator.gpu)
     throw new BrainchopError('no-webgpu',
       'navigator.gpu is undefined: either this browser has no WebGPU, or the ' +
       'page is not a secure context (https or localhost)')
 
-  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
+  const adapterTimeoutMs = options?.timeoutMs ?? WEBGPU_ADAPTER_TIMEOUT_MS
+  const deviceTimeoutMs = options?.timeoutMs ?? WEBGPU_DEVICE_TIMEOUT_MS
+
+  let adapter: GPUAdapter | null
+  try {
+    adapter = await withBoundedTimeout(
+      navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }),
+      adapterTimeoutMs,
+      () => new BrainchopError(
+        'no-adapter',
+        `requestAdapter timed out after ${adapterTimeoutMs} ms; the GPU process may be unresponsive`,
+      ),
+    )
+  } catch (err) {
+    if (err instanceof BrainchopError) throw err
+    throw new BrainchopError(
+      'no-adapter',
+      `requestAdapter failed: ${err instanceof Error ? err.message : String(err)}`,
+    )
+  }
   if (!adapter) throw new BrainchopError('no-adapter', 'requestAdapter returned null')
 
   const { maxBufferSize, maxStorageBufferBindingSize } = adapter.limits
@@ -169,10 +255,34 @@ export async function acquireDevice(model: ModelName = 'mindmap-fast'): Promise<
     }
   }
 
-  const device = await adapter.requestDevice({
-    requiredFeatures,
-    requiredLimits,
-  })
+  let device: GPUDevice | null
+  try {
+    device = await withBoundedTimeout(
+      adapter.requestDevice({
+        requiredFeatures,
+        requiredLimits,
+      }),
+      deviceTimeoutMs,
+      () => new BrainchopError(
+        'initialization-failed',
+        `requestDevice timed out after ${deviceTimeoutMs} ms; the GPU process may be unresponsive`,
+      ),
+      (lateDevice) => {
+        if (lateDevice && typeof lateDevice.destroy === 'function') {
+          lateDevice.destroy()
+        }
+      },
+    )
+  } catch (err) {
+    if (err instanceof BrainchopError) throw err
+    throw new BrainchopError(
+      'initialization-failed',
+      `requestDevice failed: ${err instanceof Error ? err.message : String(err)}`,
+    )
+  }
+  if (!device) {
+    throw new BrainchopError('initialization-failed', 'requestDevice returned null')
+  }
 
   const tagged = device as GPUDevice & {
     __adapterInfo?: GPUAdapterInfo | null
@@ -183,7 +293,7 @@ export async function acquireDevice(model: ModelName = 'mindmap-fast'): Promise<
   if (device.lost && typeof device.lost.then === 'function') {
     void device.lost.then(() => {
       tagged.__isLost = true
-    })
+    }).catch(() => {})
   }
 
   return device

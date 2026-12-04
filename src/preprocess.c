@@ -4,6 +4,113 @@
 #include <stdlib.h>
 #include <string.h>
 
+static int compare_f32_asc(const void *a, const void *b) {
+	float fa = *(const float *)a;
+	float fb = *(const float *)b;
+	return (fa > fb) - (fa < fb);
+}
+
+static double sorted_percentile_f32(const float *arr, size_t n, double q) {
+	double pos = q * (double)(n - 1u);
+	size_t lo = (size_t)floor(pos);
+	size_t hi = (size_t)ceil(pos);
+	if (hi >= n) hi = n - 1u;
+	double frac = pos - (double)lo;
+	return (double)arr[lo] + ((double)arr[hi] - (double)arr[lo]) * frac;
+}
+
+/* Deterministic raw Hounsfield-unit CT detector (soft-tissue IQR <= 160 HU).
+ * Fires on calibrated raw-HU head CT (air near -1000, soft tissue in [-150, +160],
+ * dense bone tail >= +300) and rejects MRI, PET, already-Cormack CT, and
+ * pre-conformed [0..255] volumes. */
+int brainchopc_is_raw_hu_ct(const nifti_image *image) {
+	if (!image || image->datatype != DT_FLOAT32 || !image->data || image->nvox < 64)
+		return 0;
+	const size_t nvox = (size_t)image->nvox;
+	size_t stride = (nvox / 262144u) | 1u;
+	if (stride < 1u) stride = 1u;
+	size_t n = (nvox + stride - 1u) / stride;
+	if (n < 64u) return 0;
+
+	const float *values = (const float *)image->data;
+	float *s = (float *)malloc(n * sizeof(*s));
+	if (!s) return 0;
+	for (size_t idx = 0, i = 0; i < nvox; i += stride, idx++) {
+		float v = values[i];
+		if (!isfinite(v)) {
+			free(s);
+			return 0;
+		}
+		s[idx] = v;
+	}
+	qsort(s, n, sizeof(*s), compare_f32_asc);
+
+	double p01 = sorted_percentile_f32(s, n, 0.01);
+	double p995 = sorted_percentile_f32(s, n, 0.995);
+	if (!(p01 >= -3500.0 && p01 <= -700.0 && p995 >= 300.0 && p995 <= 10000.0 &&
+			(p995 - p01) >= 800.0)) {
+		free(s);
+		return 0;
+	}
+
+	size_t neg_end = 0;
+	size_t neg_le_700 = 0;
+	size_t fg_start = n;
+	size_t soft_start = n;
+	size_t soft_end = 0;
+	size_t mid_n = 0;
+	for (size_t i = 0; i < n; i++) {
+		float v = s[i];
+		if (v < -350.0f) {
+			neg_end = i + 1u;
+			if (v <= -700.0f) neg_le_700++;
+		}
+		if (v > -250.0f && fg_start == n) fg_start = i;
+		if (v >= -150.0f && v <= 160.0f) {
+			if (soft_start == n) soft_start = i;
+			soft_end = i + 1u;
+		} else if (v > 160.0f && v < 300.0f) {
+			mid_n++;
+		}
+	}
+
+	size_t min_neg = (size_t)(0.01 * (double)n);
+	if (min_neg < 4u) min_neg = 4u;
+	if (neg_end < min_neg ||
+			sorted_percentile_f32(s, neg_end, 0.5) > -750.0 ||
+			((double)neg_le_700 / (double)neg_end) < 0.65) {
+		free(s);
+		return 0;
+	}
+
+	size_t fg_n = fg_start < n ? (n - fg_start) : 0u;
+	size_t soft_n = (soft_start < soft_end) ? (soft_end - soft_start) : 0u;
+	size_t min_fg = (size_t)(0.03 * (double)n);
+	if (min_fg < 16u) min_fg = 16u;
+	size_t min_soft = (size_t)(0.02 * (double)n);
+	if (min_soft < 16u) min_soft = 16u;
+	if (fg_n < min_fg || soft_n < min_soft) {
+		free(s);
+		return 0;
+	}
+	if ((double)soft_n < 0.50 * (double)fg_n || (double)mid_n > 0.25 * (double)fg_n) {
+		free(s);
+		return 0;
+	}
+
+	double sq25 = sorted_percentile_f32(s + soft_start, soft_n, 0.25);
+	double sq75 = sorted_percentile_f32(s + soft_start, soft_n, 0.75);
+	double fg_med = sorted_percentile_f32(s + fg_start, fg_n, 0.5);
+	double soft_med = sorted_percentile_f32(s + soft_start, soft_n, 0.5);
+	free(s);
+
+	if ((sq75 - sq25) > 160.0 || !(fg_med >= -85.0 && fg_med <= 120.0) ||
+			!(soft_med >= -90.0 && soft_med <= 115.0)) {
+		return 0;
+	}
+	return 1;
+}
+
 int brainchopc_hounsfield_to_cormack(nifti_image *image) {
 	if (!image || image->datatype != DT_FLOAT32 || !image->data) return 1;
 	/* Lossless in the diagnostic range; values below air are intentionally clamped. */

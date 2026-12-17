@@ -135,3 +135,5 @@ plan_*.md
 __pycache__/
 !/test/*pypi*.py
 !/test/pip_hardware_cache.py
+!/test/test_batch_mode.py
+!/test/batch_pipeline_tsan.c

@@ -457,67 +457,111 @@ static int cuda_finish(int failed) {
 	return failed ? 1 : 0;
 }
 
-static int cuda_segment(const unsigned char *conformed,
-		float *result, const float *weights, const bc_inference_options *options) {
-	const bc_accel_model_spec *spec = bc_accel_spec();
-	if (!conformed || !result || !weights || !spec) return 1;
-	if (options && (options->roi_enabled || options->class_writer)) return 2;
-	if (options && options->tissue_planes && (spec->classes != 18 || BC_MODEL_OUTPUT_IS_MASK)) return 2;
-	if (gpu_begin(options ? options->adapter : -1))
-		return 1;
-	memset(g_stage_ms, 0, sizeof(g_stage_ms));
-	g_timing_error = 0;
-	float *host_input = bc_accel_normalize_input(conformed);
-	float *host_weights = bc_accel_copy_weights(weights);
-	bc_act *device_a = NULL, *device_b = NULL, *device_weights = NULL;
-	bc_act *device_wmma_weights = NULL;
-	float *device_affine = NULL;
-	bc_act *half_input = NULL;
-	unsigned char *host_labels_u8 = NULL;
+struct bc_backend_session {
+	const bc_accel_model_spec *spec;
 	bc_padded_weights packed;
-	memset(&packed, 0, sizeof(packed));
-	double *device_sums = NULL;
-	float *device_mul = NULL, *device_add = NULL;
-	unsigned int *device_tc_list = NULL;
-	float *device_tc_weight = NULL;
-	bc_tc_plan tc;
-	memset(&tc, 0, sizeof(tc));
-	int use_cone = BC_TURBO_CONE && !(options && options->no_turbo);
-	int failed = !host_input || !host_weights;
-	if (!failed && use_cone) {
-		/* Exact pure-background skip (allow_cone=0) preserves strict CUDA voxel
-		   budgets (64/1024) and PVE RMSE <= 2/255 with zero moment drift. */
-		if (bc_tc_make_ex(conformed, spec->dilation, &tc, 0)) failed = 1;
+	bc_act *device_a;
+	bc_act *device_b;
+	bc_act *device_weights;
+	bc_act *device_wmma_weights;
+	float *device_affine;
+	double *device_sums;
+	float *device_mul;
+	float *device_add;
+	unsigned int *device_tc_list;
+	float *device_tc_weight;
+	uint32_t *host_tc_list;
+	float *host_tc_weight;
+	float *host_input;
+	bc_act *half_input;
+	unsigned char *host_labels_u8;
+	int use_cone;
+	int use_wmma;
+	int use_schedule;
+	int chosen_warps;
+	int scalar_variant;
+	int pve_mode;
+	cuda_layer_choice schedule[BC_MODEL_NHIDDEN];
+};
+
+static int cuda_session_active = 0;
+
+static int cuda_options_unsupported(const bc_accel_model_spec *spec,
+		const bc_inference_options *options) {
+	if (options && (options->roi_enabled || options->class_writer)) return 1;
+	int pve = options && (options->tissue_planes || options->pve_mode);
+	if (pve && (spec->classes != 18 || BC_MODEL_OUTPUT_IS_MASK)) return 1;
+	return 0;
+}
+
+static void cuda_session_destroy(bc_backend_session *s) {
+	if (!s) return;
+	free(s->host_labels_u8);
+	free(s->half_input);
+	free(s->host_input);
+	free(s->host_tc_weight);
+	free(s->host_tc_list);
+	gpu_free(s->device_tc_weight);
+	gpu_free(s->device_tc_list);
+	gpu_free(s->device_affine);
+	gpu_free(s->device_wmma_weights);
+	gpu_free(s->device_add);
+	gpu_free(s->device_mul);
+	gpu_free(s->device_sums);
+	gpu_free(s->device_weights);
+	gpu_free(s->device_b);
+	gpu_free(s->device_a);
+	bc_free_padded_weights(&s->packed);
+	free(s);
+	cuda_session_active = 0;
+	(void)cuda_finish(0);
+}
+
+static bc_backend_session *cuda_session_create(const float *weights,
+		const bc_inference_options *options) {
+	const bc_accel_model_spec *spec = bc_accel_spec();
+	if (!weights || !spec || cuda_options_unsupported(spec, options)) return NULL;
+	if (cuda_session_active) return NULL;
+	if (gpu_begin(options ? options->adapter : -1)) return NULL;
+	cuda_session_active = 1;
+
+	bc_backend_session *s = (bc_backend_session *)calloc(1, sizeof(*s));
+	float *host_weights = bc_accel_copy_weights(weights);
+	int failed = !s || !host_weights;
+	if (!failed) {
+		s->spec = spec;
+		s->pve_mode = (options && (options->tissue_planes || options->pve_mode)) ? 1 : 0;
+		s->use_cone = BC_TURBO_CONE && !(options && options->no_turbo);
+		failed = bc_pack_padded_weights(spec, host_weights, &s->packed);
 	}
-	if (!failed) failed = bc_pack_padded_weights(spec, host_weights, &packed);
 	size_t activation_bytes = CUDA_NVOX * (size_t)CUDA_CS * sizeof(bc_act);
 	if (!failed)
-		failed = cuda_error(gpu_alloc((void **)&device_a, activation_bytes),
+		failed = cuda_error(gpu_alloc((void **)&s->device_a, activation_bytes),
 			"allocating first activation");
 	if (!failed)
-		failed = cuda_error(gpu_alloc((void **)&device_b, activation_bytes),
+		failed = cuda_error(gpu_alloc((void **)&s->device_b, activation_bytes),
 			"allocating second activation");
 	if (!failed)
-		failed = cuda_error(gpu_alloc((void **)&device_weights,
-			packed.count * sizeof(bc_act)), "allocating weights");
+		failed = cuda_error(gpu_alloc((void **)&s->device_weights,
+			s->packed.count * sizeof(bc_act)), "allocating weights");
 	if (!failed)
-		failed = cuda_error(gpu_alloc((void **)&device_sums,
+		failed = cuda_error(gpu_alloc((void **)&s->device_sums,
 			(size_t)CUDA_MOMENT_STRIPES * CUDA_CS * 2 * sizeof(double)),
 			"allocating normalization workspace");
 	if (!failed)
-		failed = cuda_error(gpu_alloc((void **)&device_mul,
+		failed = cuda_error(gpu_alloc((void **)&s->device_mul,
 			(size_t)CUDA_CS * sizeof(float)), "allocating channel mul") ||
-			cuda_error(gpu_alloc((void **)&device_add,
+			cuda_error(gpu_alloc((void **)&s->device_add,
 			(size_t)CUDA_CS * sizeof(float)), "allocating channel add");
 #if CUDA_CS == 24
 	if (!failed) {
 		size_t wmma_count = 0;
-		bc_act *host_wmma = cuda_pack_wmma24_weights(spec, &packed, &wmma_count);
+		bc_act *host_wmma = cuda_pack_wmma24_weights(spec, &s->packed, &wmma_count);
 		if (!host_wmma) failed = 1;
 		else {
-			failed = cuda_error(gpu_alloc((void **)&device_wmma_weights,
+			failed = cuda_error(gpu_alloc((void **)&s->device_wmma_weights,
 				wmma_count * sizeof(bc_act)), "allocating 24ch WMMA weights") ||
-				cuda_error(gpu_copy(device_wmma_weights, host_wmma,
+				cuda_error(gpu_copy(s->device_wmma_weights, host_wmma,
 				wmma_count * sizeof(bc_act), GPU_HTOD), "copying 24ch WMMA weights");
 			free(host_wmma);
 		}
@@ -539,29 +583,36 @@ static int cuda_segment(const unsigned char *conformed,
 			}
 			raw_off += (size_t)BC_MODEL_CHAN * BC_MODEL_CHAN + BC_MODEL_CHAN;
 		}
-		failed = cuda_error(gpu_alloc((void **)&device_affine, sizeof(host_affine)),
+		failed = cuda_error(gpu_alloc((void **)&s->device_affine, sizeof(host_affine)),
 			"allocating affine parameters") ||
-			cuda_error(gpu_copy(device_affine, host_affine, sizeof(host_affine), GPU_HTOD),
+			cuda_error(gpu_copy(s->device_affine, host_affine, sizeof(host_affine), GPU_HTOD),
 			"copying affine parameters");
 	}
 #endif
-	if (!failed && use_cone && tc.n > 0) {
-		failed = cuda_error(gpu_alloc((void **)&device_tc_list,
-			tc.n * sizeof(unsigned int)), "allocating cone row list") ||
-			cuda_error(gpu_alloc((void **)&device_tc_weight,
-			tc.n * sizeof(float)), "allocating cone row weights") ||
-			cuda_error(gpu_copy(device_tc_list, tc.list,
-			tc.n * sizeof(unsigned int), GPU_HTOD), "copying cone row list") ||
-			cuda_error(gpu_copy(device_tc_weight, tc.weight,
-			tc.n * sizeof(float), GPU_HTOD), "copying cone row weights");
+	free(host_weights);
+	host_weights = NULL;
+
+	if (!failed && s->use_cone) {
+		size_t max_tc = bc_tc_max_entries();
+		s->host_tc_list = (uint32_t *)malloc(max_tc * sizeof(*s->host_tc_list));
+		s->host_tc_weight = (float *)malloc(max_tc * sizeof(*s->host_tc_weight));
+		if (!s->host_tc_list || !s->host_tc_weight) failed = 1;
+		else failed = cuda_error(gpu_alloc((void **)&s->device_tc_list,
+				max_tc * sizeof(unsigned int)), "allocating cone row list") ||
+			cuda_error(gpu_alloc((void **)&s->device_tc_weight,
+				max_tc * sizeof(float)), "allocating cone row weights");
 	}
 	if (!failed) {
-		half_input = (bc_act *)bc_accel_narrow_input(host_input);
-		if (!half_input) failed = 1;
+		s->host_input = (float *)malloc(CUDA_NVOX * sizeof(*s->host_input));
+		s->half_input = (bc_act *)malloc(CUDA_NVOX * sizeof(*s->half_input));
+		if (!s->pve_mode)
+			s->host_labels_u8 = (unsigned char *)malloc(CUDA_NVOX);
+		if (!s->host_input || !s->half_input || (!s->pve_mode && !s->host_labels_u8))
+			failed = 1;
 	}
 	if (!failed) {
-		failed = cuda_error(gpu_copy(device_weights, packed.data,
-			packed.count * sizeof(bc_act), GPU_HTOD), "copying weights");
+		failed = cuda_error(gpu_copy(s->device_weights, s->packed.data,
+			s->packed.count * sizeof(bc_act), GPU_HTOD), "copying weights");
 	}
 
 	int use_wmma = 0;
@@ -582,13 +633,17 @@ static int cuda_segment(const unsigned char *conformed,
 			use_wmma = 0;
 		}
 		if (request && !strcmp(request, "0")) use_wmma = 0;
+		s->use_wmma = use_wmma;
 	}
 
 	const char *schedule_text = getenv("BRAINCHOPC_CUDA_LAYERS");
-	cuda_layer_choice schedule[BC_MODEL_NHIDDEN];
-	if (!failed && schedule_text && cuda_parse_schedule(schedule_text, spec->layers, use_wmma, schedule)) {
-		fprintf(stderr, "brainchop-core: invalid or unsupported BRAINCHOPC_CUDA_LAYERS schedule\n");
-		failed = 1;
+	if (!failed && schedule_text) {
+		if (cuda_parse_schedule(schedule_text, spec->layers, use_wmma, s->schedule)) {
+			fprintf(stderr, "brainchop-core: invalid or unsupported BRAINCHOPC_CUDA_LAYERS schedule\n");
+			failed = 1;
+		} else {
+			s->use_schedule = 1;
+		}
 	}
 	const cuda_tune_candidate *table = use_wmma
 		? cuda_wmma_candidates : cuda_scalar_candidates;
@@ -602,7 +657,7 @@ static int cuda_segment(const unsigned char *conformed,
 			chosen_index = i;
 	if (chosen_index < 0) chosen_index = 0;
 
-	if (!failed && !schedule_text) {
+	if (!failed && !s->use_schedule) {
 		const char *request = getenv("BRAINCHOPC_TUNE");
 		int forced = (options && options->force_tuning) ||
 			(request && !strcmp(request, "1"));
@@ -616,8 +671,8 @@ static int cuda_segment(const unsigned char *conformed,
 		} else if (!disabled) {
 			int picked = chosen_index;
 			const bc_act *tune_weights = (use_wmma && CUDA_CS == 24)
-				? device_wmma_weights : (device_weights + packed.layer_offset[1]);
-			if (!cuda_tune(device_a, device_b, tune_weights, table,
+				? s->device_wmma_weights : (s->device_weights + s->packed.layer_offset[1]);
+			if (!cuda_tune(s->device_a, s->device_b, tune_weights, table,
 					table_count, use_wmma, &picked)) {
 				chosen_index = picked;
 				if (cuda_cache_store(key, &table[picked]))
@@ -629,49 +684,86 @@ static int cuda_segment(const unsigned char *conformed,
 			}
 		}
 	}
-	int chosen_warps = use_wmma ? table[chosen_index].first : 0;
-	BC_CUDA_ASSERT(CUDA_SCALAR_CANDIDATE_COUNT == CUDA_VARIANT_COUNT,
-		"the scalar candidate and launcher tables come from one list");
-	int scalar_variant = use_wmma ? cuda_default_variant() : chosen_index;
+	if (!failed) {
+		s->chosen_warps = use_wmma ? table[chosen_index].first : 0;
+		BC_CUDA_ASSERT(CUDA_SCALAR_CANDIDATE_COUNT == CUDA_VARIANT_COUNT,
+			"the scalar candidate and launcher tables come from one list");
+		s->scalar_variant = use_wmma ? cuda_default_variant() : chosen_index;
+		if (s->use_schedule)
+			snprintf(g_variant_label, sizeof(g_variant_label), "offline layer schedule");
+		else if (use_wmma)
+			snprintf(g_variant_label, sizeof(g_variant_label), "wmma warps=%d",
+				s->chosen_warps);
+		else
+			snprintf(g_variant_label, sizeof(g_variant_label), "vpt=%d threads=%d",
+				table[chosen_index].first, table[chosen_index].second);
+		return s;
+	}
+	if (s) {
+		cuda_session_destroy(s);
+	} else {
+		cuda_session_active = 0;
+		(void)cuda_finish(1);
+	}
+	return NULL;
+}
 
+static int cuda_session_segment(bc_backend_session *s,
+		const unsigned char *conformed, float *result,
+		const bc_inference_options *options) {
+	if (!s || !conformed || !result) return 1;
+	const bc_accel_model_spec *spec = s->spec;
+	if (cuda_options_unsupported(spec, options)) return 2;
+	memset(g_stage_ms, 0, sizeof(g_stage_ms));
+	g_timing_error = 0;
+
+	bc_tc_plan tc;
+	memset(&tc, 0, sizeof(tc));
+	int failed = bc_accel_normalize_into(conformed, s->host_input);
 	if (!failed)
-		failed = cuda_error(gpu_copy(device_b, half_input,
+		bc_accel_narrow_into(s->host_input, (uint16_t *)s->half_input);
+	if (!failed && s->use_cone) {
+		/* Exact pure-background skip (allow_cone=0) preserves strict CUDA voxel
+		   budgets (64/1024) and PVE RMSE <= 2/255 with zero moment drift. */
+		if (bc_tc_make_into(conformed, spec->dilation, &tc, 0,
+				s->host_tc_list, s->host_tc_weight))
+			failed = 1;
+		else if (tc.n > 0)
+			failed = cuda_error(gpu_copy(s->device_tc_list, tc.list,
+				tc.n * sizeof(unsigned int), GPU_HTOD), "copying cone row list") ||
+				cuda_error(gpu_copy(s->device_tc_weight, tc.weight,
+				tc.n * sizeof(float), GPU_HTOD), "copying cone row weights");
+	}
+	if (!failed)
+		failed = cuda_error(gpu_copy(s->device_b, s->half_input,
 			CUDA_NVOX * sizeof(bc_act), GPU_HTOD), "copying input");
-
-	if (schedule_text)
-		snprintf(g_variant_label, sizeof(g_variant_label), "offline layer schedule");
-	else if (use_wmma)
-		snprintf(g_variant_label, sizeof(g_variant_label), "wmma warps=%d",
-			chosen_warps);
-	else
-		snprintf(g_variant_label, sizeof(g_variant_label), "vpt=%d threads=%d",
-			table[chosen_index].first, table[chosen_index].second);
 
 	const size_t sums_bytes = (size_t)CUDA_MOMENT_STRIPES * CUDA_CS * 2 * sizeof(double);
 	for (int layer = 0; layer < spec->layers && !failed; layer++) {
 		int input_stride = layer == 0 ? 1 : CUDA_CS;
-		bc_act *source = layer ? ((layer & 1) ? device_a : device_b) : device_b;
-		bc_act *destination = (layer & 1) ? device_b : device_a;
+		bc_act *source = layer ? ((layer & 1) ? s->device_a : s->device_b) : s->device_b;
+		bc_act *destination = (layer & 1) ? s->device_b : s->device_a;
 		size_t shared_bytes = (size_t)27 * (layer == 0 ? 1 : CUDA_CS) * CUDA_CS *
 			sizeof(bc_act);
-		int layer_warps = schedule_text ? schedule[layer].warps : (layer > 0 && use_wmma ? chosen_warps : 0);
-		int layer_scalar = schedule_text ? schedule[layer].scalar : scalar_variant;
+		int layer_warps = s->use_schedule ? s->schedule[layer].warps
+			: (layer > 0 && s->use_wmma ? s->chosen_warps : 0);
+		int layer_scalar = s->use_schedule ? s->schedule[layer].scalar : s->scalar_variant;
 		const unsigned int *row_list = NULL;
 		const float *row_weights = NULL;
 		int row_count = CUDA_ROWS;
 		unsigned int pure_off = 0, npure = 0, rep = 0;
-		if (use_cone) {
+		if (s->use_cone) {
 			const bc_tc_layer *tl = &tc.layer[layer];
 			if (tl->count < (uint32_t)CUDA_ROWS || tl->npure > 0) {
-				row_list = device_tc_list + tl->list_off;
-				row_weights = device_tc_weight + tl->list_off;
+				row_list = s->device_tc_list + tl->list_off;
+				row_weights = s->device_tc_weight + tl->list_off;
 				row_count = (int)tl->count;
 				pure_off = tl->pure_off;
 				npure = tl->npure;
 				rep = tl->rep;
 			}
 		}
-		if (cuda_error(gpu_zero(device_sums, 0, sums_bytes), "clearing moment stripes")) {
+		if (cuda_error(gpu_zero(s->device_sums, 0, sums_bytes), "clearing moment stripes")) {
 			failed = 1;
 			break;
 		}
@@ -680,15 +772,15 @@ static int cuda_segment(const unsigned char *conformed,
 		stage_begin(&stage);
 		if (layer_warps) {
 			const bc_act *w_ptr = (CUDA_CS == 24)
-				? (device_wmma_weights + (size_t)(layer - 1) * 27 * 1024)
-				: (device_weights + packed.layer_offset[layer]);
+				? (s->device_wmma_weights + (size_t)(layer - 1) * 27 * 1024)
+				: (s->device_weights + s->packed.layer_offset[layer]);
 			cuda_launch_wmma(layer_warps, source, destination, w_ptr,
-				device_sums, row_list, row_weights, row_count,
+				s->device_sums, row_list, row_weights, row_count,
 				spec->dilation[layer]);
 		} else {
 			cuda_variants[layer_scalar].launch(source, destination,
-				device_weights + packed.layer_offset[layer],
-				device_sums, row_list, row_weights, row_count,
+				s->device_weights + s->packed.layer_offset[layer],
+				s->device_sums, row_list, row_weights, row_count,
 				layer == 0 ? 1 : CUDA_CS, spec->channels,
 				input_stride, spec->dilation[layer], shared_bytes);
 		}
@@ -701,37 +793,37 @@ static int cuda_segment(const unsigned char *conformed,
 
 		const float *layer_scale = NULL, *layer_bias = NULL;
 #if BC_MODEL_HAS_AFFINE
-		layer_scale = device_affine + (size_t)layer * 2 * BC_MODEL_CHAN;
+		layer_scale = s->device_affine + (size_t)layer * 2 * BC_MODEL_CHAN;
 		layer_bias = layer_scale + BC_MODEL_CHAN;
 #endif
 		stage_begin(&stage);
-		gpu_moments(device_sums, device_mul, device_add, layer_scale, layer_bias, CUDA_CS);
+		gpu_moments(s->device_sums, s->device_mul, s->device_add, layer_scale, layer_bias, CUDA_CS);
 		stage_end(&stage, 1);
 
 		/* Last layer fuses GroupNorm+GELU directly into classify_u8 or tissue_priors. */
 		if (layer + 1 < spec->layers) {
 			stage_begin(&stage);
-			gpu_norm(destination, device_mul, device_add, row_list, row_count);
+			gpu_norm(destination, s->device_mul, s->device_add, row_list, row_count);
 			if (npure > 0)
-				gpu_fill_rows(destination, device_tc_list + pure_off, (int)npure, (int)rep);
+				gpu_fill_rows(destination, s->device_tc_list + pure_off, (int)npure, (int)rep);
 			stage_end(&stage, 2);
 		}
 		failed = cuda_error(gpu_last_error(), "normalization kernel") || g_timing_error;
 	}
 
 	if (!failed) {
-		bc_act *last = (spec->layers & 1) ? device_a : device_b;
-		bc_act *label_buffer = (spec->layers & 1) ? device_b : device_a;
-		const bc_act *classifier_weights = device_weights + packed.classifier_offset;
+		bc_act *last = (spec->layers & 1) ? s->device_a : s->device_b;
+		bc_act *label_buffer = (spec->layers & 1) ? s->device_b : s->device_a;
+		const bc_act *classifier_weights = s->device_weights + s->packed.classifier_offset;
 		const bc_act *classifier_bias = spec->classifier_bias
 			? classifier_weights + (size_t)spec->channels * spec->classes : NULL;
 		const unsigned int *cls_list = NULL;
 		int cls_rows = CUDA_ROWS;
 		unsigned int last_pure_off = 0, last_npure = 0, last_rep = 0;
-		if (use_cone) {
+		if (s->use_cone) {
 			const bc_tc_layer *tl = &tc.layer[spec->layers - 1];
 			if (tc.ncls < (uint32_t)CUDA_ROWS || tl->npure > 0) {
-				cls_list = device_tc_list + tc.cls_off;
+				cls_list = s->device_tc_list + tc.cls_off;
 				cls_rows = (int)tc.ncls;
 				last_pure_off = tl->pure_off;
 				last_npure = tl->npure;
@@ -746,11 +838,11 @@ static int cuda_segment(const unsigned char *conformed,
 				failed = cuda_error(gpu_zero(label_buffer, 0,
 					CUDA_NVOX * BC_PRIOR_PLANES * sizeof(float)), "clearing tissue planes");
 			if (!failed) {
-				gpu_priors(last, (float *)label_buffer, device_mul, device_add,
+				gpu_priors(last, (float *)label_buffer, s->device_mul, s->device_add,
 					classifier_weights, classifier_bias, cls_list, cls_rows,
 					spec->channels, spec->classes);
 				if (last_npure > 0)
-					gpu_fill_priors((float *)label_buffer, device_tc_list + last_pure_off,
+					gpu_fill_priors((float *)label_buffer, s->device_tc_list + last_pure_off,
 						(int)last_npure, (int)last_rep);
 				if (options->tissue_priors_prepared) {
 					/* Reuse dead `last` (805 MB) as 3-plane blur scratch (201 MB). */
@@ -774,22 +866,23 @@ static int cuda_segment(const unsigned char *conformed,
 			if (cls_list)
 				failed = cuda_error(gpu_zero(label_buffer, 0, CUDA_NVOX), "clearing u8 labels");
 			if (!failed) {
-				gpu_classify_u8(last, (unsigned char *)label_buffer, device_mul, device_add,
+				gpu_classify_u8(last, (unsigned char *)label_buffer, s->device_mul, s->device_add,
 					classifier_weights, classifier_bias, cls_list, cls_rows,
 					spec->channels, spec->classes);
 				if (last_npure > 0)
 					gpu_fill_labels_u8((unsigned char *)label_buffer,
-						device_tc_list + last_pure_off, (int)last_npure, (int)last_rep);
+						s->device_tc_list + last_pure_off, (int)last_npure, (int)last_rep);
 				failed = cuda_error(gpu_last_error(), "classifier kernel");
 			}
 			if (!failed) {
-				host_labels_u8 = (unsigned char *)malloc(CUDA_NVOX);
-				if (!host_labels_u8) failed = 1;
-				else failed = cuda_error(gpu_copy(host_labels_u8, label_buffer,
+				if (!s->host_labels_u8)
+					s->host_labels_u8 = (unsigned char *)malloc(CUDA_NVOX);
+				if (!s->host_labels_u8) failed = 1;
+				else failed = cuda_error(gpu_copy(s->host_labels_u8, label_buffer,
 					CUDA_NVOX, GPU_DTOH), "copying u8 labels");
 			}
 			if (!failed) {
-				cuda_u8_to_f32_ctx uctx = { host_labels_u8, result, CUDA_NVOX, 32 };
+				cuda_u8_to_f32_ctx uctx = { s->host_labels_u8, result, CUDA_NVOX, 32 };
 #ifdef BC_THREADS
 				bc_parallel_for(0, uctx.chunks - 1, 0, cuda_u8_to_f32_chunk, &uctx);
 #else
@@ -798,24 +891,21 @@ static int cuda_segment(const unsigned char *conformed,
 			}
 		}
 	}
+	if (failed) (void)gpu_last_error();
 	stage_report();
-	free(host_labels_u8);
-	gpu_free(device_tc_weight);
-	gpu_free(device_tc_list);
-	gpu_free(device_affine);
-	gpu_free(device_wmma_weights);
-	gpu_free(device_add);
-	gpu_free(device_mul);
-	gpu_free(device_sums);
-	gpu_free(device_weights);
-	gpu_free(device_b);
-	gpu_free(device_a);
-	bc_tc_free(&tc);
-	free(half_input);
-	bc_free_padded_weights(&packed);
-	free(host_weights);
-	free(host_input);
-	return cuda_finish(failed);
+	return failed ? 1 : 0;
+}
+
+static int cuda_segment(const unsigned char *conformed,
+		float *result, const float *weights, const bc_inference_options *options) {
+	const bc_accel_model_spec *spec = bc_accel_spec();
+	if (!conformed || !result || !weights || !spec) return 1;
+	if (cuda_options_unsupported(spec, options)) return 2;
+	bc_backend_session *session = cuda_session_create(weights, options);
+	if (!session) return 1;
+	int status = cuda_session_segment(session, conformed, result, options);
+	cuda_session_destroy(session);
+	return status;
 }
 
 const bc_backend bc_cuda_backend = {
@@ -823,5 +913,8 @@ const bc_backend bc_cuda_backend = {
 	cuda_available,
 	cuda_segment,
 	cuda_adapter_count,
-	cuda_adapter_name
+	cuda_adapter_name,
+	cuda_session_create,
+	cuda_session_segment,
+	cuda_session_destroy
 };

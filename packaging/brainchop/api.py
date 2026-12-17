@@ -489,6 +489,7 @@ def segment(
 
     with tempfile.TemporaryDirectory(prefix="brainchop-api-") as tmp:
         tmp_dir = Path(tmp)
+        prepared: list[tuple[Path, Path, Path, bool, bool, float | None]] = []
         for idx, item in enumerate(items):
             if isinstance(item, (str, Path)):
                 vol = _load_single(item)
@@ -504,14 +505,34 @@ def segment(
                 in_path.write_bytes(vol._serialize_nii())
 
             out_path = tmp_dir / f"out_{idx}.nii"
-            cmd = [executable, "-o", str(out_path)]
+            mask_path = tmp_dir / f"mask_{idx}.nii"
+            use_ct = bool(vol._load_opts.get("ct", False) if ct is None else ct)
+            use_comply = bool(vol._load_opts.get("comply", False) if comply is None else comply)
+            use_crop = vol._load_opts.get("crop") if crop is None else crop
+            prepared.append((in_path, out_path, mask_path, use_ct, use_comply, use_crop))
+
+        uniform_opts = len({(c, co, cr) for _, _, _, c, co, cr in prepared}) == 1
+        paths_safe = all(
+            "\t" not in str(p) and "\n" not in str(p) and "\r" not in str(p)
+            for in_p, out_p, mask_p, _, _, _ in prepared
+            for p in (os.path.abspath(str(in_p)), str(out_p), str(mask_p))
+        )
+
+        if len(prepared) > 1 and uniform_opts and paths_safe:
+            _, _, _, use_ct, use_comply, use_crop = prepared[0]
+            manifest_path = tmp_dir / "batch.tsv"
+            lines = []
+            for in_path, out_path, mask_path, _, _, _ in prepared:
+                abs_in = os.path.abspath(str(in_path))
+                if mask:
+                    lines.append(f"{abs_in}\t{out_path}\t{mask_path}\n")
+                else:
+                    lines.append(f"{abs_in}\t{out_path}\n")
+            manifest_path.write_text("".join(lines), encoding="utf-8")
+
+            cmd = [executable, "--batch", str(manifest_path)]
             if canonical != "mindgrab" and save_conform:
                 cmd.append("--save-conform")
-
-            use_ct = vol._load_opts.get("ct", False) if ct is None else ct
-            use_comply = vol._load_opts.get("comply", False) if comply is None else comply
-            use_crop = vol._load_opts.get("crop") if crop is None else crop
-
             if use_ct:
                 cmd.append("--ct")
             if use_comply:
@@ -524,16 +545,12 @@ def segment(
                 cmd.append("--export-classes")
             if pve:
                 cmd.append("--pve")
-            mask_path = tmp_dir / f"mask_{idx}.nii"
-            if mask:
-                cmd.extend(["--mask", str(mask_path)])
             if border:
                 cmd.extend(["--border", str(border)])
             if threads is not None:
                 cmd.extend(["-cpu", str(threads)])
             elif backend is not None:
                 cmd.extend(["-backend", backend])
-            cmd.append(os.path.abspath(str(in_path)))
 
             proc = subprocess.run(cmd, capture_output=True, text=True)
             if proc.returncode != 0:
@@ -542,7 +559,42 @@ def segment(
                     f"brainchop-{canonical} failed (exit {proc.returncode})"
                     + (f": {detail}" if detail else "")
                 )
+        else:
+            for in_path, out_path, mask_path, use_ct, use_comply, use_crop in prepared:
+                cmd = [executable, "-o", str(out_path)]
+                if canonical != "mindgrab" and save_conform:
+                    cmd.append("--save-conform")
+                if use_ct:
+                    cmd.append("--ct")
+                if use_comply:
+                    cmd.append("--comply")
+                if use_crop is not None:
+                    cmd.extend(["--crop", str(use_crop)])
+                if no_turbo:
+                    cmd.append("--no-turbo")
+                if return_raw:
+                    cmd.append("--export-classes")
+                if pve:
+                    cmd.append("--pve")
+                if mask:
+                    cmd.extend(["--mask", str(mask_path)])
+                if border:
+                    cmd.extend(["--border", str(border)])
+                if threads is not None:
+                    cmd.extend(["-cpu", str(threads)])
+                elif backend is not None:
+                    cmd.extend(["-backend", backend])
+                cmd.append(os.path.abspath(str(in_path)))
 
+                proc = subprocess.run(cmd, capture_output=True, text=True)
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout or "").strip()
+                    raise RuntimeError(
+                        f"brainchop-{canonical} failed (exit {proc.returncode})"
+                        + (f": {detail}" if detail else "")
+                    )
+
+        for idx, (_, out_path, mask_path, _, _, _) in enumerate(prepared):
             if pve:
                 tissue_vols: dict[str, Volume] = {}
                 for tissue in ("gm", "wm", "csf", "brain"):

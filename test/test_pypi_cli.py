@@ -133,15 +133,61 @@ class CompatibilityTests(unittest.TestCase):
         self.assertNotIn('--beam', launch.call_args.args[0])
         self.assertNotIn('--batch-size', launch.call_args.args[0])
 
-    def test_multiple_inputs_are_run_sequentially(self):
+    def test_multiple_inputs_run_in_one_persistent_batch(self):
         second = Path(self.directory.name) / 'second.nii'
         second.write_bytes(b'another input')
         args = self.args(str(second))
         with patch.object(native, 'find_executable', return_value='binary'), \
              patch.object(native.subprocess, 'run') as launch, redirect_stdout(StringIO()):
             native.run(args, 'mindmap', cli._output_path)
+        self.assertEqual(launch.call_count, 1)
+        cmd = launch.call_args.args[0]
+        self.assertEqual(cmd, ['binary', '--batch', '-'])
+        manifest = launch.call_args.kwargs['input']
+        lines = manifest.strip().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0], f'{os.path.abspath(self.source)}\t{os.path.abspath("scan with spaces_mindmap_1.nii.gz")}')
+        self.assertEqual(lines[1], f'{os.path.abspath(second)}\t{os.path.abspath("second_mindmap_2.nii.gz")}')
+
+    def test_multiple_inputs_preserve_flags_mask_export_classes_and_output_dir(self):
+        second = Path(self.directory.name) / 'second.nii.gz'
+        second.write_bytes(b'another input')
+        out_dir = Path(self.directory.name) / 'out'
+        out_dir.mkdir()
+        args = self.args(str(second), '--output-dir', str(out_dir), '--mask',
+                         '--border', '2', '--no-turbo', '--continue-on-error')
+        with patch.object(native, 'find_executable', return_value='binary'), \
+             patch.object(native.subprocess, 'run') as launch, redirect_stdout(StringIO()):
+            native.run(args, 'mindgrab', cli._output_path)
+        self.assertEqual(launch.call_count, 1)
+        cmd = launch.call_args.args[0]
+        self.assertEqual(cmd, ['binary', '--batch', '-', '--no-turbo', '--continue-on-error',
+                               '--border', '2'])
+        lines = launch.call_args.kwargs['input'].strip().splitlines()
+        self.assertEqual(lines[0], f'{os.path.abspath(self.source)}\t{out_dir / "scan with spaces_mindgrab_1.nii.gz"}\t{out_dir / "scan with spaces_mindgrab_1_mask.nii.gz"}')
+        self.assertEqual(lines[1], f'{os.path.abspath(second)}\t{out_dir / "second_mindgrab_2.nii.gz"}\t{out_dir / "second_mindgrab_2_mask.nii.gz"}')
+
+    def test_continue_on_error_skips_missing_input_and_exports_successes(self):
+        out_dir = Path(self.directory.name) / 'out'
+        out_dir.mkdir()
+        missing = Path(self.directory.name) / 'missing.nii.gz'
+        args = self.args(str(missing), '--output-dir', str(out_dir), '--export-classes',
+                         '--continue-on-error')
+
+        def fake_run(cmd, check=None):
+            if cmd[-1] == os.path.abspath(missing):
+                raise subprocess.CalledProcessError(1, cmd)
+            for c in range(2):
+                Path(f'{cmd[2][:-7]}_c{c}.nii.gz').write_bytes(gzip.compress(b'cls'))
+
+        with patch.object(native, 'find_executable', return_value='binary'), \
+             patch.object(native.subprocess, 'run', side_effect=fake_run) as launch, \
+             redirect_stdout(StringIO()), self.assertRaises(SystemExit) as stop:
+            native.run(args, 'mindgrab', cli._output_path)
+        self.assertEqual(stop.exception.code, 1)
         self.assertEqual(launch.call_count, 2)
-        self.assertEqual(launch.call_args_list[1].args[0][2], 'second_mindmap_2.nii.gz')
+        for c in range(2):
+            self.assertTrue((out_dir / f'scan with spaces_mindgrab_1_c{c}.nii').is_file())
 
     def test_subprocess_failures_preserve_exit_status_and_do_not_fallback(self):
         for code, expected in ((7, 7), (-9, 137)):

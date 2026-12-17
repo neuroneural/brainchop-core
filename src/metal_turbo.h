@@ -7,10 +7,9 @@
  * accumulation (conv0 accumulates in fp16), statistics are fp32:
  *  - conv output y: u8 per channel, scaled by the min/span of its 64-voxel block
  *    (one simdgroup), stored with the block's sum/sumsq so moments are fused;
- *  - post-GELU activation: u8 per channel, square-law code
- *    a = qs * u|u|, u = (q - ZP) / 16, qs from the channel's GELU range and
- *    folded into the next layer's weights (prep). Linear codes (V4's) cost
- *    0.2-0.7 points of foreground agreement and failed the native gates.
+ *  - post-GELU activation: u8 per channel, linear per 64-voxel block using
+ *    interleaved fp16 (min, step) scales in bscale (~25 MB for 24ch), decoded
+ *    once per (dz, dy) row during threadgroup staging.
  * The last GroupNorm/GELU is fused into the classifier, unquantized.
  *
  * Every kernel walks the row lists of turbo_cone.h (V4's cone skip: pure
@@ -86,8 +85,7 @@ static const char bc_metal_turbo_source[] =
 "  VOX=" BC_TS(BC_MT_VOX) ", BLK=32u*VOX, NBLK=NV/BLK;\n"
 "constant constexpr bool AFFINE=" BC_TS(BC_MODEL_HAS_AFFINE) "!=0,\n"
 "  CBIAS=" BC_TS(BC_MODEL_CLASSIFIER_BIAS) "!=0;\n"
-/* GELU's minimum is -0.17; the 32 codes below zero reach it at the qs floor. */
-"constant constexpr float ZP=32.0f, EPS=1e-5f;\n"
+"constant constexpr float EPS=1e-5f;\n"
 BC_MSL_GELU
 /* Rows come from the turbo_cone.h schedule: list[list_off..+count) computed
    (moment weights in rw), list[pure_off..+npure) copied from row rep,
@@ -129,6 +127,7 @@ BC_MSL_CONV("conv0", "device const half *in [[buffer(0)]]",
 "kernel void conv(device const uchar4 *src [[buffer(0)]], device uchar4 *dst [[buffer(1)]],\n"
 " device float4 *mom [[buffer(2)]], device const half2 *w [[buffer(3)]],\n"
 " constant Layer &L [[buffer(4)]], device const uint *list [[buffer(6)]],\n"
+" device const half4 *bscale [[buffer(8)]],\n"
 " uint g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],\n"
 " uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n"
 " threadgroup half4 a4[AROWS*CS4]; /* 8-byte aligned; reused as out once the GEMMs finish */\n"
@@ -144,8 +143,10 @@ BC_MSL_CONV("conv0", "device const half *in [[buffer(0)]]",
 " for(int dz=-1;dz<=1;dz++) for(int dy=-1;dy<=1;dy++,tap+=3){\n"
 "  int sz=z+dz*d, sy=y+dy*d;\n"
 "  if(sz<0||sz>=256||sy<0||sy>=256) continue;\n"
-"  device const uchar4 *p=src+(uint(sz)*256u+uint(sy))*ROW;\n"
-"  for(uint i=t;i<ROW;i+=TPG){ half4 u=fma(half4(p[i]),0.0625h,-half(ZP/16.0f)); a4[uint(d)*CS4+i]=u*abs(u); }\n"
+"  uint srow=uint(sz)*256u+uint(sy);\n"
+"  device const uchar4 *p=src+srow*ROW;\n"
+"  uint bs0=srow*(256u/BLK)*CS4;\n"
+"  for(uint i=t;i<ROW;i+=TPG){ uint bi=(bs0+(i/(BLK*CS4))*CS4+(i%CS4))*2u; a4[uint(d)*CS4+i]=fma(half4(p[i]),bscale[bi+1u],bscale[bi]); }\n"
 "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "  threadgroup const half2 *ak=a2+a0;\n"
 "  device const half2 *wk=w+tap*CS*CS2+w0;\n"
@@ -191,6 +192,7 @@ BC_MSL_CONV("conv0", "device const half *in [[buffer(0)]]",
 "kernel void conv_t(device const uchar4 *src [[buffer(0)]], device uchar4 *dst [[buffer(1)]],\n"
 " device float4 *mom [[buffer(2)]], device half *w [[buffer(3)]],\n"
 " constant Layer &L [[buffer(4)]], device const uint *list [[buffer(6)]],\n"
+" device const half4 *bscale [[buffer(8)]],\n"
 " uint g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],\n"
 " uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n"
 " threadgroup half4 a4[AROWS*CS4]; /* 8-byte aligned; reused as out once the GEMMs finish */\n"
@@ -209,9 +211,11 @@ BC_MSL_CONV("conv0", "device const half *in [[buffer(0)]]",
 " for(int dz=-1;dz<=1;dz++) for(int dy=-1;dy<=1;dy++,tap+=3){\n"
 "  int sz=z+dz*d, sy=y+dy*d;\n"
 "  if(sz<0||sz>=256||sy<0||sy>=256) continue;\n"
-"  device const uchar4 *p=src+(uint(sz)*256u+uint(sy))*ROW;\n"
+"  uint srow=uint(sz)*256u+uint(sy);\n"
+"  device const uchar4 *p=src+srow*ROW;\n"
+"  uint bs0=srow*(256u/BLK)*CS4;\n"
 "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"  for(uint i=t;i<ROW;i+=TPG){ half4 u=fma(half4(p[i]),0.0625h,-half(ZP/16.0f)); a4[uint(d)*CS4+i]=u*abs(u); }\n"
+"  for(uint i=t;i<ROW;i+=TPG){ uint bi=(bs0+(i/(BLK*CS4))*CS4+(i%CS4))*2u; a4[uint(d)*CS4+i]=fma(half4(p[i]),bscale[bi+1u],bscale[bi]); }\n"
 "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "  for(uint k=0;k<3u;k++){ TA tA(a+k*uint(d)*CS,ext<extents<int,KX,256>>()); TB tB(w+(tap+k)*CS*CS,ext<extents<int,CS,KX>>()); op.run(tA,tB,c); }\n"
 " }\n"
@@ -225,50 +229,58 @@ BC_MSL_CONV("conv0", "device const half *in [[buffer(0)]]",
 " epilogue(v,row*256u+t*VOX,row*(256u/BLK)+sg,lane,dst,mom);\n"
 "}\n"
 "#endif\n"
-/* One threadgroup per channel: fold the block moments, derive the
-   GroupNorm scale/shift and the u8 activation scale qs.
-   stats[c] = (scale, shift, 1/qs, qs). */
+/* One threadgroup per channel: fold block moments into GroupNorm scale/shift.
+   stats[c] = (scale, shift, 0, 0). */
 "kernel void finish(device const float4 *mom [[buffer(0)]], device float4 *stats [[buffer(1)]],\n"
 "  device const float *w [[buffer(2)]], constant Layer &L [[buffer(3)]],\n"
 "  device const uint *list [[buffer(6)]], device const float *rw [[buffer(7)]],\n"
 "  uint c [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],\n"
 "  uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n"
-" threadgroup float4 sh[32];\n"
-" float s=0.0f, q=0.0f, mn=3.0e38f, mx=-3.0e38f;\n"
+" threadgroup float2 sh[32];\n"
+" float s=0.0f, q=0.0f;\n"
 " for(uint i=t;i<L.count;i+=1024u){ uint b0=c*NBLK+list[L.list_off+i]*(256u/BLK); float wt=rw[L.list_off+i];\n"
-"  for(uint b=0;b<256u/BLK;b++){ float4 m=mom[b0+b]; s+=wt*m.x; q+=wt*m.y; mn=min(mn,m.z); mx=max(mx,m.z+m.w); } }\n"
-" s=simd_sum(s); q=simd_sum(q); mn=simd_min(mn); mx=simd_max(mx);\n"
-" if(lane==0) sh[sg]=float4(s,q,mn,mx);\n"
+"  for(uint b=0;b<256u/BLK;b++){ float4 m=mom[b0+b]; s+=wt*m.x; q+=wt*m.y; } }\n"
+" s=simd_sum(s); q=simd_sum(q);\n"
+" if(lane==0) sh[sg]=float2(s,q);\n"
 " threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 " if(t!=0) return;\n"
-" float4 r=sh[0];\n"
-" for(uint k=1;k<32;k++){ r.x+=sh[k].x; r.y+=sh[k].y; r.z=min(r.z,sh[k].z); r.w=max(r.w,sh[k].w); }\n"
-
+" float2 r=sh[0];\n"
+" for(uint k=1;k<32;k++) r+=sh[k];\n"
 " float mean=r.x/float(NV), var=max(r.y/float(NV)-mean*mean,0.0f), inv=rsqrt(var+EPS);\n"
 " float gamma=1.0f, beta=0.0f;\n"
 " if(AFFINE){ gamma=w[L.aff_off+c]; beta=w[L.bias_off+c]; }\n"
 " float scale=inv*gamma, shift=beta-mean*scale;\n"
-" float vmax=max(0.25f,max(gelu(r.z*scale+shift),gelu(r.w*scale+shift)));\n"
-" float qs=c<CHAN?max(vmax/(223.0f*223.0f),0.1705f/(ZP*ZP)):1.0f;\n"
-" stats[c]=float4(scale,shift,1.0f/qs,qs);\n"
+" stats[c]=float4(scale,shift,0.0f,0.0f);\n"
 "}\n"
-/* Next layer's weights times its input channel's qs (x256 for the /16 decode). */
-"kernel void prep(device const float *w [[buffer(0)]], device const float4 *stats [[buffer(1)]],\n"
-"  device half *weff [[buffer(2)]], constant Layer &L [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n"
-" if(i<27u*CS*CS) weff[i]=half(w[L.next_w_off+i]*stats[(i/CS)%CS].w*256.0f);\n"
+"kernel void prep(device const float *w [[buffer(0)]], device half *weff [[buffer(2)]],\n"
+"  constant Layer &L [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n"
+" if(i<27u*CS*CS) weff[i]=half(w[L.next_w_off+i]);\n"
 "}\n"
 "kernel void norm(device uchar4 *act [[buffer(0)]], device const float4 *mom [[buffer(1)]],\n"
 "  device const float4 *stats [[buffer(2)]], constant Layer &L [[buffer(3)]],\n"
-"  device const uint *list [[buffer(6)]], uint t [[thread_position_in_grid]]) {\n"
-" uint i=list[L.list_off+t/ROW]*ROW+t%ROW, v=i/CS4, c0=(i%CS4)*4u; float4 q=float4(act[i]), r;\n"
-" for(uint j=0;j<4;j++){ float4 st=stats[c0+j];\n"
-"  float a=gelu(pre(v,c0+j,q[j],mom)*st.x+st.y)*st.z;\n"
-"  r[j]=clamp(rint(sign(a)*sqrt(abs(a))+ZP),0.0f,255.0f); }\n"
-" act[i]=uchar4(r);\n"
+"  device const uint *list [[buffer(6)]], device half4 *bscale [[buffer(8)]],\n"
+"  uint g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],\n"
+"  uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n"
+" uint row=list[L.list_off+g], v0=row*256u+t*VOX, blk=row*(256u/BLK)+sg;\n"
+" for(uint o=0;o<CS4;o++){\n"
+"  float4 a[VOX], mn=3.0e38f, mx=-3.0e38f;\n"
+"  for(uint v=0;v<VOX;v++){\n"
+"   float4 q=float4(act[(v0+v)*CS4+o]);\n"
+"   for(uint j=0;j<4;j++){ uint c=o*4u+j; float4 st=stats[c]; float4 m=mom[c*NBLK+blk];\n"
+"    a[v][j]=gelu((q[j]*(1.0f/255.0f)*m.w+m.z)*st.x+st.y); }\n"
+"   mn=min(mn,a[v]); mx=max(mx,a[v]);\n"
+"  }\n"
+"  mn=simd_min(mn); float4 sp=simd_max(mx)-mn, inv=select(float4(0.0f),255.0f/sp,sp>1e-30f);\n"
+"  for(uint v=0;v<VOX;v++) act[(v0+v)*CS4+o]=uchar4(rint((a[v]-mn)*inv));\n"
+"  if(lane==0){ uint bi=(blk*CS4+o)*2u; bscale[bi]=half4(mn); bscale[bi+1u]=half4(sp*(1.0f/255.0f)); }\n"
+" }\n"
 "}\n"
 "kernel void fill(device uchar4 *act [[buffer(0)]], constant Layer &L [[buffer(3)]],\n"
-"  device const uint *list [[buffer(6)]], uint t [[thread_position_in_grid]]) {\n"
-" act[list[L.pure_off+t/ROW]*ROW+t%ROW]=act[L.rep*ROW+t%ROW];\n"
+"  device const uint *list [[buffer(6)]], device half4 *bscale [[buffer(8)]],\n"
+"  uint t [[thread_position_in_grid]]) {\n"
+" uint pr=list[L.pure_off+t/ROW], off=t%ROW;\n"
+" act[pr*ROW+off]=act[L.rep*ROW+off];\n"
+" if(off<(256u/BLK)*CS4*2u) bscale[pr*(256u/BLK)*CS4*2u+off]=bscale[L.rep*(256u/BLK)*CS4*2u+off];\n"
 "}\n"
 "kernel void fill_labels(device uchar *labels [[buffer(5)]], constant Layer &L [[buffer(3)]],\n"
 "  device const uint *list [[buffer(6)]], uint t [[thread_position_in_grid]]) {\n"
@@ -392,7 +404,7 @@ struct bc_metal_turbo_session {
 	NSUInteger conv_threads;
 	bc_layer_offsets off[BC_MODEL_NHIDDEN];
 	uint32_t cls_off, cls_bias_off;
-	id<MTLBuffer> in, wbuf, lbuf, rwbuf, act[2], mom, stats, weff, labels;
+	id<MTLBuffer> in, wbuf, lbuf, rwbuf, act[2], mom, stats, weff, bscale, labels;
 	NSUInteger out_bytes;
 	int pve_mode;
 };
@@ -484,11 +496,12 @@ static bc_metal_turbo_session *metal_turbo_session_create(id<MTLDevice> metal,
 	s->mom=[metal newBufferWithLength:BC_NVOX/BC_MT_BLK*CS*16 options:priv];
 	s->stats=[metal newBufferWithLength:CS*16 options:priv];
 	s->weff=[metal newBufferWithLength:27*CS*CS*2 options:priv];
+	s->bscale=[metal newBufferWithLength:(BC_NVOX/BC_MT_BLK)*CS*4 options:priv];
 	s->out_bytes=s->pve_mode?(NSUInteger)BC_NVOX*BC_PRIOR_PLANES*sizeof(float):(NSUInteger)BC_NVOX;
 	s->labels=[metal newBufferWithLength:s->out_bytes options:shared];
 	s->queue=[metal newCommandQueue];
 	if(!s->in||!s->wbuf||!s->lbuf||!s->rwbuf||!s->act[0]||!s->act[1]||!s->mom||
-			!s->stats||!s->weff||!s->labels||!s->queue) {
+			!s->stats||!s->weff||!s->bscale||!s->labels||!s->queue) {
 		fprintf(stderr,"brainchop-core: unable to allocate Metal turbo memory\n");
 		delete s;
 		return NULL;
@@ -563,6 +576,7 @@ static int metal_turbo_session_run(bc_metal_turbo_session *s, const unsigned cha
 		[e setBuffer:s->mom offset:0 atIndex:2];
 		[e setBuffer:l?s->weff:s->wbuf offset:0 atIndex:3];
 		[e setBytes:p length:sizeof *p atIndex:4];
+		if(l)[e setBuffer:s->bscale offset:0 atIndex:8];
 		[e dispatchThreadgroups:MTLSizeMake(t->count,1,1)
 			threadsPerThreadgroup:l?MTLSizeMake(s->conv_threads,1,1):row];
 		[e memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -576,7 +590,6 @@ static int metal_turbo_session_run(bc_metal_turbo_session *s, const unsigned cha
 		if(l+1<NL) {
 			stage(BC_MT_K_PREP);
 			[e setBuffer:s->wbuf offset:0 atIndex:0];
-			[e setBuffer:s->stats offset:0 atIndex:1];
 			[e setBuffer:s->weff offset:0 atIndex:2];
 			[e setBytes:p length:sizeof *p atIndex:3];
 			[e dispatchThreadgroups:MTLSizeMake((27*CS*CS+255)/256,1,1) threadsPerThreadgroup:g256];
@@ -585,12 +598,14 @@ static int metal_turbo_session_run(bc_metal_turbo_session *s, const unsigned cha
 			[e setBuffer:s->mom offset:0 atIndex:1];
 			[e setBuffer:s->stats offset:0 atIndex:2];
 			[e setBytes:p length:sizeof *p atIndex:3];
-			[e dispatchThreadgroups:MTLSizeMake(t->count*rowq,1,1) threadsPerThreadgroup:g256];
+			[e setBuffer:s->bscale offset:0 atIndex:8];
+			[e dispatchThreadgroups:MTLSizeMake(t->count,1,1) threadsPerThreadgroup:row];
 			if(t->npure) {
 				[e memoryBarrierWithScope:MTLBarrierScopeBuffers];
 				stage(BC_MT_K_FILL);
 				[e setBuffer:dst offset:0 atIndex:0];
 				[e setBytes:p length:sizeof *p atIndex:3];
+				[e setBuffer:s->bscale offset:0 atIndex:8];
 				[e dispatchThreadgroups:MTLSizeMake(t->npure*rowq,1,1) threadsPerThreadgroup:g256];
 			}
 		} else {

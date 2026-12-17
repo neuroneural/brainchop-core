@@ -49,7 +49,7 @@ const X4_PAD = X4_VALID + 2 * X4_HALO; // 80 u32/vec4 words per X row
 const ROW_SCALARS_PAD = X4_PAD * 4; // 320 scalars per padded X row
 const TOTAL_STRIPS = DIM * 64; // 16,384 (Z x Y_wg) strips
 const TOTAL_HALF_ROWS = DIM * DIM * 2; // 131,072
-const MAX_EXT_STRIPS = 9216;
+const MAX_EXT_STRIPS = 1024;
 const MAX_EXT_HALF_ROWS = MAX_EXT_STRIPS * 8;
 const DEEP13 = [1, 3, 5, 7, 13, 19, 31, 19, 13, 7, 5, 3, 1];
 const rep = (n, f) => Array.from({ length: n }, (_, i) => f(i)).join('');
@@ -1199,29 +1199,18 @@ function computeConeSchedule(headRow, info, dilations, canConeSkip) {
     pureStripMasks[li] = pm;
   }
 
-  const bwdStripMasks = new Array(numConvs);
+  const bwdStripMasks = new Array(numConvs).fill(null);
   bwdStripMasks[numConvs - 1] = clsStripMask;
-  for (let li = numConvs - 2; li >= 0; li--) {
-    bwdStripMasks[li] = rowsToStripMask(stencilExpandRows(stripMaskToRows(bwdStripMasks[li + 1]), dilations[li + 1]));
-  }
 
-  const canBwd = clsSkipped &&
-    numConvs >= 4 &&
-    dilations[numConvs - 1] <= 2 &&
-    dilations[numConvs - 2] <= 4 &&
-    dilations[numConvs - 3] <= 6;
-  const bwdFloor = Math.max(1, numConvs - 3);
+  // Backward cone runs on the final hidden layer only so sampled exterior
+  // GroupNorm moments never cascade into subsequent convolutions.
+  const canBwd = clsSkipped && numConvs >= 4 && dilations[numConvs - 1] <= 2;
   const bwdExtMasks = new Array(numConvs).fill(null);
   const bwdWriteExtMasks = new Array(numConvs).fill(null);
   const bwdLattices = new Array(numConvs).fill(null);
 
   if (canBwd) {
-    const extFrac = (TOTAL_STRIPS - countMask(bwdStripMasks[numConvs - 1])) / TOTAL_STRIPS;
-    const seedGrid = extFrac >= 0.52 ? 256 : 512;
-    const entryMomGrid = 1024;
-    const seedLat = buildKorobovMask(seedGrid);
-    const entryMomLat = buildKorobovMask(entryMomGrid);
-
+    const seedLat = buildKorobovMask(MAX_EXT_STRIPS);
     const bmLast = bwdStripMasks[numConvs - 1];
     const emLast = new Uint8Array(TOTAL_STRIPS);
     let cntLast = 0;
@@ -1235,51 +1224,6 @@ function computeConeSchedule(headRow, info, dilations, canConeSkip) {
       bwdExtMasks[numConvs - 1] = emLast;
       bwdWriteExtMasks[numConvs - 1] = new Uint8Array(TOTAL_STRIPS);
       bwdLattices[numConvs - 1] = seedLat;
-
-      for (let li = numConvs - 2; li >= bwdFloor; li--) {
-        const unionNext = new Uint8Array(TOTAL_STRIPS);
-        const bmNext = bwdStripMasks[li + 1];
-        const emNext = bwdExtMasks[li + 1];
-        for (let i = 0; i < TOTAL_STRIPS; i++) unionNext[i] = bmNext[i] | emNext[i];
-
-        const needSm = rowsToStripMask(stencilExpandRows(stripMaskToRows(unionNext), dilations[li + 1]));
-        const writeEm = new Uint8Array(TOTAL_STRIPS);
-        const bm = bwdStripMasks[li];
-        for (let i = 0; i < TOTAL_STRIPS; i++) if (needSm[i] && !bm[i]) writeEm[i] = 1;
-
-        const lat = li === bwdFloor ? entryMomLat : seedLat;
-        const em = new Uint8Array(TOTAL_STRIPS);
-        let cnt = 0;
-        let momCnt = 0;
-        for (let i = 0; i < TOTAL_STRIPS; i++) {
-          if ((writeEm[i] || lat[i]) && !bm[i]) {
-            em[i] = 1;
-            cnt++;
-            if (lat[i]) momCnt++;
-          }
-        }
-        if (momCnt === 0 || cnt > MAX_EXT_STRIPS || countMask(bm) + cnt > 15360) {
-          const liUp = li + 1;
-          const bmUp = bwdStripMasks[liUp];
-          const wUp = bwdWriteExtMasks[liUp];
-          const emUp = new Uint8Array(TOTAL_STRIPS);
-          let cntUp = 0;
-          for (let i = 0; i < TOTAL_STRIPS; i++) {
-            if ((wUp[i] || entryMomLat[i]) && !bmUp[i]) {
-              emUp[i] = 1;
-              cntUp++;
-            }
-          }
-          if (cntUp <= MAX_EXT_STRIPS && countMask(bmUp) + cntUp <= 15360) {
-            bwdExtMasks[liUp] = emUp;
-            bwdLattices[liUp] = entryMomLat;
-          }
-          break;
-        }
-        bwdWriteExtMasks[li] = writeEm;
-        bwdExtMasks[li] = em;
-        bwdLattices[li] = lat;
-      }
     }
   }
 
@@ -1535,11 +1479,11 @@ function getActivationWgsl(activation) {
 function getQuantConstants(activation) {
   if (activation === 'gelu_tanh') {
     return {
-      uZeroInt: 7,
-      uZeroFloat: 7.0 / 255.0,
-      uZeroWord: 0x07070707,
-      sterbenzSub: '1.02734375h',
-      zeroBin: 7.0,
+      uZeroInt: 32,
+      uZeroFloat: 32.0 / 255.0,
+      uZeroWord: 0x20202020,
+      sterbenzSub: '18.0h',
+      zeroBin: 32.0,
     };
   }
   if (activation === 'relu') {
@@ -1558,6 +1502,34 @@ function getQuantConstants(activation) {
     sterbenzSub: '1.125h',
     zeroBin: 32.0,
   };
+}
+
+function getNormPackExpr(qConst, isSqLaw) {
+  return isSqLaw
+    ? `pack4x8unorm((sign(a * inv_qs) * sqrt(abs(a * inv_qs)) + vec4<f32>(${qConst.zeroBin.toFixed(1)})) * (1.0 / 255.0))`
+    : `pack4x8unorm((a * inv_qs + vec4<f32>(${qConst.zeroBin.toFixed(1)})) * (1.0 / 255.0))`;
+}
+
+function emitActUnpack(vName, uExpr, hasF16, qConst, isSqLaw) {
+  if (isSqLaw) {
+    if (hasF16) {
+      // 0x4C00 bitcast unpacks (b - 32)/16 in normal fp16 (zero subnormals), then square-law u*|u|.
+      return `
+          let ${vName}_u = vec4<f16>(vec2<f16>(unpack2x16float(((${uExpr} & 0x00FF00FFu) << 2u) | 0x4C004C00u)), vec2<f16>(unpack2x16float(((${uExpr} >> 6u) & 0x03FC03FCu) | 0x4C004C00u))) - vec4<f16>(${qConst.sterbenzSub});
+          let ${vName} = ${vName}_u * abs(${vName}_u);`;
+    }
+    return `
+          let ${vName}_u = (unpack4x8unorm(${uExpr}) - vec4<f32>(${qConst.uZeroFloat})) * 15.9375;
+          let ${vName} = ${vName}_u * abs(${vName}_u);`;
+  }
+  if (hasF16) {
+    // Keep vec2<f16>(unpack2x16float(...)): Firefox Naga mis-types bitcast<vec2<f16>>(u32) as f32,
+    // while Dawn/Metal LLVM already folds this to a zero-cost half2 reinterpret.
+    return `
+          let ${vName} = vec4<f16>(vec2<f16>(unpack2x16float(((${uExpr} & 0x00FF00FFu) << 2u) | 0x3C003C00u)), vec2<f16>(unpack2x16float(((${uExpr} >> 6u) & 0x03FC03FCu) | 0x3C003C00u))) - vec4<f16>(${qConst.sterbenzSub});`;
+  }
+  return `
+          let ${vName} = unpack4x8unorm(${uExpr}) - vec4<f32>(${qConst.uZeroFloat});`;
 }
 
 function buildClassifierLoopsWgsl({
@@ -2423,13 +2395,15 @@ function buildShaders(cfg) {
   const useUniformWeff = hasF16 && oc4 % 2 === 0 && totalWEffVec4s * 8 <= 65536;
 
   const qConst = getQuantConstants(activation);
+  const isSqLaw = activation === 'gelu_tanh';
+  const normPackExpr = getNormPackExpr(qConst, isSqLaw);
   const f16Enable = hasF16 ? 'enable f16;\n' : '';
   const useSg = hasF16 && subgroupMode !== 'none';
   const sgEnable = useSg ? 'enable subgroups;\n' : '';
   const T = hasF16 ? 'f16' : 'f32';
   const suf = hasF16 ? 'h' : 'f';
   const V4 = `vec4<${T}>`;
-  const byteScale = hasF16 ? 256.0 : 255.0;
+  const byteScale = (isSqLaw || hasF16) ? 256.0 : 255.0;
 
   const buildStdEpilogue = (isPermuted) => {
     const sw = isPermuted ? '.xzyw' : '';
@@ -3168,7 +3142,7 @@ ${norm === 'gn' ? `    let total_s = fin_s[0] + pp.ext_weight * fin_es[0];
     let u_hi = fin_mx[0] * scale + shift;
     let vmax = max(0.25, max(act(u_lo), act(u_hi)));
     ${activation === 'gelu_tanh' ? `
-    let qs = select(max(vmax / 248.0, 0.1705 / 7.0), 1.0, c >= ${chan}u);
+    let qs = select(max(vmax / (223.0 * 223.0), 0.1705 / (32.0 * 32.0)), 1.0, c >= ${chan}u);
     ` : activation === 'relu' ? `
     let qs = select(max(vmax / 255.0, 1e-6), 1.0, c >= ${chan}u);
     ` : `
@@ -3259,7 +3233,7 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
       act(yv.z * st.x + st.y),
       act(yv.w * st.x + st.y)
     );
-    act8_0[a_base + c * ${X4_PAD}u] = pack4x8unorm((a * inv_qs + vec4<f32>(${qConst.zeroBin.toFixed(1)})) * (1.0 / 255.0));
+    act8_0[a_base + c * ${X4_PAD}u] = ${normPackExpr};
   }
   ${splitHalves ? `
   for (var c : u32 = 0u; c < ${csHalf}u; c = c + 1u) {
@@ -3274,7 +3248,7 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
       act(yv.z * st.x + st.y),
       act(yv.w * st.x + st.y)
     );
-    act8_1[a_base + c * ${X4_PAD}u] = pack4x8unorm((a * inv_qs + vec4<f32>(${qConst.zeroBin.toFixed(1)})) * (1.0 / 255.0));
+    act8_1[a_base + c * ${X4_PAD}u] = ${normPackExpr};
   }` : ''}
 }
 
@@ -3302,7 +3276,7 @@ fn norm_halo_fill(@builtin(local_invocation_id) lid : vec3<u32>,
       act(yv.z * st.x + st.y),
       act(yv.w * st.x + st.y)
     );
-    act8_0[a_base + c * ${X4_PAD}u] = pack4x8unorm((a * inv_qs + vec4<f32>(${qConst.zeroBin.toFixed(1)})) * (1.0 / 255.0));
+    act8_0[a_base + c * ${X4_PAD}u] = ${normPackExpr};
   }
   ${splitHalves ? `
   for (var c : u32 = 0u; c < ${csHalf}u; c = c + 1u) {
@@ -3317,7 +3291,7 @@ fn norm_halo_fill(@builtin(local_invocation_id) lid : vec3<u32>,
       act(yv.z * st.x + st.y),
       act(yv.w * st.x + st.y)
     );
-    act8_1[a_base + c * ${X4_PAD}u] = pack4x8unorm((a * inv_qs + vec4<f32>(${qConst.zeroBin.toFixed(1)})) * (1.0 / 255.0));
+    act8_1[a_base + c * ${X4_PAD}u] = ${normPackExpr};
   }` : ''}
 }`;
 
@@ -3329,16 +3303,7 @@ fn norm_halo_fill(@builtin(local_invocation_id) lid : vec3<u32>,
     const halfPass = !hasF16 && splitHalves;
     const epC = buildStdEpilogue(hasF16);
 
-    const emitUnpack = (vName, uExpr) => {
-      if (hasF16) {
-        // Keep vec2<f16>(unpack2x16float(...)): Firefox Naga mis-types bitcast<vec2<f16>>(u32) as f32,
-        // while Dawn/Metal LLVM already folds this to a zero-cost half2 reinterpret.
-        return `
-          let ${vName} = vec4<f16>(vec2<f16>(unpack2x16float(((${uExpr} & 0x00FF00FFu) << 2u) | 0x3C003C00u)), vec2<f16>(unpack2x16float(((${uExpr} >> 6u) & 0x03FC03FCu) | 0x3C003C00u))) - vec4<f16>(${qConst.sterbenzSub});`;
-      }
-      return `
-          let ${vName} = unpack4x8unorm(${uExpr}) - vec4<f32>(${qConst.uZeroFloat});`;
-    };
+    const emitUnpack = (vName, uExpr) => emitActUnpack(vName, uExpr, hasF16, qConst, isSqLaw);
 
     const emitLoads = (arrName) => `
           let uL = ${arrName}[base - off0];
@@ -3719,13 +3684,15 @@ function buildShadersLowMem128(cfg) {
   const useUniformWeff = hasF16 && oc4 % 2 === 0 && totalWEffVec4s * 8 <= 65536;
 
   const qConst = getQuantConstants(activation);
+  const isSqLaw = activation === 'gelu_tanh';
+  const normPackExpr = getNormPackExpr(qConst, isSqLaw);
   const f16Enable = hasF16 ? 'enable f16;\n' : '';
   const useSg = hasF16 && subgroupMode !== 'none';
   const sgEnable = useSg ? 'enable subgroups;\n' : '';
   const T = hasF16 ? 'f16' : 'f32';
   const suf = hasF16 ? 'h' : 'f';
   const V4 = `vec4<${T}>`;
-  const byteScale = hasF16 ? 256.0 : 255.0;
+  const byteScale = (isSqLaw || hasF16) ? 256.0 : 255.0;
 
   const build128Epilogue = (isPermuted) => {
     const sw = isPermuted ? '.xzyw' : '';
@@ -4453,7 +4420,7 @@ ${norm === 'gn' ? `    let total_s = fin_s[0] + pp.ext_weight * fin_es[0];
     let u_hi = fin_mx[0] * scale + shift;
     let vmax = max(0.25, max(act(u_lo), act(u_hi)));
     ${activation === 'gelu_tanh' ? `
-    let qs = select(max(vmax / 248.0, 0.1705 / 7.0), 1.0, c >= ${chan}u);
+    let qs = select(max(vmax / (223.0 * 223.0), 0.1705 / (32.0 * 32.0)), 1.0, c >= ${chan}u);
     ` : activation === 'relu' ? `
     let qs = select(max(vmax / 255.0, 1e-6), 1.0, c >= ${chan}u);
     ` : `
@@ -4558,7 +4525,7 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
       act(yv.z * st.x + st.y),
       act(yv.w * st.x + st.y)
     );
-    act8_${q}[a_base + cl * ${X4_PAD}u] = pack4x8unorm((a * inv_qs + vec4<f32>(${qConst.zeroBin.toFixed(1)})) * (1.0 / 255.0));
+    act8_${q}[a_base + cl * ${X4_PAD}u] = ${normPackExpr};
   }`;
   };
 
@@ -4622,16 +4589,7 @@ ${rep(4, (q) => emitNormQuarter(q, true))}
     const halfPass = !hasF16 && cs >= 16;
     const epC = build128Epilogue(hasF16);
 
-    const emitUnpack = (vName, uExpr) => {
-      if (hasF16) {
-        // Keep vec2<f16>(unpack2x16float(...)): Firefox Naga mis-types bitcast<vec2<f16>>(u32) as f32,
-        // while Dawn/Metal LLVM already folds this to a zero-cost half2 reinterpret.
-        return `
-          let ${vName} = vec4<f16>(vec2<f16>(unpack2x16float(((${uExpr} & 0x00FF00FFu) << 2u) | 0x3C003C00u)), vec2<f16>(unpack2x16float(((${uExpr} >> 6u) & 0x03FC03FCu) | 0x3C003C00u))) - vec4<f16>(${qConst.sterbenzSub});`;
-      }
-      return `
-          let ${vName} = unpack4x8unorm(${uExpr}) - vec4<f32>(${qConst.uZeroFloat});`;
-    };
+    const emitUnpack = (vName, uExpr) => emitActUnpack(vName, uExpr, hasF16, qConst, isSqLaw);
 
     const emitLoads = (arrName) => `
           let uL = ${arrName}[base - off0];

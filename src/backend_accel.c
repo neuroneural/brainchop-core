@@ -148,10 +148,34 @@ static void accel_narrow_range(void *context, int low_index, int high_index) {
 		narrow[i] = bc_f32_to_f16(normalized[i]);
 }
 
-float *bc_accel_normalize_input(const unsigned char *source) {
-	if (!source) return NULL;
+#define ACCEL_HIST_CHUNKS 16
+
+typedef struct {
+	const unsigned char *source;
+	int64_t bins[ACCEL_HIST_CHUNKS][256];
+} accel_hist_args;
+
+static void accel_hist_chunk(void *context, int lo, int hi) {
+	accel_hist_args *a = (accel_hist_args *)context;
+	const unsigned char *src = a->source;
+	for (int ch = lo; ch <= hi; ch++) {
+		size_t i0 = (size_t)ch * ACCEL_NVOX / ACCEL_HIST_CHUNKS;
+		size_t i1 = (size_t)(ch + 1) * ACCEL_NVOX / ACCEL_HIST_CHUNKS;
+		int64_t *h = a->bins[ch];
+		memset(h, 0, 256 * sizeof(*h));
+		for (size_t i = i0; i < i1; i++) h[src[i]]++;
+	}
+}
+
+int bc_accel_normalize_into(const unsigned char *source, float *normalized) {
+	if (!source || !normalized) return 1;
+	accel_hist_args hargs;
+	hargs.source = source;
+	bc_parallel_for(0, ACCEL_HIST_CHUNKS - 1, 1, accel_hist_chunk, &hargs);
 	int64_t histogram[256] = {0}, cumulative[256], run = 0;
-	for (size_t i = 0; i < ACCEL_NVOX; i++) histogram[source[i]]++;
+	for (int ch = 0; ch < ACCEL_HIST_CHUNKS; ch++)
+		for (int b = 0; b < 256; b++)
+			histogram[b] += hargs.bins[ch][b];
 	for (int i = 0; i < 256; i++) {
 		run += histogram[i];
 		cumulative[i] = run;
@@ -169,28 +193,20 @@ float *bc_accel_normalize_input(const unsigned char *source) {
 	}
 	float denominator = high - low + BC_MODEL_NORM_DENOM_EPS;
 	if (!(denominator > 0.0f)) denominator = 1.0f;
-	float *normalized = (float *)malloc(ACCEL_NVOX * sizeof(*normalized));
-	if (!normalized) return NULL;
-	/*
-	 * Parallel, and bit-exact for being so: this is a pure elementwise map with
-	 * no reduction, so every element's value is independent of how the range is
-	 * split. The histogram above is NOT parallelised because it is a reduction
-	 * into 256 bins, which needs per-thread private bins merged at the end
-	 * rather than a bare `parallel for`. It was once quoted as "~1% of this
-	 * function" -- do NOT trust that now: it was measured against the SERIAL map
-	 * below, and parallelising the map made the histogram a much larger share of
-	 * what remains. It is the obvious next target here, and a private-bin merge
-	 * is trivially bit-exact for integer counts.
-	 *
-	 * Worth doing because the host side of a GPU run stopped being noise: a
-	 * tuned CUDA run is ~1.08 s of which only ~0.35 s is on the GPU, and none
-	 * of the host stages had a single omp pragma while meshnet_cpu.c is
-	 * thoroughly parallel. the project's "conform is ~0.1%" was measured against
-	 * a 140 s CPU run.
-	 */
 	accel_normalize_args args = { .source = source, .normalized = normalized,
 		.low = low, .denominator = denominator };
 	bc_parallel_for(0, (int)ACCEL_NVOX - 1, 0, accel_normalize_range, &args);
+	return 0;
+}
+
+float *bc_accel_normalize_input(const unsigned char *source) {
+	if (!source) return NULL;
+	float *normalized = (float *)malloc(ACCEL_NVOX * sizeof(*normalized));
+	if (!normalized) return NULL;
+	if (bc_accel_normalize_into(source, normalized)) {
+		free(normalized);
+		return NULL;
+	}
 	return normalized;
 }
 
@@ -229,12 +245,17 @@ float *bc_accel_copy_weights(const float *weights) {
 	return packed;
 }
 
+void bc_accel_narrow_into(const float *normalized, uint16_t *narrow) {
+	if (!normalized || !narrow) return;
+	accel_narrow_args args = { .normalized = normalized, .narrow = narrow };
+	bc_parallel_for(0, (int)ACCEL_NVOX - 1, 0, accel_narrow_range, &args);
+}
+
 uint16_t *bc_accel_narrow_input(const float *normalized) {
 	if (!normalized) return NULL;
 	uint16_t *narrow = (uint16_t *)malloc(ACCEL_NVOX * sizeof(*narrow));
 	if (!narrow) return NULL;
-	accel_narrow_args args = { .normalized = normalized, .narrow = narrow };
-	bc_parallel_for(0, (int)ACCEL_NVOX - 1, 0, accel_narrow_range, &args);
+	bc_accel_narrow_into(normalized, narrow);
 	return narrow;
 }
 

@@ -1377,5 +1377,5 @@ cleanup:
 const bc_backend bc_webgl2_backend = {
 	/* No adapter hooks: WebGL2 gives no way to enumerate or choose a GPU --
 	   the browser picks one when the context is created. */
-	"webgl2", webgl2_available, webgl2_segment, NULL, NULL,
+	"webgl2", webgl2_available, webgl2_segment, NULL, NULL, NULL, NULL, NULL
 };

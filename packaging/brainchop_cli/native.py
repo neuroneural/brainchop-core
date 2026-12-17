@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 
 NATIVE_MODELS = {
@@ -76,14 +77,29 @@ def validate_options(args, model_name):
         raise ValueError("--threads must be nonnegative (0 selects automatically).")
     if args.threads is not None and args.native_backend not in (None, "auto", "cpu"):
         raise ValueError("--threads forces CPU execution; omit --backend or select cpu.")
-    for path in args.input:
+    output_dir = getattr(args, "output_dir", None)
+    if output_dir is not None:
+        if not Path(output_dir).is_dir():
+            raise ValueError(f"--output-dir does not exist or is not a directory: {output_dir}")
+        if len(args.input) == 1 and args.output != "output.nii.gz":
+            raise ValueError("--output and --output-dir cannot be combined.")
+    # `--output-dir out --mask a.nii b.nii` would take scan a as the mask path.
+    if _batched(args) and args.mask not in (None, "mask.nii.gz"):
+        raise ValueError("--mask PATH applies to one input without --output-dir; use bare "
+                         "--mask (writes <output>_mask.nii.gz beside each output).")
+    # With --continue-on-error a missing scan fails alone, as in the native batch.
+    for path in [] if getattr(args, "continue_on_error", False) else args.input:
         if not Path(path).is_file():
             raise ValueError(f"input does not exist: {path}")
     if args.export_classes and not args.output.endswith((".nii", ".nii.gz")):
         raise ValueError("--export-classes requires a .nii or .nii.gz output path.")
 
 
-def command(args, model_name, executable, input_path, output_path):
+def _batched(args):
+    return len(args.input) > 1 or getattr(args, "output_dir", None) is not None
+
+
+def command(args, model_name, executable, input_path, output_path, mask_path=None):
     """Build native executable argv; input space is the default for all models."""
     cmd = [executable, "-o", output_path]
     if model_name != "mindgrab" and args.save_conform:
@@ -94,7 +110,7 @@ def command(args, model_name, executable, input_path, output_path):
     if args.crop is not None:
         cmd.extend(["--crop", str(args.crop)])
     if args.mask is not None:
-        cmd.extend(["--mask", args.mask])
+        cmd.extend(["--mask", mask_path or args.mask])
     if args.border:
         cmd.extend(["--border", str(args.border)])
     if args.threads is not None:
@@ -104,6 +120,34 @@ def command(args, model_name, executable, input_path, output_path):
     # Absolute input paths also prevent leading '-' from becoming an option.
     cmd.append(os.path.abspath(input_path))
     return cmd
+
+
+def batch_command(args, model_name, executable, manifest="-"):
+    """Build native executable argv for persistent multi-scan --batch mode."""
+    cmd = [executable, "--batch", manifest]
+    if model_name != "mindgrab" and args.save_conform:
+        cmd.append("--save-conform")
+    for name in ("ct", "comply", "export_classes", "pve", "no_turbo"):
+        if getattr(args, name):
+            cmd.append("--" + name.replace("_", "-"))
+    if getattr(args, "continue_on_error", False):
+        cmd.append("--continue-on-error")
+    if args.crop is not None:
+        cmd.extend(["--crop", str(args.crop)])
+    if args.mask is not None and model_name != "mindgrab":
+        # Forward invalid --mask so the native CLI emits its standard rejection.
+        cmd.extend(["--mask", args.mask])
+    if args.border:
+        cmd.extend(["--border", str(args.border)])
+    if args.threads is not None:
+        cmd.extend(["-cpu", str(args.threads)])
+    elif args.native_backend is not None:
+        cmd.extend(["-backend", args.native_backend])
+    return cmd
+
+
+def _manifest_safe(path):
+    return "\t" not in path and "\n" not in path and "\r" not in path
 
 
 def export_legacy_filenames(output_path, model_name):
@@ -122,19 +166,80 @@ def export_legacy_filenames(output_path, model_name):
 def run(args, model_name, output_path_for):
     validate_options(args, model_name)
     executable = find_executable(model_name)
-    for index, input_path in enumerate(args.input):
-        output_path = output_path_for(args, model_name, index, input_path)
-        print(f"brainchop :: [{index + 1}/{len(args.input)}] {input_path}", flush=True)
+    pairs = [
+        (input_path, output_path_for(args, model_name, index, input_path))
+        for index, input_path in enumerate(args.input)
+    ]
+    # One shared --mask path would be overwritten by every scan; derive one per output.
+    masks = [out[:-7] + "_mask.nii.gz"
+             if args.mask is not None and _batched(args) and out.endswith(".nii.gz")
+             else args.mask for _, out in pairs]
+    if len(pairs) > 1:
+        sources = {os.path.abspath(inp) for inp, _ in pairs}
+        maps = ([f"c{i}" for i in range(CLASS_COUNTS[model_name])] if args.export_classes
+                else []) + (["gm", "wm", "csf", "brain"] if args.pve else [])
+        dests = [os.path.abspath(p) for (_, out), m in zip(pairs, masks)
+                 for p in [out, m] + [f"{out[:-7]}_{n}{ext}" for n in maps
+                                      for ext in (".nii.gz", ".nii")] if p]
+        if len(set(dests)) < len(dests) or sources.intersection(dests):
+            raise ValueError("an output or mask path would overwrite an input or another output.")
+    # Per-file runs for --export-classes convert each success even when a later scan fails.
+    can_batch = len(pairs) > 1 and not args.export_classes and all(
+        _manifest_safe(os.path.abspath(inp)) and _manifest_safe(out)
+        for inp, out in pairs
+    ) and (args.mask is None or all(map(_manifest_safe, masks)))
+
+    if can_batch:
+        lines = []
+        for (input_path, output_path), mask_path in zip(pairs, masks):
+            abs_in = os.path.abspath(input_path)
+            if args.mask is not None and model_name == "mindgrab":
+                lines.append(f"{abs_in}\t{os.path.abspath(output_path)}\t"
+                             f"{os.path.abspath(mask_path)}\n")
+            else:
+                lines.append(f"{abs_in}\t{os.path.abspath(output_path)}\n")
+        manifest_text = "".join(lines)
         try:
-            subprocess.run(command(args, model_name, executable, input_path, output_path),
-                           check=True)
+            subprocess.run(
+                batch_command(args, model_name, executable, "-"),
+                input=manifest_text,
+                text=True,
+                check=True,
+            )
         except KeyboardInterrupt:
             raise SystemExit(130) from None
         except subprocess.CalledProcessError as exc:
             # Native stderr is inherited, and a failure never triggers a different model.
             raise SystemExit(exc.returncode if exc.returncode > 0 else 128 - exc.returncode)
-        if args.export_classes:
-            export_legacy_filenames(output_path, model_name)
+        kind = "partial-volume maps for " if args.pve else ""
+        for _, output_path in pairs:
+            if args.export_classes:
+                export_legacy_filenames(output_path, model_name)
+            print(f"brainchop :: Saved {kind}{output_path}", flush=True)
+        print("brainchop :: Done!", flush=True)
+        return
+
+    failed = False
+    for index, ((input_path, output_path), mask_path) in enumerate(zip(pairs, masks)):
+        print(f"brainchop :: [{index + 1}/{len(pairs)}] {input_path}", flush=True)
+        try:
+            subprocess.run(command(args, model_name, executable, input_path, output_path,
+                                   mask_path), check=True)
+            if args.export_classes:
+                export_legacy_filenames(output_path, model_name)
+        except KeyboardInterrupt:
+            raise SystemExit(130) from None
+        except (subprocess.CalledProcessError, OSError) as exc:
+            code = getattr(exc, "returncode", 1)
+            if isinstance(exc, OSError):
+                print(f"brainchop: {input_path}: {exc}", file=sys.stderr, flush=True)
+            if getattr(args, "continue_on_error", False) and code > 0:
+                failed = True
+                continue
+            # Native stderr is inherited, and a failure never triggers a different model.
+            raise SystemExit(code if code > 0 else 128 - code)
         kind = "partial-volume maps for " if args.pve else ""
         print(f"brainchop :: Saved {kind}{output_path}", flush=True)
+    if failed:
+        raise SystemExit(1)
     print("brainchop :: Done!", flush=True)

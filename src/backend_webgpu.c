@@ -772,5 +772,8 @@ const bc_backend bc_webgpu_backend = {
 	   the device over -- so there is nothing for --adapter to select between.
 	   A native Dawn/wgpu build could enumerate and would fill these in. */
 	NULL,
+	NULL,
+	NULL,
+	NULL,
 	NULL
 };

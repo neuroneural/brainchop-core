@@ -37,6 +37,10 @@ conformed 256^3 label/PVE outputs.
     parser.add_argument("input", nargs="*", help="Input NIfTI file(s)")
     parser.add_argument("-o", "--output", default="output.nii.gz",
                         help="Output path (default: derive a name from input and model)")
+    parser.add_argument("--output-dir", metavar="DIR", default=None,
+                        help="Output directory for derived output filenames (multi-input / batch)")
+    parser.add_argument("--continue-on-error", action="store_true",
+                        help="Continue processing remaining inputs after a per-scan failure")
     parser.add_argument("-m", "--model", default="mindmap",
                         help="mindgrab, mindmap (default; 18-class), mindsnap (104-class), or mindmap-fast (fast lightweight)")
     parser.add_argument("-l", "--list", action="store_true", help="List embedded models")
@@ -66,7 +70,7 @@ conformed 256^3 label/PVE outputs.
     parser.add_argument("--border", type=int, default=0, metavar="MM",
                         help="Grow mask border in mm (mindgrab only; default: 0)")
     parser.add_argument("--batch-size", type=int, default=1, metavar="N",
-                        help="Compatibility option; inputs are processed sequentially")
+                        help="Compatibility option; multiple inputs run in one persistent native batch")
     parser.add_argument("--beam", type=int, default=None, metavar="N",
                         help="Compatibility option; native models need no BEAM compilation")
     parser.add_argument("--no-optimize", action="store_true",
@@ -85,10 +89,12 @@ conformed 256^3 label/PVE outputs.
 
 def _output_path(args, model_name: str, index: int, input_path: str) -> str:
     """Preserve the historical single-input and multi-input naming rules."""
-    if len(args.input) == 1 and args.output != "output.nii.gz":
+    output_dir = getattr(args, "output_dir", None)
+    if len(args.input) == 1 and args.output != "output.nii.gz" and not output_dir:
         return args.output
     base = Path(input_path).stem.replace(".nii", "")
-    return f"{base}_{model_name}_{index + 1}.nii.gz"
+    name = f"{base}_{model_name}_{index + 1}.nii.gz"
+    return str(Path(output_dir) / name) if output_dir else name
 
 
 def main():

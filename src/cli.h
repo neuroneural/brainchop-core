@@ -45,6 +45,15 @@ typedef struct {
 	int adapter;
 	/* --no-turbo: exact CPU / fp16 GPU instead of the turbo default. */
 	int no_turbo;
+	/* Multi-scan batch mode: --batch PATH (or "-" for stdin), --output-dir DIR,
+	   multiple positional inputs, and --continue-on-error. */
+	const char *batch_manifest;
+	const char *output_dir;
+	const char **inputs;
+	int input_count;
+	int output_explicit;
+	int mask_explicit;
+	int continue_on_error;
 } bc_cli_options;
 
 /*
@@ -73,5 +82,8 @@ void bc_cli_help(FILE *stream, const char *program);
 
 /* Returns 0 to run, 1 after a successful informational action, or 2 on error. */
 int bc_cli_parse(int argc, char **argv, bc_cli_options *options);
+
+/* Release any heap memory allocated inside options by bc_cli_parse. */
+void bc_cli_free(bc_cli_options *options);
 
 #endif

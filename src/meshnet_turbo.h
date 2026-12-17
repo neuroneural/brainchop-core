@@ -1264,62 +1264,88 @@ static void mt_classify_y8_bins(void *context, int bin_low, int bin_high) {
 
 /* ---------------------------------------------------------------- the run */
 
-static int mt_infer(const unsigned char *conformed, float *labels, const meshnet_cpu_plan *plan,
-		mt_block_fn block2, mt_block_fn block1, const char *kernel, int mode) {
-	if (mt_sme_available()) mode = MT_MODE_SME;
-	const int is_fp16 = mode != MT_MODE_INT8;
-	printfx("%s: CPU turbo (%s, %s)\n", BC_MODEL_NAME,
-		is_fp16 ? "fp16" : "int8", mode == MT_MODE_SME ? "SME" : kernel);
+typedef struct {
+	uint8_t *y8;
+	float *ymom;
+	uint8_t *codes;
+	double *partial;
+	float *range;
+	int8_t *wq;
+	uint32_t *tc_list;
+	float *tc_weight;
+} mt_scratch;
+
+static void mt_scratch_free(mt_scratch *sc) {
+	if (!sc) return;
+	free(sc->y8); free(sc->ymom); free(sc->codes);
+	free(sc->partial); free(sc->range); free(sc->wq);
+	free(sc->tc_list); free(sc->tc_weight);
+	memset(sc, 0, sizeof(*sc));
+}
+
+static int mt_scratch_alloc(mt_scratch *sc) {
+	memset(sc, 0, sizeof(*sc));
+	size_t max_tc = bc_tc_max_entries();
+	sc->y8 = (uint8_t *)malloc(MN_NVOX * MN_CS);
+	sc->ymom = (float *)malloc(MT_YBLK_TOTAL * 2 * MN_CS * sizeof(*sc->ymom));
+	sc->codes = (uint8_t *)malloc(MN_NVOX * MT_AS + MT_ACT_PAD);
+	sc->partial = (double *)malloc((size_t)MT_STAT_BINS * 2 * MN_CS * sizeof(*sc->partial));
+	sc->range = (float *)malloc((size_t)MT_STAT_BINS * 2 * MN_CS * sizeof(*sc->range));
+	sc->wq = (int8_t *)calloc((size_t)27 * MT_TAP, 1);
+	sc->tc_list = (uint32_t *)malloc(max_tc * sizeof(*sc->tc_list));
+	sc->tc_weight = (float *)malloc(max_tc * sizeof(*sc->tc_weight));
+	if (!sc->y8 || !sc->ymom || !sc->codes || !sc->partial || !sc->range || !sc->wq ||
+			!sc->tc_list || !sc->tc_weight) {
+		printfx("%s: out of memory (turbo buffers need about %.1f GB)\n", BC_MODEL_NAME,
+			((double)MN_NVOX * MN_CS * 3.0 + (double)MT_YBLK_TOTAL * 2 * MN_CS * sizeof(float)) / 1e9);
+		mt_scratch_free(sc);
+		return 1;
+	}
+	return 0;
+}
+
+static int mt_infer_scratch(const unsigned char *conformed, float *labels,
+		const meshnet_cpu_plan *plan, mt_block_fn block2, mt_block_fn block1,
+		int mode, mt_scratch *sc) {
 	bc_tc_plan tc;
 	/* Exact pure-background skip (allow_cone=0) keeps CPU turbo >= 0.998 Dice
 	   without exterior-lattice variance drift. */
-	if (bc_tc_make_ex(conformed, plan->dilation, &tc, 0)) return 1;
+	if (bc_tc_make_into(conformed, plan->dilation, &tc, 0, sc->tc_list, sc->tc_weight))
+		return 1;
 	mn_region region;
 	mn_make_region(NULL, &region);
-	uint8_t *y8 = (uint8_t *)malloc(MN_NVOX * MN_CS);
-	float *ymom = (float *)malloc(MT_YBLK_TOTAL * 2 * MN_CS * sizeof(*ymom));
-	uint8_t *codes = (uint8_t *)malloc(MN_NVOX * MT_AS + MT_ACT_PAD);
-	double *partial = (double *)malloc((size_t)MT_STAT_BINS * 2 * MN_CS * sizeof(*partial));
-	float *range = (float *)malloc((size_t)MT_STAT_BINS * 2 * MN_CS * sizeof(*range));
-	int8_t *wq = (int8_t *)calloc((size_t)27 * MT_TAP, 1);
 	int32_t tap_sum[27 * 2 * MN_CS] = { 0 };
 	float scale[2 * MN_CS], qs[MN_CS];
-	if (!y8 || !ymom || !codes || !partial || !range || !wq) {
-		printfx("%s: out of memory (turbo buffers need about %.1f GB)\n", BC_MODEL_NAME,
-			((double)MN_NVOX * MN_CS * 3.0 + (double)MT_YBLK_TOTAL * 2 * MN_CS * sizeof(float)) / 1e9);
-		free(y8); free(ymom); free(codes); free(partial); free(range); free(wq);
-		bc_tc_free(&tc);
-		return 1;
-	}
-	memset(codes + MN_NVOX * MT_AS, 0, MT_ACT_PAD);
+	memset(sc->wq, 0, (size_t)27 * MT_TAP);
+	memset(sc->codes + MN_NVOX * MT_AS, 0, MT_ACT_PAD);
 	memset(labels, 0, MN_NVOX * sizeof(*labels));
-	mn_normalize(conformed, (float *)codes, &region);
+	mn_normalize(conformed, (float *)sc->codes, &region);
 	{
 		const bc_tc_layer *t0 = &tc.layer[0];
-		mt_conv0_slab conv0 = { (const float *)codes, y8, ymom, plan->kernel[0], plan->dilation[0],
-			tc.list, tc.weight, t0->list_off, t0->count, partial, range };
+		mt_conv0_slab conv0 = { (const float *)sc->codes, sc->y8, sc->ymom, plan->kernel[0],
+			plan->dilation[0], tc.list, tc.weight, t0->list_off, t0->count, sc->partial, sc->range };
 		bc_parallel_for(0, MT_STAT_BINS - 1, 1, mt_conv0_bins, &conv0);
 	}
-	mt_norm_quant_y8(y8, ymom, codes, partial, range, plan, 0, &tc, qs, mode);
+	mt_norm_quant_y8(sc->y8, sc->ymom, sc->codes, sc->partial, sc->range, plan, 0, &tc, qs, mode);
 	for (int layer = 1; layer < plan->layer_count; layer++) {
 #if MN_SME
-		if (mode == MT_MODE_SME) mt_prepare_sme(plan->kernel[layer], wq);
+		if (mode == MT_MODE_SME) mt_prepare_sme(plan->kernel[layer], sc->wq);
 		else
 #endif
 		if (mode == MT_MODE_INT8)
-			mt_prepare(plan->kernel[layer], qs, wq, tap_sum, scale);
+			mt_prepare(plan->kernel[layer], qs, sc->wq, tap_sum, scale);
 		const bc_tc_layer *tl = &tc.layer[layer];
-		mt_conv_slab conv = { codes, y8, ymom, wq, plan->kernel[layer], tap_sum, scale,
+		mt_conv_slab conv = { sc->codes, sc->y8, sc->ymom, sc->wq, plan->kernel[layer], tap_sum, scale,
 			block2, block1, plan->dilation[layer], tc.list, tc.weight, tl->list_off, tl->count,
-			partial, range, mode };
+			sc->partial, sc->range, mode };
 		bc_parallel_for(0, MT_STAT_BINS - 1, 1, mt_conv_bins, &conv);
 		if (layer + 1 < plan->layer_count)
-			mt_norm_quant_y8(y8, ymom, codes, partial, range, plan, layer, &tc, qs, mode);
+			mt_norm_quant_y8(sc->y8, sc->ymom, sc->codes, sc->partial, sc->range, plan, layer, &tc, qs, mode);
 	}
 	const int last = plan->layer_count - 1;
 	float mul[MN_CS], add[MN_CS];
-	mt_fold_stats(partial, range, plan, last, mul, add, NULL, NULL);
-	mt_classify_y8_slab cls = { y8, ymom, labels, mul, add, plan->classifier_weights,
+	mt_fold_stats(sc->partial, sc->range, plan, last, mul, add, NULL, NULL);
+	mt_classify_y8_slab cls = { sc->y8, sc->ymom, labels, mul, add, plan->classifier_weights,
 #if BC_MODEL_CLASSIFIER_BIAS
 		plan->classifier_bias,
 #endif
@@ -1330,9 +1356,20 @@ static int mt_infer(const unsigned char *conformed, float *labels, const meshnet
 			tc.list, tc.layer[last].pure_off, tc.layer[last].npure, tc.layer[last].rep };
 		bc_parallel_for(0, (int)tc.layer[last].npure - 1, 0, mt_fill_rows, &fill);
 	}
-	free(y8); free(ymom); free(codes); free(partial); free(range); free(wq);
-	bc_tc_free(&tc);
 	return 0;
+}
+
+static int mt_infer(const unsigned char *conformed, float *labels, const meshnet_cpu_plan *plan,
+		mt_block_fn block2, mt_block_fn block1, const char *kernel, int mode) {
+	if (mt_sme_available()) mode = MT_MODE_SME;
+	const int is_fp16 = mode != MT_MODE_INT8;
+	printfx("%s: CPU turbo (%s, %s)\n", BC_MODEL_NAME,
+		is_fp16 ? "fp16" : "int8", mode == MT_MODE_SME ? "SME" : kernel);
+	mt_scratch sc;
+	if (mt_scratch_alloc(&sc)) return 1;
+	int status = mt_infer_scratch(conformed, labels, plan, block2, block1, mode, &sc);
+	mt_scratch_free(&sc);
+	return status;
 }
 
 #endif

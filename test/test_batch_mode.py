@@ -9,6 +9,7 @@ executables have not been built in src/.
 import array
 import gzip
 import os
+import shutil
 from pathlib import Path
 import struct
 import subprocess
@@ -124,7 +125,7 @@ class NativeBatchTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
 
-    def _run(self, cmd, stdin_text=None, env_extra=None):
+    def _run(self, cmd, stdin_text=None, env_extra=None, cwd=None):
         env = dict(os.environ)
         if env_extra:
             env.update(env_extra)
@@ -134,6 +135,7 @@ class NativeBatchTests(unittest.TestCase):
             text=True,
             capture_output=True,
             env=env,
+            cwd=cwd,
         )
 
     def test_cli_parse_and_manifest_validation_guards(self):
@@ -146,13 +148,17 @@ class NativeBatchTests(unittest.TestCase):
         r = self._run([mm, "--batch", manifest, in1])
         self.assertEqual(r.returncode, 2, r.stderr)
 
-        # -o combined with --batch -> exit 2
+        # -o combined with --batch / several inputs -> exit 2
         r = self._run([mm, "-o", self.root / "x.nii.gz", "--batch", manifest])
         self.assertEqual(r.returncode, 2, r.stderr)
-
-        # -o combined with multiple positional inputs -> exit 2
         r = self._run([mm, "-o", self.root / "x.nii.gz", in1, in1])
         self.assertEqual(r.returncode, 2, r.stderr)
+
+        # Dispatcher forwards --help to the model, which lists the batch flags
+        r = self._run([_exe("brainchop"), "-m", "mindmap-fast", "--help"])
+        self.assertEqual(r.returncode, 0)
+        for flag in ("--batch", "--output-dir", "--continue-on-error"):
+            self.assertIn(flag, r.stdout)
 
         # -o combined with --output-dir -> exit 2
         r = self._run([mm, "-o", self.root / "x.nii.gz", "--output-dir", self.root, in1])
@@ -180,15 +186,29 @@ class NativeBatchTests(unittest.TestCase):
                       stdin_text=f"{in1}\t{self.root / 'o.nii.gz'}\ta\tb\n")
         self.assertEqual(r.returncode, 2, r.stderr)
 
-        # Help output advertises --batch and dispatcher forwards --help
-        r = self._run([_exe("brainchop"), "--help"])
-        self.assertEqual(r.returncode, 0)
-        self.assertIn("--batch", r.stdout)
-        r = self._run([_exe("brainchop"), "-m", "mindmap-fast", "--help"])
-        self.assertEqual(r.returncode, 0)
-        self.assertIn("--batch", r.stdout)
-        self.assertIn("--output-dir", r.stdout)
-        self.assertIn("--continue-on-error", r.stdout)
+        # Two scans writing one path -> exit 2 before any write (data loss guard)
+        r = self._run([mm, "--batch", "-"],
+                      stdin_text=f"{in1}\t{self.root / 'o.nii.gz'}\n{in1}\t{self.root / 'o.nii.gz'}\n")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertFalse((self.root / "o.nii.gz").exists())
+
+        # --export-classes writes <stem>_cN beside an output; another scan's input there -> exit 2
+        r = self._run([mm, "--export-classes", "--batch", "-"],
+                      stdin_text=f"{in1}\t{self.root / 'case.nii.gz'}\n"
+                                 f"{self.root / 'case_c0.nii.gz'}\t{self.root / 'o2.nii.gz'}\n")
+        self.assertEqual(r.returncode, 2, r.stderr)
+
+        # Rerunning a glob in the output dir: the CLI's ./ prefix must not hide the clash
+        scan = self.root / "scan.nii.gz"
+        shutil.copy(in1, scan)
+        shutil.copy(in1, self.root / "scan_mindmap-fast_1.nii.gz")
+        r = self._run([mm, "--output-dir", ".", "scan.nii.gz", "scan_mindmap-fast_1.nii.gz"],
+                      cwd=self.root)
+        self.assertEqual(r.returncode, 2, r.stderr)
+
+        # `--output-dir d --mask a b` must not take scan a as the mask path -> exit 2
+        r = self._run([_exe("brainchop-mindgrab"), "--output-dir", self.root, "--mask", self.root / "a.nii.gz", in1])
+        self.assertEqual(r.returncode, 2, r.stderr)
 
     def test_mixed_geometry_parity_and_dispatcher_and_error_handling(self):
         vols = _make_variant_inputs(self.root)

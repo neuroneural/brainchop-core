@@ -490,6 +490,15 @@ int bc_cli_parse(int argc, char **argv, bc_cli_options *options) {
 		bc_cli_free(options);
 		return 2;
 	}
+	/* `--output-dir out --mask a.nii b.nii` would take scan a as the mask path. */
+	if (options->mask_explicit &&
+			(options->batch_manifest || options->output_dir || options->input_count > 1)) {
+		fprintf(stderr, "brainchop: --mask PATH applies to a single -o run; in batch mode "
+			"put a bare --mask after the inputs (writes <output>_mask beside each output) "
+			"or use manifest column 3\n");
+		bc_cli_free(options);
+		return 2;
+	}
 	if (options->crop &&
 			(!(options->crop_percent >= 0.0) || !(options->crop_percent <= 100.0))) {
 		fprintf(stderr, "brainchop: --crop percentile must be between 0 and 100\n");

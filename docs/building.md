@@ -99,7 +99,11 @@ previous-scan `bwlabel`/reslice/write (`i-1`) with GPU inference (`i`) at zero
 extra VRAM (`BRAINCHOPC_PIPELINE=0` disables overlap; CPU batches run
 sequentially by default). Manifest lines are tab-separated (`<input>\t<output>`,
 `<input>\t<output>\t<mask>` for `mindgrab`, or `<input>` with `--output-dir`);
-blank lines and `#` comments are ignored. Failures stop immediately by default
+blank lines and `#` comments are ignored. A bare `--mask` writes
+`<output stem>_mask<ext>` beside each output; `--mask PATH` is rejected in batch
+mode (use manifest column 3). A batch that would write one path twice, or over
+another scan's input (including `--pve`/`--export-classes` maps), is rejected
+before any scan runs; a scan may overwrite its own input. Failures stop immediately by default
 and exit non-zero; pass `--continue-on-error` to keep processing remaining scans
 and still exit non-zero if any scan failed.
 

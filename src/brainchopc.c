@@ -825,13 +825,16 @@ static int run_model_ex(nifti_image *original, int input_datatype,
 #endif
 	bc_stage("to uint8 + setup");
 	const bc_backend *effective_backend=backend;
-	if(!failed) failed=segment_checked(effective_backend,conformed,result,weights,&inference);
-	bc_stage("segment (incl GPU)");
-	if(failed && allow_fallback && effective_backend!=&bc_cpu_backend) {
-		fprintf(stderr,"brainchop-core: %s backend failed; falling back to CPU\n",effective_backend->name);
-		effective_backend=&bc_cpu_backend;
-		class_context.backend_name=effective_backend->name;
+	/* Retry on CPU only when the backend ran: a host OOM leaves planes NULL. */
+	if(!failed) {
 		failed=segment_checked(effective_backend,conformed,result,weights,&inference);
+		bc_stage("segment (incl GPU)");
+		if(failed && allow_fallback && effective_backend!=&bc_cpu_backend) {
+			fprintf(stderr,"brainchop-core: %s backend failed; falling back to CPU\n",effective_backend->name);
+			effective_backend=&bc_cpu_backend;
+			class_context.backend_name=effective_backend->name;
+			failed=segment_checked(effective_backend,conformed,result,weights,&inference);
+		}
 	}
 	if (failed) {
 #if BC_HAS_PVE
@@ -1070,13 +1073,34 @@ static char *derive_batch_output(const char *input_path, const char *output_dir,
 	return out;
 }
 
+static size_t nifti_stem_len(const char *path) {
+	size_t len = strlen(path);
+	if (len >= 7 && !strcmp(path + len - 7, ".nii.gz")) return len - 7;
+	if (len >= 8 && !strcmp(path + len - 8, ".nii.zst")) return len - 8;
+	if (len >= 4 && !strcmp(path + len - 4, ".nii")) return len - 4;
+	return len;
+}
+
+/* Is path one of the <stem>_<name><ext> files --export-classes (cN) or --pve
+   (tissue fractions) write beside output? Mirrors write_class/write_fraction. */
+static int is_output_sibling(const char *output, const char *path, int classes, int pve) {
+	size_t stem = nifti_stem_len(output);
+	if (strncmp(output, path, stem) || path[stem] != '_') return 0;
+	const char *name = path + stem + 1, *ext = output[stem] ? output + stem : ".nii.gz";
+	size_t n = strlen(name), e = strlen(ext);
+	if (n <= e || strcmp(name + n - e, ext)) return 0;
+	n -= e;
+	if (classes && n > 1 && name[0] == 'c' && strspn(name + 1, "0123456789") >= n - 1)
+		return 1;
+	static const char *const tissue[4] = { "gm", "wm", "csf", "brain" };
+	for (int i = 0; pve && i < 4; i++)
+		if (strlen(tissue[i]) == n && !strncmp(name, tissue[i], n)) return 1;
+	return 0;
+}
+
 static char *derive_batch_mask(const char *output_path) {
-	size_t len = strlen(output_path);
-	const char *suffix = ".nii.gz";
-	size_t stem = len;
-	if (len >= 7 && !strcmp(output_path + len - 7, ".nii.gz")) stem = len - 7;
-	else if (len >= 8 && !strcmp(output_path + len - 8, ".nii.zst")) { stem = len - 8; suffix = ".nii.zst"; }
-	else if (len >= 4 && !strcmp(output_path + len - 4, ".nii")) { stem = len - 4; suffix = ".nii"; }
+	size_t stem = nifti_stem_len(output_path);
+	const char *suffix = output_path[stem] ? output_path + stem : ".nii.gz";
 	size_t cap = stem + 5 + strlen(suffix) + 1;
 	char *mask = (char *)malloc(cap);
 	if (!mask) return NULL;
@@ -1098,6 +1122,7 @@ static int read_manifest_line(FILE *fp, char **buf, size_t *cap, size_t *out_len
 		if (ch == '\n') break;
 		(*buf)[len++] = (char)ch;
 	}
+	if (ch == EOF && ferror(fp)) return -1;
 	if (ch == EOF && len == 0) return 0;
 	while (len > 0 && (*buf)[len - 1] == '\r') len--;
 	if (*buf) (*buf)[len] = '\0';
@@ -1126,6 +1151,22 @@ static int append_batch_job(bc_batch_job **jobs, int *count, int *cap,
 	j->index = *count;
 	(*count)++;
 	return 0;
+}
+
+static const char *undot(const char *path) {
+	while (path[0] == '.' && path[1] == '/') path += 2;
+	return path;
+}
+
+/* Does writing dst (plus its class/tissue maps when it is a primary output) write path? */
+static int writes_path(const char *dst, int is_output, const char *path, int classes, int pve) {
+	dst = undot(dst);
+	path = undot(path);
+	return !strcmp(dst, path) || (is_output && is_output_sibling(dst, path, classes, pve));
+}
+
+static const char *batch_job_dest(const bc_batch_job *jobs, int t) {
+	return t & 1 ? jobs[t / 2].mask_output : jobs[t / 2].output;
 }
 
 /* Returns 0 on success, 2 on CLI/manifest usage error, 1 on OOM/I/O error. */
@@ -1208,9 +1249,7 @@ static int load_batch_jobs(const bc_cli_options *cli, bc_batch_job **out_jobs, i
 				if (!mask_path) { free(out_path); status = 1; break; }
 #endif
 			} else if (cli->mask_output) {
-				mask_path = cli->mask_explicit
-					? bc_strdup(cli->mask_output)
-					: derive_batch_mask(out_path);
+				mask_path = derive_batch_mask(out_path);
 				if (!mask_path) { free(out_path); status = 1; break; }
 			}
 			if (append_batch_job(&jobs, &count, &cap, in_col, out_path, mask_path)) {
@@ -1220,7 +1259,11 @@ static int load_batch_jobs(const bc_cli_options *cli, bc_batch_job **out_jobs, i
 		}
 		free(line);
 		if (!from_stdin) fclose(fp);
-		if (rd < 0) status = 1;
+		if (rd < 0) {
+			fprintf(stderr, "brainchop: unable to read batch manifest '%s'\n",
+				cli->batch_manifest);
+			status = 1;
+		}
 		if (status) { bc_batch_jobs_free(jobs, count); return status; }
 		if (count == 0) {
 			fprintf(stderr, "brainchop: batch manifest contains no inputs\n");
@@ -1234,9 +1277,7 @@ static int load_batch_jobs(const bc_cli_options *cli, bc_batch_job **out_jobs, i
 				: derive_batch_output(cli->inputs[i], cli->output_dir, i + 1);
 			char *mask_path = NULL;
 			if (cli->mask_output) {
-				mask_path = (cli->input_count == 1 || cli->mask_explicit)
-					? bc_strdup(cli->mask_output)
-					: derive_batch_mask(out_path);
+				mask_path = derive_batch_mask(out_path);
 				if (!mask_path) {
 					free(out_path);
 					bc_batch_jobs_free(jobs, count);
@@ -1247,6 +1288,34 @@ static int load_batch_jobs(const bc_cli_options *cli, bc_batch_job **out_jobs, i
 				bc_batch_jobs_free(jobs, count);
 				return 1;
 			}
+		}
+	}
+#if BC_HAS_PVE
+	int pve = cli->pve;
+#else
+	int pve = 0;
+#endif
+	/* ponytail: O(n^2) literal compare after stripping ./; a/../a or symlinks slip through. */
+	for (int t = 0; t < 2 * count; t++) {
+		const char *dst = batch_job_dest(jobs, t);
+		if (!dst) continue;
+		const char *clash = NULL;
+		/* Own input is read before its outputs are written; another scan's is not. */
+		for (int k = 0; k < count && !clash; k++)
+			if (k != t / 2 && writes_path(dst, !(t & 1), jobs[k].input,
+					cli->export_classes, pve))
+				clash = "another scan's input";
+		for (int u = t + 1; u < 2 * count && !clash; u++) {
+			const char *other = batch_job_dest(jobs, u);
+			if (other && (writes_path(dst, !(t & 1), other, cli->export_classes, pve) ||
+					writes_path(other, !(u & 1), dst, cli->export_classes, pve)))
+				clash = "another output";
+		}
+		if (clash) {
+			fprintf(stderr, "brainchop: batch scan %d writes '%s' (or a class/tissue "
+				"map beside it), which is also %s\n", t / 2 + 1, dst, clash);
+			bc_batch_jobs_free(jobs, count);
+			return 2;
 		}
 	}
 	*out_jobs = jobs;
@@ -1471,19 +1540,21 @@ static int bc_scan_infer(bc_scan_item *item, const float *weights,
 	}
 #endif
 	const bc_backend *effective_backend = backend;
-	if (!failed)
+	/* Retry on CPU only when the backend ran: a host OOM leaves planes NULL. */
+	if (!failed) {
 		failed = segment_checked_session(effective_backend, session, item->conformed,
 			item->result, weights, &inference);
-	if (failed && allow_fallback && effective_backend != &bc_cpu_backend) {
-		fprintf(stderr, "brainchop-core: %s backend failed; falling back to CPU\n",
-			effective_backend->name);
-		effective_backend = &bc_cpu_backend;
-		class_context.backend_name = effective_backend->name;
-		if (cpu_fallback_session && !*cpu_fallback_session && bc_cpu_backend.session_create)
-			*cpu_fallback_session = bc_cpu_backend.session_create(weights, &inference);
-		failed = segment_checked_session(effective_backend,
-			cpu_fallback_session ? *cpu_fallback_session : NULL,
-			item->conformed, item->result, weights, &inference);
+		if (failed && allow_fallback && effective_backend != &bc_cpu_backend) {
+			fprintf(stderr, "brainchop-core: %s backend failed; falling back to CPU\n",
+				effective_backend->name);
+			effective_backend = &bc_cpu_backend;
+			class_context.backend_name = effective_backend->name;
+			if (cpu_fallback_session && !*cpu_fallback_session && bc_cpu_backend.session_create)
+				*cpu_fallback_session = bc_cpu_backend.session_create(weights, &inference);
+			failed = segment_checked_session(effective_backend,
+				cpu_fallback_session ? *cpu_fallback_session : NULL,
+				item->conformed, item->result, weights, &inference);
+		}
 	}
 	item->effective_backend_name = effective_backend->name;
 	item->infer_ms = bc_now_ms() - t0;

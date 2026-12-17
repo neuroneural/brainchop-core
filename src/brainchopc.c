@@ -625,83 +625,69 @@ static int write_mask(const nifti_image *reference, const float *values,
  * the reference.
  */
 typedef struct {
-	const float *src;
-	unsigned char *dst;
+	const float *gm;
+	const float *wm;
+	float *brain;
 	size_t n;
 	int chunks;
-} quant_frac_ctx;
+} pve_sum_brain_ctx;
 
-static void quant_frac_chunk(void *context, int lo, int hi) {
-	const quant_frac_ctx *q = (const quant_frac_ctx *)context;
-	size_t b0 = (q->n * (size_t)lo) / (size_t)q->chunks;
-	size_t b1 = (q->n * (size_t)(hi + 1)) / (size_t)q->chunks;
-	const float *src = q->src;
-	unsigned char *dst = q->dst;
-	for (size_t i = b0; i < b1; i++) {
-		float v = src[i];
-		if (!(v > 0.0f)) v = 0.0f;
-		if (v > 1.0f) v = 1.0f;
-		dst[i] = (unsigned char)(v * 255.0f + 0.5f);
-	}
+static void pve_sum_brain_chunk(void *context, int lo, int hi) {
+	const pve_sum_brain_ctx *c = (const pve_sum_brain_ctx *)context;
+	size_t b0 = (c->n * (size_t)lo) / (size_t)c->chunks;
+	size_t b1 = (c->n * (size_t)(hi + 1)) / (size_t)c->chunks;
+	const float *gm = c->gm, *wm = c->wm;
+	float *brain = c->brain;
+	for (size_t i = b0; i < b1; i++)
+		brain[i] = gm[i] + wm[i];
 }
 
-static int write_fraction(const nifti_image *conformed, const nifti_image *original,
-		const float *values, const char *output, const char *tissue,
-		int save_conform, const char *backend_name, int no_turbo) {
-	char base[4096],path[4096];
-	size_t length=strlen(output);
-	if(length>=sizeof(base))return 1;
-	memcpy(base,output,length+1);
-	/* Carry the caller's extension over, as write_class does and for the same
-	   reason: forcing .nii here would write uncompressed float from a run whose
-	   main output was gzipped. */
-	const char *suffix=".nii.gz";
-	if(length>=7&&!strcmp(base+length-7,".nii.gz"))base[length-7]=0;
-	else if(length>=8&&!strcmp(base+length-8,".nii.zst")){base[length-8]=0;suffix=".nii.zst";}
-	else if(length>=4&&!strcmp(base+length-4,".nii")){base[length-4]=0;suffix=".nii";}
-	if(snprintf(path,sizeof(path),"%s_%s%s",base,tissue,suffix)>=(int)sizeof(path))
-		return 1;
+typedef struct {
+	const nifti_image *hdr_template;
+	const char *output;
+	const char *backend_name;
+	int no_turbo;
+	uint8_t *qdata[4];
+	int failed[4];
+	char paths[4][4096];
+} pve_write_ctx;
 
-	nifti_image *image=copy_header(conformed);
-	if(!image)return 1;
-	float *data=nii_malloc((size_t)conformed->nvox,sizeof(*data));
-	if(!data){nifti_image_free(image);return 1;}
-	memcpy(data,values,(size_t)conformed->nvox*sizeof(*data));
-	image->data=data;
-	image->datatype=DT_FLOAT32;
-	image->nbyper=(int)sizeof(float);
-	image->scl_slope=1.0f;
-	image->scl_inter=0.0;
-	if(!save_conform&&brainchopc_reslice(image,original,1)) {
-		fprintf(stderr,"brainchop-core: cannot reslice to the input grid; its "
-			"sform is not a usable spatial transform\n");
-		nifti_image_free(image);return 1;
+static void pve_write_worker(void *context, int lo, int hi) {
+	static const char *const tissue[4] = { "gm", "wm", "csf", "brain" };
+	pve_write_ctx *ctx = (pve_write_ctx *)context;
+	size_t length = strlen(ctx->output);
+	for (int i = lo; i <= hi; i++) {
+		char base[4096];
+		if (length >= sizeof(base)) {
+			ctx->failed[i] = 1;
+			continue;
+		}
+		memcpy(base, ctx->output, length + 1);
+		/* Carry the caller's extension over, as write_class does and for the same
+		   reason: forcing .nii here would write uncompressed data from a run whose
+		   main output was gzipped. */
+		const char *suffix = ".nii.gz";
+		if (length >= 7 && !strcmp(base + length - 7, ".nii.gz")) base[length - 7] = 0;
+		else if (length >= 8 && !strcmp(base + length - 8, ".nii.zst")) { base[length - 8] = 0; suffix = ".nii.zst"; }
+		else if (length >= 4 && !strcmp(base + length - 4, ".nii")) { base[length - 4] = 0; suffix = ".nii"; }
+		if (snprintf(ctx->paths[i], sizeof(ctx->paths[i]), "%s_%s%s", base, tissue[i], suffix) >= (int)sizeof(ctx->paths[i])) {
+			ctx->paths[i][0] = '\0';
+			ctx->failed[i] = 1;
+			continue;
+		}
+		nifti_image *image = copy_header(ctx->hdr_template);
+		if (!image) {
+			ctx->failed[i] = 1;
+			continue;
+		}
+		image->data = ctx->qdata[i];
+		ctx->qdata[i] = NULL;
+		format_provenance_descrip(image->descrip, ctx->backend_name, ctx->no_turbo, 1);
+		int err = nifti_set_filenames(image, ctx->paths[i], 0, 1) ||
+			nifti_image_write_status(image);
+		nifti_image_free(image);
+		ctx->failed[i] = err ? 1 : 0;
 	}
-
-	/* Quantise in place, AFTER the reslice: interpolating uint8 codes would
-	   round twice. */
-	const float *resliced=(const float *)image->data;
-	unsigned char *quantised=nii_malloc((size_t)image->nvox,1);
-	if(!quantised){nifti_image_free(image);return 1;}
-	quant_frac_ctx qctx = { resliced, quantised, (size_t)image->nvox, 32 };
-	bc_parallel_for(0, qctx.chunks - 1, 0, quant_frac_chunk, &qctx);
-	free(image->data);
-	image->data=quantised;
-	image->datatype=DT_UINT8;
-	image->nbyper=1;
-	image->scl_slope=1.0f/255.0f;
-	image->scl_inter=0.0;
-	image->cal_min=0.0;
-	image->cal_max=1.0;
-	image->intent_code=NIFTI_INTENT_NONE;
-	image->intent_p1=image->intent_p2=image->intent_p3=0.0;
-	memset(image->intent_name,0,sizeof(image->intent_name));
-	format_provenance_descrip(image->descrip,backend_name,no_turbo,1);
-	int failed=nifti_set_filenames(image,path,0,1)||nifti_image_write_status(image);
-	nifti_image_free(image);
-	if(failed)fprintf(stderr,"brainchop-core: unable to write %s\n",path);
-	else fprintf(stderr,"brainchop :: Saved %s\n",path);
-	return failed;
 }
 #endif
 
@@ -864,17 +850,54 @@ static int run_model_ex(nifti_image *original, int input_datatype,
 		if(!pve_failed)pve_failed=bc_cat_lite_fit(planes,intensity,dimensions);
 		bc_stage("pve fit");
 		free(intensity);
-		static const char *const tissue[3]={"gm","wm","csf"};
-		for(int i=0;i<3&&!pve_failed;i++)
-			pve_failed=write_fraction(conformed,original,
-				planes+(size_t)i*conformed->nvox,cli->output,tissue[i],
-				cli->save_conform,effective_backend->name,cli->no_turbo);
-		/* brain = GM + WM combined continuous tissue fraction map, summed in place. */
-		for(size_t v=0;v<(size_t)conformed->nvox&&!pve_failed;v++)
-			planes[v]+=planes[(size_t)conformed->nvox+v];
-		if(!pve_failed)
-			pve_failed=write_fraction(conformed,original,planes,cli->output,
-				"brain",cli->save_conform,effective_backend->name,cli->no_turbo);
+		if(!pve_failed) {
+			size_t nvox=(size_t)conformed->nvox;
+			int sum_chunks=nvox>=65536?BC_HOST_CHUNKS:1;
+			/* brain = GM + WM combined continuous tissue fraction map, into dead support plane. */
+			pve_sum_brain_ctx bctx = {
+				.gm=planes, .wm=planes+nvox, .brain=planes+3*nvox,
+				.n=nvox, .chunks=sum_chunks
+			};
+			bc_parallel_for(0, sum_chunks - 1, 0, pve_sum_brain_chunk, &bctx);
+
+			nifti_image *hdr_template=copy_header(conformed);
+			pve_write_ctx wctx;
+			memset(&wctx,0,sizeof(wctx));
+			wctx.hdr_template=hdr_template;
+			wctx.output=cli->output;
+			wctx.backend_name=effective_backend->name;
+			wctx.no_turbo=cli->no_turbo;
+
+			const float *const plane_ptrs[4]={
+				planes, planes+nvox, planes+2*nvox, planes+3*nvox
+			};
+			if(!hdr_template||brainchopc_pve_reslice_u8(conformed,original,
+					plane_ptrs,cli->save_conform,hdr_template,wctx.qdata)) {
+				if(hdr_template&&!cli->save_conform)
+					fprintf(stderr,"brainchop-core: cannot reslice to the input grid; its "
+						"sform is not a usable spatial transform\n");
+				pve_failed=1;
+			}
+			free(planes);
+			planes=NULL;
+
+			if(!pve_failed) {
+				bc_parallel_for(0, 3, 1, pve_write_worker, &wctx);
+				for(int i=0;i<4;i++) {
+					free(wctx.qdata[i]);
+					if(wctx.failed[i]) {
+						if(wctx.paths[i][0])
+							fprintf(stderr,"brainchop-core: unable to write %s\n",wctx.paths[i]);
+						pve_failed=1;
+					} else {
+						fprintf(stderr,"brainchop :: Saved %s\n",wctx.paths[i]);
+					}
+				}
+			} else {
+				for(int i=0;i<4;i++) free(wctx.qdata[i]);
+			}
+			nifti_image_free(hdr_template);
+		}
 		bc_stage("pve write");
 		free(planes);free(result);nifti_image_free(conformed);
 		return pve_failed;

@@ -96,6 +96,7 @@ plan_*.md
 !/test/dump_glsl.c
 # The ThreadSanitizer harness `make tsan-threads` compiles.
 !/test/threads_race_check.c
+!/test/pve_tsan_check.c
 !/test/cat_lite_check.c
 !/test/cat_lite_cases.mjs
 !/test/cat_lite_volume_cases.mjs

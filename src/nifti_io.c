@@ -24,6 +24,9 @@
 #ifdef HAVE_ZSTD
   #include <zstd.h>
 #endif
+#if defined(PIGZ) && defined(HAVE_ZLIB) && defined(BC_THREADS)
+  #include "bc_threads.h"
+#endif
 
 /* compile-time flags from Makefile */
 /* FSLSTYLE, PIGZ, REJECT_COMPLEX are set externally */
@@ -51,16 +54,15 @@ typedef struct {
 
 #define ZNZ_MAX_BLOCK_SIZE (1<<30)
 
+#ifdef HAVE_ZSTD
 /* Detect compression type from filename extension */
 static int nii_compression_type(const char *fname)
 {
    if (!fname) return NII_COMPRESS_NONE;
    int len = (int)strlen(fname);
-#ifdef HAVE_ZSTD
    if (len >= 4 && (strcmp(fname + len - 4, ".zst") == 0 ||
                     strcmp(fname + len - 4, ".ZST") == 0))
       return NII_COMPRESS_ZST;
-#endif
 #ifdef HAVE_ZLIB
    if (len >= 3 && (strcmp(fname + len - 3, ".gz") == 0 ||
                     strcmp(fname + len - 3, ".GZ") == 0))
@@ -68,6 +70,7 @@ static int nii_compression_type(const char *fname)
 #endif
    return NII_COMPRESS_NONE;
 }
+#endif
 
 #ifdef HAVE_ZSTD
 /* Decompress a .zst file into a tmpfile, return the tmpfile handle */
@@ -331,7 +334,7 @@ static int nii_rewind(NIIFILE f)
 
 static char nifti1_magic[4] = { 'n', '+', '1', '\0' };
 #endif
-static char nifti2_magic[8] = { 'n', '+', '2', '\0', '\r', '\n', '\032', '\n' };
+static const char nifti2_magic[8] = { 'n', '+', '2', '\0', '\r', '\n', '\032', '\n' };
 
 /*========== Utility functions ==========*/
 
@@ -687,8 +690,12 @@ char *nifti_find_file_extension(const char *name)
    char exthdr[10] = ".hdr";
    char extimg[10] = ".img";
    char extnia[10] = ".nia";
+#ifdef HAVE_ZLIB
    char extgz[5]  = ".gz";
+#endif
+#ifdef HAVE_ZSTD
    char extzst[5] = ".zst";
+#endif
    char *elist[4] = { NULL, NULL, NULL, NULL };
 
    elist[0] = extnii; elist[1] = exthdr; elist[2] = extimg; elist[3] = extnia;
@@ -1330,7 +1337,9 @@ static double nifti_dmat33_rownorm(nifti_dmat33 A)
    double r1=fabs(A.m[0][0])+fabs(A.m[0][1])+fabs(A.m[0][2]);
    double r2=fabs(A.m[1][0])+fabs(A.m[1][1])+fabs(A.m[1][2]);
    double r3=fabs(A.m[2][0])+fabs(A.m[2][1])+fabs(A.m[2][2]);
-   if (r1 < r2) r1=r2; if (r1 < r3) r1=r3; return r1;
+   if (r1 < r2) r1 = r2;
+   if (r1 < r3) r1 = r3;
+   return r1;
 }
 
 static float nifti_mat33_rownorm(mat33 A)
@@ -1338,7 +1347,9 @@ static float nifti_mat33_rownorm(mat33 A)
    float r1=(float)(fabs(A.m[0][0])+fabs(A.m[0][1])+fabs(A.m[0][2]));
    float r2=(float)(fabs(A.m[1][0])+fabs(A.m[1][1])+fabs(A.m[1][2]));
    float r3=(float)(fabs(A.m[2][0])+fabs(A.m[2][1])+fabs(A.m[2][2]));
-   if (r1 < r2) r1=r2; if (r1 < r3) r1=r3; return r1;
+   if (r1 < r2) r1 = r2;
+   if (r1 < r3) r1 = r3;
+   return r1;
 }
 
 static double nifti_dmat33_colnorm(nifti_dmat33 A)
@@ -1346,7 +1357,9 @@ static double nifti_dmat33_colnorm(nifti_dmat33 A)
    double r1=fabs(A.m[0][0])+fabs(A.m[1][0])+fabs(A.m[2][0]);
    double r2=fabs(A.m[0][1])+fabs(A.m[1][1])+fabs(A.m[2][1]);
    double r3=fabs(A.m[0][2])+fabs(A.m[1][2])+fabs(A.m[2][2]);
-   if (r1 < r2) r1=r2; if (r1 < r3) r1=r3; return r1;
+   if (r1 < r2) r1 = r2;
+   if (r1 < r3) r1 = r3;
+   return r1;
 }
 
 static float nifti_mat33_colnorm(mat33 A)
@@ -1354,7 +1367,9 @@ static float nifti_mat33_colnorm(mat33 A)
    float r1=(float)(fabs(A.m[0][0])+fabs(A.m[1][0])+fabs(A.m[2][0]));
    float r2=(float)(fabs(A.m[0][1])+fabs(A.m[1][1])+fabs(A.m[2][1]));
    float r3=(float)(fabs(A.m[0][2])+fabs(A.m[1][2])+fabs(A.m[2][2]));
-   if (r1 < r2) r1=r2; if (r1 < r3) r1=r3; return r1;
+   if (r1 < r2) r1 = r2;
+   if (r1 < r3) r1 = r3;
+   return r1;
 }
 
 mat44 nifti_mat44_mul(mat44 A, mat44 B)
@@ -2147,7 +2162,11 @@ int nifti_image_write_status(nifti_image *nim)
    if (!isStdOut) {
 #ifdef PIGZ
 #ifdef HAVE_ZLIB
-      if ((nim->nifti_type == NIFTI_FTYPE_NIFTI1_1 || nim->nifti_type == NIFTI_FTYPE_NIFTI2_1)
+      if (
+#ifdef BC_THREADS
+          bc_threads_count() <= 1 &&
+#endif
+          (nim->nifti_type == NIFTI_FTYPE_NIFTI1_1 || nim->nifti_type == NIFTI_FTYPE_NIFTI2_1)
           && nifti_is_gzfile(nim->fname) == 1) {
          const char *val = getenv("AFNI_COMPRESSOR");
          if (val && strstr(val, "PIGZ")) {

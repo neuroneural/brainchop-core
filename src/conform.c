@@ -673,3 +673,252 @@ int brainchopc_reslice(nifti_image *source, const nifti_image *target, int linea
 	}
 	return status;
 }
+
+static inline uint8_t pve_quant_u8(float v) {
+	if (!(v > 0.0f)) v = 0.0f;
+	if (v > 1.0f) v = 1.0f;
+	return (uint8_t)(v * 255.0f + 0.5f);
+}
+
+typedef struct {
+	const float *planes[4];
+	uint8_t *out[4];
+	size_t n;
+	int chunks;
+} pve_quant_fast_ctx;
+
+static void pve_quant_fast_chunk(void *context, int lo, int hi) {
+	const pve_quant_fast_ctx *q = (const pve_quant_fast_ctx *)context;
+	size_t b0 = (q->n * (size_t)lo) / (size_t)q->chunks;
+	size_t b1 = (q->n * (size_t)(hi + 1)) / (size_t)q->chunks;
+	const float *in0 = q->planes[0], *in1 = q->planes[1];
+	const float *in2 = q->planes[2], *in3 = q->planes[3];
+	uint8_t *out0 = q->out[0], *out1 = q->out[1];
+	uint8_t *out2 = q->out[2], *out3 = q->out[3];
+	for (size_t i = b0; i < b1; i++) {
+		out0[i] = pve_quant_u8(in0[i]);
+		out1[i] = pve_quant_u8(in1[i]);
+		out2[i] = pve_quant_u8(in2[i]);
+		out3[i] = pve_quant_u8(in3[i]);
+	}
+}
+
+#define PVE_MIN_CHUNKS 32
+
+typedef struct {
+	const float *planes[4];
+	size_t n;
+	int chunks;
+	float cmin[PVE_MIN_CHUNKS][4];
+} pve_min_ctx;
+
+static void pve_min_chunk(void *context, int c0, int c1) {
+	pve_min_ctx *c = (pve_min_ctx *)context;
+	for (int ch = c0; ch <= c1; ch++) {
+		size_t i0 = (c->n * (size_t)ch) / (size_t)c->chunks;
+		size_t i1 = (c->n * (size_t)(ch + 1)) / (size_t)c->chunks;
+		for (int p = 0; p < 4; p++) {
+			const float *in = c->planes[p];
+			float mn = in[i0];
+			for (size_t i = i0 + 1; i < i1; i++)
+				mn = MIN(mn, in[i]);
+			c->cmin[ch][p] = mn;
+		}
+	}
+}
+
+typedef struct {
+	const float *planes[4];
+	uint8_t *out[4];
+	mat44 out_to_in;
+	int out_dim[3];
+	int nx, ny, nz, nxy;
+	size_t out_xy;
+	uint8_t qmn[4];
+} reslice_pve_slab;
+
+static void reslice_pve_rows(void *context, int z_low, int z_high) {
+	const reslice_pve_slab *s = (const reslice_pve_slab *)context;
+	const float *in0 = s->planes[0], *in1 = s->planes[1];
+	const float *in2 = s->planes[2], *in3 = s->planes[3];
+	uint8_t *out0 = s->out[0], *out1 = s->out[1];
+	uint8_t *out2 = s->out[2], *out3 = s->out[3];
+	const mat44 out_to_in = s->out_to_in;
+	const int out_x = s->out_dim[0], out_y = s->out_dim[1];
+	const int nx = s->nx, ny = s->ny, nz = s->nz, nxy = s->nxy;
+	const size_t out_xy = s->out_xy;
+	const uint8_t qmn0 = s->qmn[0], qmn1 = s->qmn[1];
+	const uint8_t qmn2 = s->qmn[2], qmn3 = s->qmn[3];
+	for (int z = z_low; z <= z_high; z++)
+	for (int y = 0; y < out_y; y++) {
+		float bx = y*out_to_in.m[0][1] + z*out_to_in.m[0][2] + out_to_in.m[0][3];
+		float by = y*out_to_in.m[1][1] + z*out_to_in.m[1][2] + out_to_in.m[1][3];
+		float bz = y*out_to_in.m[2][1] + z*out_to_in.m[2][2] + out_to_in.m[2][3];
+		size_t row_oi = (size_t)y * (size_t)out_x + (size_t)z * out_xy;
+		for (int x = 0; x < out_x; x++) {
+			float fxp = x*out_to_in.m[0][0] + bx;
+			float fyp = x*out_to_in.m[1][0] + by;
+			float fzp = x*out_to_in.m[2][0] + bz;
+			size_t oi = row_oi + (size_t)x;
+			int ix = (int)floorf(fxp), iy = (int)floorf(fyp), iz = (int)floorf(fzp);
+			if (ix < 0 || iy < 0 || iz < 0 || ix+1 >= nx || iy+1 >= ny || iz+1 >= nz) {
+				out0[oi] = qmn0; out1[oi] = qmn1;
+				out2[oi] = qmn2; out3[oi] = qmn3;
+				continue;
+			}
+			float dx = fxp - ix, dy = fyp - iy, dz = fzp - iz;
+			float wx0 = 1 - dx, wy0 = 1 - dy, wz0 = 1 - dz;
+			int p = ix + iy*nx + iz*nxy;
+#define BC_PVE_TRILIN(arr, dst) do { \
+	float v = 0; \
+	v += (arr)[p]             * wx0 * wy0 * wz0; \
+	v += (arr)[p+nxy]         * wx0 * wy0 * dz; \
+	v += (arr)[p+nx]          * wx0 * dy  * wz0; \
+	v += (arr)[p+nx+nxy]      * wx0 * dy  * dz; \
+	v += (arr)[p+1]           * dx  * wy0 * wz0; \
+	v += (arr)[p+1+nxy]       * dx  * wy0 * dz; \
+	v += (arr)[p+1+nx]        * dx  * dy  * wz0; \
+	v += (arr)[p+1+nx+nxy]    * dx  * dy  * dz; \
+	(dst)[oi] = pve_quant_u8(v); \
+} while (0)
+			BC_PVE_TRILIN(in0, out0);
+			BC_PVE_TRILIN(in1, out1);
+			BC_PVE_TRILIN(in2, out2);
+			BC_PVE_TRILIN(in3, out3);
+#undef BC_PVE_TRILIN
+		}
+	}
+}
+
+static void pve_set_u8_header_fields(nifti_image *hdr) {
+	hdr->datatype = DT_UINT8;
+	hdr->nbyper = 1;
+	hdr->scl_slope = 1.0f / 255.0f;
+	hdr->scl_inter = 0.0;
+	hdr->cal_min = 0.0;
+	hdr->cal_max = 1.0;
+	hdr->intent_code = NIFTI_INTENT_NONE;
+	hdr->intent_p1 = hdr->intent_p2 = hdr->intent_p3 = 0.0;
+	memset(hdr->intent_name, 0, sizeof(hdr->intent_name));
+}
+
+int brainchopc_pve_reslice_u8(const nifti_image *conformed,
+		const nifti_image *original, const float *const planes[4],
+		int save_conform, nifti_image *out_header, uint8_t *out_qdata[4]) {
+	if (!out_qdata) return 1;
+	for (int p = 0; p < 4; p++) out_qdata[p] = NULL;
+	if (!conformed || !planes || !out_header) return 1;
+	for (int p = 0; p < 4; p++) if (!planes[p]) return 1;
+	if (conformed->nx < 1 || conformed->ny < 1 || conformed->nz < 1) return 1;
+	size_t in_xy, in_n;
+	if (nii_mul_size((size_t)conformed->nx, (size_t)conformed->ny, &in_xy) ||
+	    nii_mul_size(in_xy, (size_t)conformed->nz, &in_n) ||
+	    in_n > INT_MAX)
+		return 1;
+
+	size_t out_n = in_n;
+	int same_grid = 1;
+	mat44 out_to_in;
+	memset(&out_to_in, 0, sizeof(out_to_in));
+	int out_dim[3] = { (int)conformed->nx, (int)conformed->ny, (int)conformed->nz };
+	size_t out_xy = in_xy;
+	mat44 out_affine;
+	memset(&out_affine, 0, sizeof(out_affine));
+
+	if (!save_conform) {
+		if (!original || original->nx < 1 || original->ny < 1 || original->nz < 1 ||
+		    original->nx > INT_MAX || original->ny > INT_MAX || original->nz > INT_MAX)
+			return 1;
+		mat44 in_affine = dmat_to_mat(&conformed->sto_xyz);
+		out_affine = dmat_to_mat(&original->sto_xyz);
+		if (!valid_mat(in_affine) || !valid_mat(out_affine)) return 1;
+		mat44 in_to_out = nifti_mat44_mul(nifti_mat44_inverse(out_affine), in_affine);
+		out_to_in = nifti_mat44_inverse(in_to_out);
+		out_dim[0] = (int)original->nx;
+		out_dim[1] = (int)original->ny;
+		out_dim[2] = (int)original->nz;
+		if (nii_mul_size((size_t)out_dim[0], (size_t)out_dim[1], &out_xy) ||
+		    nii_mul_size(out_xy, (size_t)out_dim[2], &out_n) ||
+		    out_n > INT_MAX)
+			return 1;
+		same_grid = out_dim[0] == conformed->nx && out_dim[1] == conformed->ny &&
+			out_dim[2] == conformed->nz;
+		for (int r = 0; r < 3 && same_grid; r++) {
+			float shift = fabsf(out_to_in.m[r][3]);
+			for (int c = 0; c < 3; c++)
+				shift += fabsf(out_to_in.m[r][c] - (r == c)) * (out_dim[c] - 1);
+			same_grid = shift < 1e-3f;
+		}
+	}
+
+	for (int p = 0; p < 4; p++) {
+		out_qdata[p] = nii_malloc(out_n, 1);
+		if (!out_qdata[p]) {
+			for (int k = 0; k < p; k++) { free(out_qdata[k]); out_qdata[k] = NULL; }
+			return 1;
+		}
+	}
+
+	if (!save_conform) {
+		out_header->nx = out_header->dim[1] = out_dim[0];
+		out_header->ny = out_header->dim[2] = out_dim[1];
+		out_header->nz = out_header->dim[3] = out_dim[2];
+		out_header->dx = out_header->pixdim[1] = (float)original->dx;
+		out_header->dy = out_header->pixdim[2] = (float)original->dy;
+		out_header->dz = out_header->pixdim[3] = (float)original->dz;
+		out_header->nvox = (int64_t)out_n;
+		for (int r = 0; r < 4; r++)
+			for (int c = 0; c < 4; c++)
+				out_header->sto_xyz.m[r][c] = out_header->qto_xyz.m[r][c] = out_affine.m[r][c];
+		nifti_dmat44_to_quatern(out_header->sto_xyz, &out_header->quatern_b,
+			&out_header->quatern_c, &out_header->quatern_d,
+			&out_header->qoffset_x, &out_header->qoffset_y, &out_header->qoffset_z,
+			&out_header->dx, &out_header->dy, &out_header->dz, &out_header->qfac);
+		int code = MAX(out_header->qform_code, out_header->sform_code);
+		out_header->qform_code = out_header->sform_code = code;
+		out_header->dx = out_header->pixdim[1] = original->dx;
+		out_header->dy = out_header->pixdim[2] = original->dy;
+		out_header->dz = out_header->pixdim[3] = original->dz;
+	}
+	pve_set_u8_header_fields(out_header);
+
+	if (save_conform || same_grid) {
+		int chunks = out_n >= 65536 ? 32 : 1;
+		pve_quant_fast_ctx qctx = {
+			.planes = { planes[0], planes[1], planes[2], planes[3] },
+			.out = { out_qdata[0], out_qdata[1], out_qdata[2], out_qdata[3] },
+			.n = out_n,
+			.chunks = chunks
+		};
+		bc_parallel_for(0, chunks - 1, 0, pve_quant_fast_chunk, &qctx);
+		return 0;
+	}
+
+	int nchunks = in_n >= 65536 ? PVE_MIN_CHUNKS : 1;
+	pve_min_ctx mctx;
+	memset(&mctx, 0, sizeof(mctx));
+	for (int p = 0; p < 4; p++) mctx.planes[p] = planes[p];
+	mctx.n = in_n;
+	mctx.chunks = nchunks;
+	bc_parallel_for(0, nchunks - 1, 1, pve_min_chunk, &mctx);
+	uint8_t qmn[4];
+	for (int p = 0; p < 4; p++) {
+		float mn = mctx.cmin[0][p];
+		for (int ch = 1; ch < nchunks; ch++)
+			mn = MIN(mn, mctx.cmin[ch][p]);
+		qmn[p] = pve_quant_u8(mn);
+	}
+
+	reslice_pve_slab slab = {
+		.planes = { planes[0], planes[1], planes[2], planes[3] },
+		.out = { out_qdata[0], out_qdata[1], out_qdata[2], out_qdata[3] },
+		.out_to_in = out_to_in,
+		.out_dim = { out_dim[0], out_dim[1], out_dim[2] },
+		.nx = (int)conformed->nx, .ny = (int)conformed->ny, .nz = (int)conformed->nz,
+		.nxy = (int)in_xy,
+		.out_xy = out_xy,
+		.qmn = { qmn[0], qmn[1], qmn[2], qmn[3] }
+	};
+	bc_parallel_for(0, out_dim[2] - 1, 0, reslice_pve_rows, &slab);
+	return 0;
+}

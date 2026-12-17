@@ -148,10 +148,10 @@ test/baseline.sh compare modular test/baseline \
 ```
 
 The capture directory is untracked, so a fresh clone must `capture` before it can
-`compare`; a manifest without `#gunzip` lines needs one recapture. 15 of the 41
-cases run over real acquisitions and skip unless `BC_EXTRA_DIR` points at them.
-`baseline_cases.txt` names the two original executables only; mindmap and
-`--pve` are not in that matrix.
+`compare`; manifests holding compressed `.nii.gz` digests need one recapture.
+15 of the 41 cases run over real acquisitions and skip unless `BC_EXTRA_DIR`
+points at them. `baseline_cases.txt` names the two original executables only;
+mindmap and `--pve` are not in that matrix.
 
 `make test-cuda` and `make test-opencl` print a message and succeed when the
 backend is not built, which is the case on macOS by default. A green run there

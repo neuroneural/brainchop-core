@@ -358,10 +358,9 @@ recorded in `.build-config`, and replacing a `zlib-ng` archive relinks — so no
 
 Because different deflate encoders (`zlib`, `libdeflate`, `zlib-ng`) produce
 different compressed byte streams for identical NIfTI payloads, `make test`
-always compares decompressed content. `test/baseline.sh` manifests also record a
-`<sha>  ./f.nii.gz#gunzip` digest of each decompressed `.nii.gz`, so `compare`
-reports `decompressed bit-exact` across encoders, and falls back to decompressed
-NIfTI comparison (`nii_diff.py`) for toleranced cases.
+always compares decompressed content, and `test/baseline.sh` manifests hash each
+`.nii.gz` decompressed (excluding the provenance `descrip` field), so a manifest
+captured with one encoder or version replays bit-exact against another.
 
 `.nii.zst` input and output are built in when `pkg-config` finds libzstd
 (`ZSTD=0` disables). That links libzstd dynamically, so release packages are

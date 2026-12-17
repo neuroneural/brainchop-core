@@ -7,7 +7,11 @@
 # capture runs every case and writes OUTDIR/<case>/ plus OUTDIR/manifest.sha256.
 # compare re-runs every case against the given executables and checks the result
 # against that manifest: bit-exact where the case's tolerance is 0, and a
-# voxel-count comparison against the retained output where it is not.
+# voxel-count comparison of out.nii.gz against the retained output where it is
+# not (other outputs must still match exactly).
+# .nii.gz files are digested decompressed, so the manifest records the NIfTI
+# header and voxels, not one encoder's bytes; corrupt gzip fails the case. As in
+# nii_diff.py, descrip (bytes 148..228, version/backend provenance) is excluded.
 #
 # DIALECT is legacy (the multi-model brainchopc) or modular (one executable per
 # model). It selects which flag column of the case file is used, which is what
@@ -65,10 +69,15 @@ mkdir -p "$work"
 
 # Digest every file a case produced, path-relative and in a stable order, so a
 # case that writes extra outputs needs no special handling here.
+# Python's gzip checks CRC32/ISIZE; a gzip -dc pipe would hide a corrupt trailer.
+gunzip_sha256='import gzip,hashlib,sys; d=gzip.open(sys.argv[1]).read(); print(hashlib.sha256(d[:148]+d[228:]).hexdigest())'
 digest_case() {
-	dir=$1
-	( cd "$dir" && find . -type f | LC_ALL=C sort | while IFS= read -r file; do
-		sha256 "$file"
+	( cd "$2" && find . -type f | LC_ALL=C sort | while IFS= read -r file; do
+		case $file in
+		*.nii.gz) h=$(python3 -c "$gunzip_sha256" "$file") || exit 1 ;;
+		*) h=$(sha256 "$file" | cut -d' ' -f1) ;;
+		esac
+		printf '%s %s  %s\n' "$1" "$h" "$file"
 	done )
 }
 
@@ -130,7 +139,12 @@ while IFS='|' read -r name model input legacy modular retain tol; do
 	fi
 	rm -f "$dir/.stdout" "$dir/.stderr"
 
-	digest_case "$dir" | sed "s#^#$name #" >>"$work/manifest.new"
+	if ! case_sha=$(digest_case "$name" "$dir"); then
+		printf '  FAIL %-26s (digest failed)\n' "$name"
+		fail=$((fail + 1)); failed_cases="$failed_cases $name"
+		continue
+	fi
+	[ -z "$case_sha" ] || printf '%s\n' "$case_sha" >>"$work/manifest.new"
 
 	if [ "$mode" = capture ]; then
 		[ "$retain" = full ] || rm -f "$dir"/*.nii.gz
@@ -148,7 +162,9 @@ while IFS='|' read -r name model input legacy modular retain tol; do
 	elif [ "$expected" = "$actual" ]; then
 		printf '  ok   %-26s bit-exact\n' "$name"
 		pass=$((pass + 1))
-	elif [ "$tol" -gt 0 ] && [ -f "$outdir/$name/out.nii.gz" ]; then
+	elif [ "$tol" -gt 0 ] && [ -f "$outdir/$name/out.nii.gz" ] && \
+			[ "$(printf '%s\n' "$expected" | grep -v ' \./out\.nii\.gz$')" = \
+			"$(printf '%s\n' "$actual" | grep -v ' \./out\.nii\.gz$')" ]; then
 		if python3 "$here/nii_diff.py" "$outdir/$name/out.nii.gz" \
 				"$dir/out.nii.gz" "$tol" >"$dir/.diff" 2>&1; then
 			printf '  ok   %-26s %s\n' "$name" "$(cat "$dir/.diff")"

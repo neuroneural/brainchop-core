@@ -11,9 +11,8 @@
  *    computed, weighted by the count in the moments, and copied to the rest.
  *  - CONE (backward, approximate): only rows within 3 of a non-background
  *    input row are labelled; the rest are labelled 0 without being computed.
- *    The last layers compute only what the next one reads. GroupNorm moments
- *    of the skipped exterior are estimated from a stratified lattice of rows,
- *    computed with their support but not otherwise used.
+ *    Runs on the final hidden layer only (so sampled exterior GroupNorm
+ *    moments never cascade), using a 4096-row stratified lattice.
  * The cone engages only when the input's first and last voxels share the
  * background value and some, but not almost all, rows differ from it.
  * BC_TURBO_CONE=0 computes every row of every layer.
@@ -66,18 +65,6 @@ static void bc_tc_put(bc_tc_plan *p, uint32_t row, float w) {
 #if BC_TURBO_CONE
 enum { BC_TC_FULL, BC_TC_PURE, BC_TC_CONE };
 
-/* Mark in `out` the rows that computing the rows of `in` at dilation d reads. */
-static void bc_tc_spread(const uint8_t *in, uint8_t *out, int d) {
-	memset(out, 0, BC_TC_ROWS);
-	for (int z = 0; z < 256; z++) for (int y = 0; y < 256; y++) {
-		if (!in[z * 256 + y]) continue;
-		for (int dz = -d; dz <= d; dz += d) for (int dy = -d; dy <= d; dy += d) {
-			int zz = z + dz, yy = y + dy;
-			if (zz >= 0 && zz < 256 && yy >= 0 && yy < 256) out[zz * 256 + yy] = 1;
-		}
-	}
-}
-
 static int bc_tc_count(const uint8_t *m) {
 	int n = 0;
 	for (int r = 0; r < BC_TC_ROWS; r++) n += m[r];
@@ -98,10 +85,10 @@ static inline int bc_tc_make_into(const unsigned char *conformed, const int *dil
 #if BC_TURBO_CONE
 	int mode[L];
 	for (int l = 0; l < L; l++) mode[l] = BC_TC_FULL;
-	uint8_t *m = (uint8_t *)calloc((size_t)(3 * L + 4) * N, 1);
+	uint8_t *m = (uint8_t *)calloc((size_t)(L + 5) * N, 1);
 	if (!m) { p->list = NULL; p->weight = NULL; return 1; }
-	uint8_t *head = m, *cls = m + N, *lat = m + 2 * N, *tmp = m + 3 * N;
-	uint8_t *pure = m + 4 * N, *cone = pure + (size_t)L * N, *comp = cone + (size_t)L * N;
+	uint8_t *head = m, *cls = m + N, *lat = m + 2 * N, *tmp = m + 3 * N, *comp = m + 4 * N;
+	uint8_t *pure = m + 5 * N;
 	const unsigned char bg = conformed[0];
 	int nhead = 0;
 	if (conformed[(size_t)N * 256 - 1] == bg) {
@@ -147,35 +134,21 @@ static inline int bc_tc_make_into(const unsigned char *conformed, const int *dil
 					any = zz >= 0 && zz < 256 && yy >= 0 && yy < 256 && head[zz * 256 + yy];
 				cls[z * 256 + y] = (uint8_t)any;
 			}
-			/* 1024 rows, one per 8x8 cell, jittered (V4: a Korobov lattice of
-			   256-512 four-row strips). */
-			for (int i = 0; i < 32; i++) for (int j = 0; j < 32; j++)
-				lat[(8 * i + ((3 * i + 5 * j) & 7)) * 256 + 8 * j + ((5 * i + 3 * j) & 7)] = 1;
-			/* V4's thresholds: cone only if it skips >3.6% of labels, per layer
-			   only if it computes <15/16 of rows. */
+			/* 4096 rows, one per 4x4 cell, jittered; backward cone runs only on
+			   the final hidden layer so sampled exterior moments never cascade. */
+			for (int i = 0; i < 64; i++) for (int j = 0; j < 64; j++)
+				lat[(4 * i + ((3 * i + 5 * j) & 3)) * 256 + 4 * j + ((5 * i + 3 * j) & 3)] = 1;
+			/* V4's thresholds: cone only if it skips >3.6% of labels, and only if
+			   it computes <=15/16 of rows. */
 			if (bc_tc_count(cls) < N * 964 / 1000) {
-				for (int l = L - 1; l >= 0; l--) {
-					uint8_t *ml = cone + (size_t)l * N, *cl = comp + (size_t)l * N;
-					if (l == L - 1) {
-						memcpy(ml, cls, N);
-						memset(tmp, 0, N);
-					} else {
-						bc_tc_spread(cone + (size_t)(l + 1) * N, ml, dilation[l + 1]);
-						bc_tc_spread(comp + (size_t)(l + 1) * N, tmp, dilation[l + 1]);
-					}
-					int nlat = 0, ncomp = 0;
-					for (int r = 0; r < N; r++) {
-						cl[r] = ml[r] ? 1 : lat[r] ? 2 : tmp[r] ? 3 : 0;
-						nlat += cl[r] == 2;
-						ncomp += cl[r] != 0;
-					}
-					if (nlat && ncomp <= N * 15 / 16 && ncomp < work[l]) mode[l] = BC_TC_CONE;
-					if (ncomp > N * 15 / 16) break; /* earlier layers only grow */
+				const int l = L - 1;
+				int nlat = 0, ncomp = 0;
+				for (int r = 0; r < N; r++) {
+					comp[r] = cls[r] ? 1 : lat[r] ? 2 : 0;
+					nlat += comp[r] == 2;
+					ncomp += comp[r] != 0;
 				}
-				/* A cone layer computes only what the next layer reads, so it must
-				   be followed by one. */
-				for (int l = L - 2; l >= 0; l--)
-					if (mode[l] == BC_TC_CONE && mode[l + 1] != BC_TC_CONE) mode[l] = BC_TC_FULL;
+				if (nlat && ncomp <= N * 15 / 16 && ncomp < work[l]) mode[l] = BC_TC_CONE;
 			}
 		}
 	}
@@ -198,11 +171,10 @@ static inline int bc_tc_make_into(const unsigned char *conformed, const int *dil
 			continue;
 		}
 		if (mode[l] == BC_TC_CONE) {
-			const uint8_t *cl = comp + (size_t)l * N;
 			int nmain = 0, nlat = 0;
-			for (int r = 0; r < N; r++) { nmain += cl[r] == 1; nlat += cl[r] == 2; }
-			const float w[4] = { 0.0f, 1.0f, (float)(N - nmain) / (float)nlat, 0.0f };
-			for (int r = 0; r < N; r++) if (cl[r]) bc_tc_put(p, (uint32_t)r, w[cl[r]]);
+			for (int r = 0; r < N; r++) { nmain += comp[r] == 1; nlat += comp[r] == 2; }
+			const float w[3] = { 0.0f, 1.0f, (float)(N - nmain) / (float)nlat };
+			for (int r = 0; r < N; r++) if (comp[r]) bc_tc_put(p, (uint32_t)r, w[comp[r]]);
 			t->count = (uint32_t)p->n - t->list_off;
 			continue;
 		}

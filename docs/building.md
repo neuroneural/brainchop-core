@@ -142,12 +142,12 @@ measured, which means CUDA and OpenCL:
 
 Turbo is the default on the CPU, Metal and WebGPU; `--no-turbo` selects the
 exact CPU engine or the fp16 GPU path. Metal and WebGPU default to an 8-bit **turbo** path (`src/metal_turbo.h`,
-`src/webgpu_turbo.h`, ported from brainchop-test's V4 engine): square-law u8
+`src/webgpu_turbo.h`, ported from brainchop-test's V4 engine): per-block linear u8
 activations, fused moments, fp16 matrix operands with fp32 accumulation on
 Metal, and a background row skip (`src/turbo_cone.h`; `make TURBO_CONE=0`
-computes every row). It agrees with the CPU on 99.2–99.98% of foreground
-voxels on the T1 fixtures, but less on non-T1 scans (CT, 7T, BOLD), where
-fp16 reaches 99.7–99.9%. `--no-turbo` selects the fp16 path (including `--no-turbo --pve`).
+computes every row). It agrees with the CPU on 99.5–99.99% of foreground
+voxels on the T1 fixtures (and ~99.2–99.7% on non-T1 scans such as CT, 7T, and
+BOLD on Metal). `--no-turbo` selects the fp16 path (including `--no-turbo --pve`).
 Other GPU backends are unchanged.
 
 The native arm64/x86 CPU turbo engine uses

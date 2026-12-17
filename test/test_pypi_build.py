@@ -74,6 +74,8 @@ class BuildTests(unittest.TestCase):
             with tarfile.open(Path(temp)/name) as tar:
                 names=tar.getnames()
                 self.assertTrue(any(n.endswith('/src/models/mindsnap/model.bin') for n in names))
+                self.assertTrue(any(n.endswith('/src/third_party/libdeflate/libdeflate.h') for n in names))
+                self.assertTrue(any(n.endswith('/src/third_party/libdeflate/lib/gzip_compress.c') for n in names))
                 self.assertFalse(any('.git/' in n or n.endswith(('.safetensors','.o','.exe','.pyc')) or '/test/' in n for n in names))
                 self.assertEqual(sum(n.endswith('/model.bin') for n in names),4)
 

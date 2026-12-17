@@ -89,7 +89,7 @@ def source_files():
     for model in MODELS:
         for name in ('model.bin','model_def.h'):
             yield ROOT/'src/models'/model/name
-    for directory in ('cuda_modules','hip_artifacts'):
+    for directory in ('cuda_modules','hip_artifacts','third_party'):
         yield from (p for p in (ROOT/'src'/directory).rglob('*') if p.is_file())
     if (ROOT/'docs/pypi.md').exists(): yield ROOT/'docs/pypi.md'
 

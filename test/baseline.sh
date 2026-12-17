@@ -139,7 +139,10 @@ while IFS='|' read -r name model input legacy modular retain tol; do
 		continue
 	fi
 
-	# compare: bit-exact via digests first, then fall back to the tolerance.
+	# compare: bit-exact via digests first, then fall back to decompressed
+	# header+voxel comparison against retained outputs (handles different gzip
+	# implementations such as libdeflate/zlib-ng while keeping tol=0 bit-exact
+	# on decompressed headers and voxels across every output file).
 	expected=$(grep "^$name " "$manifest" || true)
 	actual=$(grep "^$name " "$work/manifest.new" || true)
 	if [ -z "$expected" ]; then
@@ -148,13 +151,31 @@ while IFS='|' read -r name model input legacy modular retain tol; do
 	elif [ "$expected" = "$actual" ]; then
 		printf '  ok   %-26s bit-exact\n' "$name"
 		pass=$((pass + 1))
-	elif [ "$tol" -gt 0 ] && [ -f "$outdir/$name/out.nii.gz" ]; then
-		if python3 "$here/nii_diff.py" "$outdir/$name/out.nii.gz" \
-				"$dir/out.nii.gz" "$tol" >"$dir/.diff" 2>&1; then
-			printf '  ok   %-26s %s\n' "$name" "$(cat "$dir/.diff")"
+	elif [ -f "$outdir/$name/out.nii.gz" ]; then
+		diff_ok=1
+		diff_msg=""
+		exp_files=$(cd "$outdir/$name" && find . -type f -name '*.nii.gz' | LC_ALL=C sort)
+		act_files=$(cd "$dir" && find . -type f -name '*.nii.gz' | LC_ALL=C sort)
+		if [ "$exp_files" != "$act_files" ]; then
+			diff_ok=0
+			diff_msg="output file list changed"
+		else
+			for rel in $act_files; do
+				if out_diff=$(python3 "$here/nii_diff.py" "$outdir/$name/$rel" \
+						"$dir/$rel" "$tol" 2>&1); then
+					diff_msg="$out_diff"
+				else
+					diff_ok=0
+					diff_msg="$rel: $out_diff"
+					break
+				fi
+			done
+		fi
+		if [ "$diff_ok" -eq 1 ]; then
+			printf '  ok   %-26s %s\n' "$name" "$diff_msg"
 			pass=$((pass + 1))
 		else
-			printf '  FAIL %-26s %s\n' "$name" "$(cat "$dir/.diff")"
+			printf '  FAIL %-26s %s\n' "$name" "$diff_msg"
 			fail=$((fail + 1)); failed_cases="$failed_cases $name"
 		fi
 	else

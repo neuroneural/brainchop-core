@@ -287,27 +287,33 @@ macOS provides in libSystem.
 Useful variants:
 
 ```sh
-make METAL=0             # CPU-only executables
-make THREADS=0 METAL=0   # serial CPU-only executables
-make OPENCL=1 METAL=0    # optional OpenCL compile check; not a supported default
-make ZLIBNG_ROOT=/path/to/zlib-ng   # opt-in faster gzip, see below
+make METAL=0                        # CPU-only executables
+make THREADS=0 METAL=0              # serial CPU-only executables
+make OPENCL=1 METAL=0               # optional OpenCL compile check; not a supported default
+make LIBDEFLATE=0                   # revert to system zlib instead of vendored libdeflate
+make ZLIBNG_ROOT=/path/to/zlib-ng   # opt-in static zlib-ng (implies LIBDEFLATE=0), see below
 ```
 
-### Faster gzip, optionally
+### Gzip I/O (`libdeflate` default, `LIBDEFLATE=0`, `ZLIBNG_ROOT`)
 
-The default links the system zlib, which every supported platform provides.
-Compressed output is a real share of a GPU run — on an Apple M4 Pro, MindGrab
-through Metal with a `.nii.gz` in and out, the *write + gzip* stage costs
-67.9 ms of a 1.55 s run against 16.0 ms to read and inflate the input. (Those
-are whole stages, including the 64 MB of I/O, not the library call alone.)
+Native builds compile and statically link a minimal MIT-licensed subset of
+[libdeflate](https://github.com/ebiggers/libdeflate) (`src/third_party/libdeflate/`,
+runtime SIMD dispatch on arm64 and x86-64, zero external runtime dependencies)
+for both `.nii.gz` decompression and compression. Multi-member `.nii.gz` inputs
+(such as `pigz` or `bgzip` streams) are supported natively; non-regular/FIFO
+inputs and volumes exceeding the in-memory cap (`2 GiB` on 64-bit, `512 MiB` on
+32-bit) fall back cleanly to streaming system `zlib` (`-lz`). WASM builds are
+unaffected and continue to handle gzip in the JS wrapper.
 
-`ZLIBNG_ROOT` links [zlib-ng](https://github.com/zlib-ng/zlib-ng) statically
-instead, taking that stage to **21.6 ms — 3.1× — and a 0.9% smaller file**, for
-+71 KB per executable. Those figures, and the option itself, have only been
-exercised on macOS/arm64; nothing about it is macOS-specific, but treat it as
-untested elsewhere. It must be a `ZLIB_COMPAT` build — an installed
-zlib-ng from Homebrew or a distro is *not* drop-in, because those use
-`zng_`-prefixed symbols:
+`make LIBDEFLATE=0` reverts completely to system `zlib`, and the selection is
+recorded in `.build-config` so toggling rebuilds automatically.
+
+#### Optional static `zlib-ng` (`ZLIBNG_ROOT`)
+
+Setting `ZLIBNG_ROOT` defaults `LIBDEFLATE=0` and links
+[zlib-ng](https://github.com/zlib-ng/zlib-ng) statically instead of system
+`zlib`. It must be a `ZLIB_COMPAT` build — an installed zlib-ng from Homebrew
+or a distro is *not* drop-in, because those use `zng_`-prefixed symbols:
 
 ```sh
 # from anywhere; keep the two checkouts straight
@@ -343,16 +349,15 @@ succeeds, and the executable's own `minos` is still correct — so
 `package_macos.sh` does *not* catch it. Heed the warnings rather than filtering
 them.
 
-Switching in or out of `ZLIBNG_ROOT` rebuilds automatically — the selection is
-part of the build stamp, and replacing the archive relinks — so no `make clean`
-is needed.
+Switching `LIBDEFLATE` or `ZLIBNG_ROOT` rebuilds automatically — both are
+recorded in `.build-config`, and replacing a `zlib-ng` archive relinks — so no
+`make clean` is needed.
 
-It is opt-in and not the default for two reasons: it reintroduces a
-from-source dependency, and `test/baseline.sh` compares output files by
-SHA-256, so a different deflate implementation changes every `.nii.gz` case's
-hash even though the decompressed bytes are identical. `make test` is
-unaffected — it compares decompressed content, and passes against a zlib-ng
-build.
+Because different deflate encoders (`zlib`, `libdeflate`, `zlib-ng`) produce
+different compressed byte streams for identical NIfTI payloads, `make test`
+always compares decompressed content, and `test/baseline.sh compare` falls back
+to decompressed NIfTI comparison (`nii_diff.py`) when raw `.nii.gz` hashes
+differ from a manifest captured with another encoder.
 
 `.nii.zst` input and output are built in when `pkg-config` finds libzstd
 (`ZSTD=0` disables). That links libzstd dynamically, so release packages are

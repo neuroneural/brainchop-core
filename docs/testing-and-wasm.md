@@ -6,6 +6,7 @@
 make test           # everything below that runs without a GPU
 make test-models    # forced-CPU regressions, bit-exact, plus the CLI surface
 make test-guards    # exit-code contracts only
+make test-nifti-gzip # .nii.gz read/write vs a system-zlib oracle
 make test-cpu-turbo # default CPU turbo: kernels vs scalar/fp32 oracles, CPU_TURBO_GATE
 make test-cpu-sme   # exact SME vs NEON, float for float
 make test-cat-lite  # the --pve port against the upstream cat-lite.js
@@ -147,9 +148,10 @@ test/baseline.sh compare modular test/baseline \
 ```
 
 The capture directory is untracked, so a fresh clone must `capture` before it can
-`compare`. 15 of the 41 cases run over real acquisitions and skip unless
-`BC_EXTRA_DIR` points at them. `baseline_cases.txt` names the two original
-executables only; mindmap and `--pve` are not in that matrix.
+`compare`; a manifest without `#gunzip` lines needs one recapture. 15 of the 41
+cases run over real acquisitions and skip unless `BC_EXTRA_DIR` points at them.
+`baseline_cases.txt` names the two original executables only; mindmap and
+`--pve` are not in that matrix.
 
 `make test-cuda` and `make test-opencl` print a message and succeed when the
 backend is not built, which is the case on macOS by default. A green run there
@@ -212,7 +214,7 @@ Header dependencies are tracked (`-MMD -MP` for the host compilers, `-MD` for
 fatally rather than passing it through), and the objects depend on a
 `.build-config` stamp covering the compiler, CPU flags, backend selections and
 library choices (`BUILD_CONFIG` in `src/Makefile`), so
-changing a header, a backend selection or the zlib choice rebuilds what it
+changing a header, a backend selection or the gzip library choice rebuilds what it
 should instead of silently linking stale objects. Each model's objects live in
 their own `src/build/<model>/` directory, since each is compiled with
 different `-D` flags and cannot be shared.

@@ -300,10 +300,13 @@ Native builds compile and statically link a minimal MIT-licensed subset of
 [libdeflate](https://github.com/ebiggers/libdeflate) (`src/third_party/libdeflate/`,
 runtime SIMD dispatch on arm64 and x86-64, zero external runtime dependencies)
 for both `.nii.gz` decompression and compression. Multi-member `.nii.gz` inputs
-(such as `pigz` or `bgzip` streams) are supported natively; non-regular/FIFO
-inputs and volumes exceeding the in-memory cap (`2 GiB` on 64-bit, `512 MiB` on
-32-bit) fall back cleanly to streaming system `zlib` (`-lz`). WASM builds are
-unaffected and continue to handle gzip in the JS wrapper.
+(such as `pigz` or `bgzip` streams) are supported natively, and zero padding
+after the last member is ignored as zlib does; non-regular/FIFO inputs, plain
+NIfTI misnamed `.nii.gz`, and volumes exceeding the in-memory cap (`2 GiB`
+decompressed or `1 GiB` compressed on 64-bit; `512 MiB` / `256 MiB` on 32-bit)
+fall back cleanly to streaming system `zlib` (`-lz`). Output is written at libdeflate level 5
+(`BC_LIBDEFLATE_LEVEL` in `src/nifti_io.c`). WASM builds are unaffected and
+continue to handle gzip in the JS wrapper.
 
 `make LIBDEFLATE=0` reverts completely to system `zlib`, and the selection is
 recorded in `.build-config` so toggling rebuilds automatically.
@@ -355,9 +358,10 @@ recorded in `.build-config`, and replacing a `zlib-ng` archive relinks — so no
 
 Because different deflate encoders (`zlib`, `libdeflate`, `zlib-ng`) produce
 different compressed byte streams for identical NIfTI payloads, `make test`
-always compares decompressed content, and `test/baseline.sh compare` falls back
-to decompressed NIfTI comparison (`nii_diff.py`) when raw `.nii.gz` hashes
-differ from a manifest captured with another encoder.
+always compares decompressed content. `test/baseline.sh` manifests also record a
+`<sha>  ./f.nii.gz#gunzip` digest of each decompressed `.nii.gz`, so `compare`
+reports `decompressed bit-exact` across encoders, and falls back to decompressed
+NIfTI comparison (`nii_diff.py`) for toleranced cases.
 
 `.nii.zst` input and output are built in when `pkg-config` finds libzstd
 (`ZSTD=0` disables). That links libzstd dynamically, so release packages are

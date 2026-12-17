@@ -206,7 +206,7 @@ static int64_t ld_regular_filesize(const char *pathname)
 /* Decompress a single-member or multi-member (pigz/bgzip/concatenated) .gz file
    into a heap buffer. Returns 0 on success. On failure returns -1 and sets
    *out_fallback=1 only when streaming zlib should be tried (non-regular file,
-   exceeds in-memory limit / >4 GiB, or OOM); corrupt/truncated gzip sets
+   not gzip, exceeds in-memory limit / >4 GiB, or OOM); corrupt/truncated gzip sets
    *out_fallback=0 so callers fail closed. */
 static int ld_decompress_gz_file(const char *path, unsigned char **out_buf,
                                  size_t *out_size, size_t *out_cap, int *out_fallback)
@@ -216,20 +216,24 @@ static int ld_decompress_gz_file(const char *path, unsigned char **out_buf,
    *out_cap = 0;
    *out_fallback = 0;
 
-   FILE *fin = fopen(path, "rb");
-   if (!fin) return -1;
-
+   /* stat before fopen: opening a FIFO here would consume its only writer before gzopen. */
    int64_t fsz = ld_regular_filesize(path);
    if (fsz < 0 || (uint64_t)fsz > LD_MAX_CFILE_BYTES) {
-      fclose(fin);
       *out_fallback = 1;
       return -1;
    }
    /* RFC 1952 minimum gzip member is 18 bytes (10-byte header + 8-byte trailer). */
-   if (fsz < 18) {
+   if (fsz < 18) return -1;
+
+   FILE *fin = fopen(path, "rb");
+   if (!fin) return -1;
+   /* Not gzip: gzread passes such files through uncompressed, so let zlib handle them. */
+   if (getc(fin) != 0x1f || getc(fin) != 0x8b) {
       fclose(fin);
+      *out_fallback = 1;
       return -1;
    }
+   rewind(fin);
 
    size_t csize = (size_t)fsz;
    unsigned char *cbuf = (unsigned char *)malloc(csize);
@@ -245,11 +249,6 @@ static int ld_decompress_gz_file(const char *path, unsigned char **out_buf,
    }
    fclose(fin);
 
-   /* Verify gzip magic (ID1=0x1f, ID2=0x8b); reject non-gzip corrupt .gz files. */
-   if (cbuf[0] != 0x1f || cbuf[1] != 0x8b) {
-      free(cbuf);
-      return -1;
-   }
 
    /* Use trailing ISIZE as exact initial capacity for single-member files, bounded
       by DEFLATE's theoretical maximum 1032:1 expansion ratio to prevent bogus-ISIZE DoS. */
@@ -273,107 +272,46 @@ static int ld_decompress_gz_file(const char *path, unsigned char **out_buf,
 
    size_t cap = (size_t)init_cap;
    unsigned char *dbuf = (unsigned char *)malloc(cap);
-   if (!dbuf) {
-      free(cbuf);
-      *out_fallback = 1;
-      return -1;
-   }
-
    struct libdeflate_decompressor *d = libdeflate_alloc_decompressor();
-   if (!d) {
-      free(dbuf);
-      free(cbuf);
-      *out_fallback = 1;
-      return -1;
-   }
-
-   size_t in_pos = 0;
-   size_t out_pos = 0;
+   int fallback = 1; /* OOM or over the in-memory cap: let streaming zlib try */
+   size_t in_pos = 0, out_pos = 0;
+   if (!dbuf || !d) goto fail;
+   /* One iteration per gzip member; INSUFFICIENT_SPACE restarts only the current member. */
    while (in_pos < csize) {
-      if (out_pos == cap) {
-         uint64_t next_cap = (uint64_t)cap * 2ULL;
-         if (in_pos > 0 && out_pos > 0) {
-            double ratio = (double)out_pos / (double)in_pos;
-            uint64_t rem_est = (uint64_t)((double)(csize - in_pos) * ratio * 1.25) + 65536ULL;
-            if ((uint64_t)out_pos + rem_est > next_cap)
-               next_cap = (uint64_t)out_pos + rem_est;
-         }
-         if (next_cap > LD_MAX_INMEM_BYTES) {
-            if ((uint64_t)cap >= LD_MAX_INMEM_BYTES) {
-               libdeflate_free_decompressor(d);
-               free(dbuf);
-               free(cbuf);
-               *out_fallback = 1;
-               return -1;
-            }
-            next_cap = LD_MAX_INMEM_BYTES;
-         }
-         unsigned char *nb = (unsigned char *)realloc(dbuf, (size_t)next_cap);
-         if (!nb) {
-            libdeflate_free_decompressor(d);
-            free(dbuf);
-            free(cbuf);
-            *out_fallback = 1;
-            return -1;
-         }
-         dbuf = nb;
-         cap = (size_t)next_cap;
-      }
-
       size_t actual_in = 0, actual_out = 0;
       enum libdeflate_result res = libdeflate_gzip_decompress_ex(
-         d,
-         cbuf + in_pos, csize - in_pos,
-         dbuf + out_pos, cap - out_pos,
+         d, cbuf + in_pos, csize - in_pos, dbuf + out_pos, cap - out_pos,
          &actual_in, &actual_out);
       if (res == LIBDEFLATE_SUCCESS) {
-         if (actual_in == 0) {
-            libdeflate_free_decompressor(d);
-            free(dbuf);
-            free(cbuf);
-            return -1;
-         }
          in_pos += actual_in;
          out_pos += actual_out;
+         /* zlib and gzip(1) ignore zero padding after the last member (tape/block tools). */
+         while (in_pos < csize && !cbuf[in_pos]) in_pos++;
       } else if (res == LIBDEFLATE_INSUFFICIENT_SPACE) {
+         if ((uint64_t)cap >= LD_MAX_INMEM_BYTES) goto fail;
          uint64_t next_cap = (uint64_t)cap * 2ULL;
-         if (next_cap < (uint64_t)out_pos + 65536ULL)
-            next_cap = (uint64_t)out_pos + 65536ULL;
-         if (next_cap > LD_MAX_INMEM_BYTES) {
-            if ((uint64_t)cap >= LD_MAX_INMEM_BYTES) {
-               libdeflate_free_decompressor(d);
-               free(dbuf);
-               free(cbuf);
-               *out_fallback = 1;
-               return -1;
-            }
-            next_cap = LD_MAX_INMEM_BYTES;
-         }
+         if (next_cap > LD_MAX_INMEM_BYTES) next_cap = LD_MAX_INMEM_BYTES;
          unsigned char *nb = (unsigned char *)realloc(dbuf, (size_t)next_cap);
-         if (!nb) {
-            libdeflate_free_decompressor(d);
-            free(dbuf);
-            free(cbuf);
-            *out_fallback = 1;
-            return -1;
-         }
+         if (!nb) goto fail;
          dbuf = nb;
          cap = (size_t)next_cap;
-      } else {
-         /* LIBDEFLATE_BAD_DATA: truncated, bad CRC32/ISIZE, or trailing garbage. */
-         libdeflate_free_decompressor(d);
-         free(dbuf);
-         free(cbuf);
-         return -1;
+      } else { /* LIBDEFLATE_BAD_DATA: truncated, bad CRC32/ISIZE, or trailing garbage */
+         fallback = 0;
+         goto fail;
       }
    }
-
    libdeflate_free_decompressor(d);
    free(cbuf);
    *out_buf = dbuf;
    *out_size = out_pos;
    *out_cap = cap;
    return 0;
+fail:
+   libdeflate_free_decompressor(d);
+   free(dbuf);
+   free(cbuf);
+   *out_fallback = fallback;
+   return -1;
 }
 
 /* Compress a NIfTI header+extensions prefix and voxel payload directly into a
@@ -1097,9 +1035,12 @@ char *nifti_find_file_extension(const char *name)
 static int nifti_fileexists(const char *fname)
 {
    if (!fname || !*fname) return 0;
-   FILE *fp = fopen(fname, "rb");
-   if (fp) { fclose(fp); return 1; }
-   return 0;
+   /* access, not fopen: opening a FIFO would consume its writer. */
+#ifdef _WIN32
+   return _access(fname, 4) == 0;
+#else
+   return access(fname, R_OK) == 0;
+#endif
 }
 
 static int nifti_validfilename(const char *fname)
@@ -2557,40 +2498,25 @@ int nifti_image_write_status(nifti_image *nim)
              (uint64_t)nim->iname_offset <= LD_MAX_INMEM_BYTES &&
              (uint64_t)ntot_ld <= LD_MAX_INMEM_BYTES - (uint64_t)nim->iname_offset) {
             size_t ioff_ld = (size_t)nim->iname_offset;
-            unsigned char hdr_stack[4096];
-            unsigned char *hdr_buf = (ioff_ld <= sizeof(hdr_stack))
-                                     ? hdr_stack
-                                     : (unsigned char *)malloc(ioff_ld);
+            /* ioff_ld >= hsize + 4 (nifti_set_iname_offset); calloc zeroes the extender pad. */
+            unsigned char *hdr_buf = (unsigned char *)calloc(1, ioff_ld);
             if (hdr_buf) {
                const void *hdr_ptr = (nver == 2) ? (const void *)&n2hdr : (const void *)&n1hdr;
                memcpy(hdr_buf, hdr_ptr, (size_t)hsize);
-               if (ioff_ld > (size_t)hsize)
-                  memset(hdr_buf + hsize, 0, ioff_ld - (size_t)hsize);
-               int ext_ok = 1;
-               if (nim->nifti_type != NIFTI_FTYPE_ANALYZE) {
-                  size_t pos = (size_t)hsize;
-                  if (pos + 4 <= ioff_ld) {
-                     hdr_buf[pos] = (nim->num_ext > 0) ? 1 : 0;
-                     pos += 4;
-                     for (int c = 0; c < nim->num_ext; c++) {
-                        nifti1_extension *e = &nim->ext_list[c];
-                        if (e->esize < 16 || !e->edata) continue;
-                        if (pos + (size_t)e->esize > ioff_ld) { ext_ok = 0; break; }
-                        memcpy(hdr_buf + pos, &e->esize, 4); pos += 4;
-                        memcpy(hdr_buf + pos, &e->ecode, 4); pos += 4;
-                        memcpy(hdr_buf + pos, e->edata, (size_t)(e->esize - 8));
-                        pos += (size_t)(e->esize - 8);
-                     }
-                  } else {
-                     ext_ok = 0;
-                  }
-               }
-               if (!ext_ok) {
-                  if (hdr_buf != hdr_stack) free(hdr_buf);
-                  return 1;
+               size_t pos = (size_t)hsize;
+               hdr_buf[pos] = (nim->num_ext > 0) ? 1 : 0;
+               pos += 4;
+               for (int c = 0; c < nim->num_ext; c++) {
+                  nifti1_extension *e = &nim->ext_list[c];
+                  if (e->esize < 16 || !e->edata) continue;
+                  if (pos + (size_t)e->esize > ioff_ld) { free(hdr_buf); return 1; }
+                  memcpy(hdr_buf + pos, &e->esize, 4); pos += 4;
+                  memcpy(hdr_buf + pos, &e->ecode, 4); pos += 4;
+                  memcpy(hdr_buf + pos, e->edata, (size_t)(e->esize - 8));
+                  pos += (size_t)(e->esize - 8);
                }
                int ld_ret = ld_write_gz_split(nim->fname, hdr_buf, ioff_ld, nim->data, ntot_ld);
-               if (hdr_buf != hdr_stack) free(hdr_buf);
+               free(hdr_buf);
                if (ld_ret == 0) {
                   nim->byteorder = nifti_short_order();
                   return 0;

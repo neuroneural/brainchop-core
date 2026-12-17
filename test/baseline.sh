@@ -8,6 +8,8 @@
 # compare re-runs every case against the given executables and checks the result
 # against that manifest: bit-exact where the case's tolerance is 0, and a
 # voxel-count comparison against the retained output where it is not.
+# Decompressed .nii.gz digests (#gunzip lines) let outputs from another gzip
+# encoder pass as "decompressed bit-exact"; corrupt gzip fails the case.
 #
 # DIALECT is legacy (the multi-model brainchopc) or modular (one executable per
 # model). It selects which flag column of the case file is used, which is what
@@ -65,10 +67,21 @@ mkdir -p "$work"
 
 # Digest every file a case produced, path-relative and in a stable order, so a
 # case that writes extra outputs needs no special handling here.
+# .nii.gz files also get a digest of their decompressed bytes, so outputs compare
+# across gzip encoders (zlib, zlib-ng, libdeflate) even for digest-only cases.
+# Python's gzip checks CRC32/ISIZE; a gzip -dc pipe would hide a corrupt trailer.
+gunzip_sha256='import gzip, hashlib, sys
+h = hashlib.sha256()
+with gzip.open(sys.argv[1]) as f:
+    for b in iter(lambda: f.read(1 << 20), b""): h.update(b)
+print(h.hexdigest())'
 digest_case() {
-	dir=$1
-	( cd "$dir" && find . -type f | LC_ALL=C sort | while IFS= read -r file; do
-		sha256 "$file"
+	( cd "$2" && find . -type f | LC_ALL=C sort | while IFS= read -r file; do
+		printf '%s %s\n' "$1" "$(sha256 "$file")"
+		case $file in *.nii.gz)
+			h=$(python3 -c "$gunzip_sha256" "$file") || exit 1
+			printf '%s %s  %s#gunzip\n' "$1" "$h" "$file" ;;
+		esac
 	done )
 }
 
@@ -130,7 +143,12 @@ while IFS='|' read -r name model input legacy modular retain tol; do
 	fi
 	rm -f "$dir/.stdout" "$dir/.stderr"
 
-	digest_case "$dir" | sed "s#^#$name #" >>"$work/manifest.new"
+	if ! digest_case "$name" "$dir" >"$work/.case.sha"; then
+		printf '  FAIL %-26s (corrupt gzip output)\n' "$name"
+		fail=$((fail + 1)); failed_cases="$failed_cases $name"
+		continue
+	fi
+	cat "$work/.case.sha" >>"$work/manifest.new"
 
 	if [ "$mode" = capture ]; then
 		[ "$retain" = full ] || rm -f "$dir"/*.nii.gz
@@ -148,8 +166,14 @@ while IFS='|' read -r name model input legacy modular retain tol; do
 	if [ -z "$expected" ]; then
 		printf '  FAIL %-26s (absent from baseline manifest)\n' "$name"
 		fail=$((fail + 1)); failed_cases="$failed_cases $name"
-	elif [ "$expected" = "$actual" ]; then
+	elif [ "$(printf '%s\n' "$expected" | grep -v '#gunzip$')" = \
+			"$(printf '%s\n' "$actual" | grep -v '#gunzip$')" ]; then
 		printf '  ok   %-26s bit-exact\n' "$name"
+		pass=$((pass + 1))
+	elif printf '%s\n' "$expected" | grep -q '#gunzip$' && \
+			[ "$(printf '%s\n' "$expected" | grep -v '\.nii\.gz$')" = \
+			"$(printf '%s\n' "$actual" | grep -v '\.nii\.gz$')" ]; then
+		printf '  ok   %-26s decompressed bit-exact\n' "$name"
 		pass=$((pass + 1))
 	elif [ -f "$outdir/$name/out.nii.gz" ]; then
 		diff_ok=1
@@ -184,6 +208,7 @@ while IFS='|' read -r name model input legacy modular retain tol; do
 	fi
 	[ "$retain" = full ] || rm -f "$dir"/*.nii.gz
 done <"$cases"
+rm -f "$work/.case.sha"
 
 if [ "$mode" = capture ]; then
 	mv "$work/manifest.new" "$manifest"

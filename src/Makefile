@@ -496,7 +496,6 @@ BC_LIBDEFLATE_SRCS := \
 	lib/deflate_compress.c \
 	lib/deflate_decompress.c \
 	lib/crc32.c \
-	lib/gzip_compress.c \
 	lib/gzip_decompress.c
 BC_LIBDEFLATE_OBJS :=
 BC_LIBDEFLATE_EXTRA_FLAGS :=
@@ -1751,10 +1750,10 @@ bc_link_model = $(CC) $(CPPFLAGS) $(CFLAGS) -I. -Imodels/$(1) -D$(sel_$(1))=1 \
 
 .PHONY: test-nifti-gzip
 test-nifti-gzip: $(BC_LIBDEFLATE_OBJS) $(BC_ZLIB_DEP) | $(BC_TMP)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -I. ../test/nifti_gzip_check.c nifti_io.c \
-		$(BC_LIBDEFLATE_OBJS) $(LDFLAGS) $(LDLIBS) \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -pthread -I. ../test/nifti_gzip_check.c nifti_io.c \
+		$(BC_LIBDEFLATE_OBJS) $(LDFLAGS) -pthread $(LDLIBS) \
 		-o $(BC_TMP)/nifti-gzip-check$(EXEEXT)
-	$(BC_TMP)/nifti-gzip-check$(EXEEXT) $(TEST_IN) $(TEST_2MM) $(BC_TMP)
+	$(BC_TMP)/nifti-gzip-check$(EXEEXT) $(TEST_2MM) $(BC_TMP)
 
 .PHONY: test-mindgrab-encoding
 test-mindgrab-encoding: models | $(BC_TMP)

@@ -56,6 +56,7 @@ plan_*.md
 !/test/nii_dice.py
 !/test/mindgrab_scaling.py
 !/test/mindgrab_encoding_check.c
+!/test/nifti_gzip_check.c
 !/test/norm_small_brain_check.c
 !/test/cpu_turbo_check.c
 !/test/cpu_sme_check.c
@@ -135,3 +136,5 @@ plan_*.md
 __pycache__/
 !/test/*pypi*.py
 !/test/pip_hardware_cache.py
+!/test/test_batch_mode.py
+!/test/batch_pipeline_tsan.c

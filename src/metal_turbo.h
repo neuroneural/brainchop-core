@@ -118,53 +118,65 @@ BC_MSL_CONV("conv0", "device const half *in [[buffer(0)]]",
 "   for(uint v=0;v<VOX;v++){ int sx=x0+int(v)+dx*d; half sv=(sx>=0&&sx<256)?in[plane+uint(sx)]:0.0h;\n"
 "    for(uint o=0;o<CS4;o++) a[v][o]=fma(half4(wt[o]),sv,a[v][o]); }\n")
 /* Each lane owns adjacent columns of an 8x8 matrix (the export's layout).
-   Fully unroll matrix-array indices: the compiler's default was 8x slower. */
+   Each (dz,dy) plane is decoded once into threadgroup half4 with d zero rows on
+   each side so all 3 dx taps read from shared memory with zero bounds checks.
+   CS>16 uses 8 simdgroups (BLKM=32) to halve accumulator registers; CS<=16 keeps
+   4 simdgroups (BLKM=64) for 2x weight reuse. Fully unroll matrix-array indices:
+   the compiler's default was 8x slower. */
 "#if !defined(BC_MT_TENSOR)\n"
-"kernel void conv(device const uchar2 *src [[buffer(0)]], device uchar4 *dst [[buffer(1)]],\n"
+"constant constexpr uint DMAX=BC_MT_DMAX, AROWS=256u+2u*DMAX,\n"
+"  TPG=(CS>16u)?256u:(256u/VOX), BLKM=256u/(TPG/32u), CS2=CS/2;\n"
+"kernel void conv(device const uchar4 *src [[buffer(0)]], device uchar4 *dst [[buffer(1)]],\n"
 " device float4 *mom [[buffer(2)]], device const half2 *w [[buffer(3)]],\n"
 " constant Layer &L [[buffer(4)]], device const uint *list [[buffer(6)]],\n"
 " uint g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],\n"
 " uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {\n"
+" threadgroup half4 a4[AROWS*CS4]; /* 8-byte aligned; reused as out once the GEMMs finish */\n"
+" threadgroup half2 *a2=(threadgroup half2 *)a4;\n"
 " uint row=simd_broadcast_first(list[L.list_off+g]);\n"
 " int y=int(row%256u), z=int(row/256u), d=L.dil;\n"
+" for(uint i=t;i<uint(d)*CS4;i+=TPG){ a4[i]=0.0h; a4[(256u+uint(d))*CS4+i]=0.0h; }\n"
 " uint mr=(lane>>1&3u)|(lane>>2&4u), mc=(lane&1u)*2u+(lane>>3&1u)*4u;\n"
-" simdgroup_float8x8 acc[BLK/8][CS/8];\n"
-" _Pragma(\"clang loop unroll(full)\") for(uint v=0;v<BLK/8;v++) _Pragma(\"clang loop unroll(full)\") for(uint o=0;o<CS/8;o++) acc[v][o]=make_filled_simdgroup_matrix<float,8,8>(0.0f);\n"
+" uint a0=(sg*BLKM+mr)*CS2+(mc>>1), ds=uint(d)*CS2, w0=(mr*CS+mc)>>1;\n"
+" simdgroup_float8x8 acc[BLKM/8][CS/8];\n"
+" _Pragma(\"clang loop unroll(full)\") for(uint v=0;v<BLKM/8;v++) _Pragma(\"clang loop unroll(full)\") for(uint o=0;o<CS/8;o++) acc[v][o]=make_filled_simdgroup_matrix<float,8,8>(0.0f);\n"
 " uint tap=0;\n"
-" for(int dz=-1;dz<=1;dz++) for(int dy=-1;dy<=1;dy++){\n"
-"  int sz=z+dz*d, sy=y+dy*d; bool ok=sz>=0&&sz<256&&sy>=0&&sy<256;\n"
-"  uint plane=(uint(clamp(sz,0,255))*256u+uint(clamp(sy,0,255)))*256u;\n"
-"  for(int dx=-1;dx<=1;dx++,tap++){\n"
-"   if(!ok) continue;\n"
+" for(int dz=-1;dz<=1;dz++) for(int dy=-1;dy<=1;dy++,tap+=3){\n"
+"  int sz=z+dz*d, sy=y+dy*d;\n"
+"  if(sz<0||sz>=256||sy<0||sy>=256) continue;\n"
+"  device const uchar4 *p=src+(uint(sz)*256u+uint(sy))*ROW;\n"
+"  for(uint i=t;i<ROW;i+=TPG){ half4 u=fma(half4(p[i]),0.0625h,-half(ZP/16.0f)); a4[uint(d)*CS4+i]=u*abs(u); }\n"
+"  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"  threadgroup const half2 *ak=a2+a0;\n"
+"  device const half2 *wk=w+tap*CS*CS2+w0;\n"
+"  for(uint k=0;k<3u;k++,ak+=ds,wk+=CS*CS2){\n"
 "   _Pragma(\"clang loop unroll(full)\") for(uint i=0;i<CS;i+=8){\n"
 "    simdgroup_half8x8 wt[CS/8];\n"
 "    _Pragma(\"clang loop unroll(full)\") for(uint o=0;o<CS/8;o++){\n"
-"     half2 h=w[((tap*CS+i+mr)*CS+o*8+mc)/2];\n"
+"     half2 h=wk[i*CS2+o*4u];\n"
 "     wt[o].thread_elements()[0]=h.x; wt[o].thread_elements()[1]=h.y;\n"
 "    }\n"
-"    _Pragma(\"clang loop unroll(full)\") for(uint v=0;v<BLK/8;v++){\n"
-"     int sx=int(sg*BLK+v*8u+mr)+dx*d;\n"
-"     half2 u=fma(half2(src[((plane+uint(clamp(sx,0,255)))*CS+i+mc)/2]),0.0625h,-half(ZP/16.0f))*half(uint(sx)<256u);\n"
-"     half2 h=u*abs(u);\n"
-"     simdgroup_half8x8 a;\n"
-"     a.thread_elements()[0]=h.x; a.thread_elements()[1]=h.y;\n"
-"     _Pragma(\"clang loop unroll(full)\") for(uint o=0;o<CS/8;o++) simdgroup_multiply_accumulate(acc[v][o],a,wt[o],acc[v][o]);\n"
+"    _Pragma(\"clang loop unroll(full)\") for(uint v=0;v<BLKM/8;v++){\n"
+"     half2 h=ak[v*8u*CS2+(i>>1)];\n"
+"     simdgroup_half8x8 av;\n"
+"     av.thread_elements()[0]=h.x; av.thread_elements()[1]=h.y;\n"
+"     _Pragma(\"clang loop unroll(full)\") for(uint o=0;o<CS/8;o++) simdgroup_multiply_accumulate(acc[v][o],av,wt[o],acc[v][o]);\n"
 "    }\n"
 "   }\n"
 "  }\n"
+"  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 " }\n"
-" threadgroup half out[256*CS];\n"
-" _Pragma(\"clang loop unroll(full)\") for(uint v=0;v<BLK/8;v++) _Pragma(\"clang loop unroll(full)\") for(uint o=0;o<CS/8;o++){\n"
-"  uint idx=(sg*BLK+v*8u+mr)*CS+o*8u+mc;\n"
-"  out[idx]=half(acc[v][o].thread_elements()[0]); out[idx+1]=half(acc[v][o].thread_elements()[1]);\n"
+" _Pragma(\"clang loop unroll(full)\") for(uint v=0;v<BLKM/8;v++) _Pragma(\"clang loop unroll(full)\") for(uint o=0;o<CS/8;o++){\n"
+"  a2[a0+v*8u*CS2+o*4u]=half2(half(acc[v][o].thread_elements()[0]),half(acc[v][o].thread_elements()[1]));\n"
 " }\n"
 /* threadgroup_barrier (not simdgroup_barrier): on Apple7 (M1),
    simdgroup_barrier(mem_threadgroup) did not reliably order the half stores
    before the half4 loads in epilogue, causing run-to-run non-determinism
    (MindMap Dice fluctuating 0.913-0.992). threadgroup_barrier is bit-exact. */
 " threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+" if(TPG>256u/VOX && t>=256u/VOX) return; /* the epilogue owns 128 threads */\n"
 " half4 a[VOX][CS4];\n"
-" for(uint v=0;v<VOX;v++) for(uint o=0;o<CS4;o++) a[v][o]=((threadgroup half4 *)out)[(t*VOX+v)*CS4+o];\n"
+" for(uint v=0;v<VOX;v++) for(uint o=0;o<CS4;o++) a[v][o]=a4[(t*VOX+v)*CS4+o];\n"
 " epilogue(a,row*256u+t*VOX,row*(256u/BLK)+sg,lane,dst,mom);\n"
 "}\n"
 /* Metal 4 (Apple10+) conv: implicit GEMM [256 voxels]x[K=CS]x[N=CS] per tap on the
@@ -350,52 +362,81 @@ typedef struct {
 
 #include "turbo_cone.h"
 
-static int run_turbo(id<MTLDevice> metal, const unsigned char *conformed, float *result,
-		const float *weights, float *tissue_planes, int *priors_prepared) {
+enum {
+	BC_MT_K_CONV0, BC_MT_K_CONV, BC_MT_K_FINISH, BC_MT_K_PREP,
+	BC_MT_K_NORM, BC_MT_K_CLASSIFY, BC_MT_K_FILL, BC_MT_K_FILL_LABELS,
+#if BC_HAS_PVE
+	BC_MT_K_PRIORS, BC_MT_K_FILL_PRIORS, BC_MT_K_PVE_BLUR, BC_MT_K_PVE_SUPPORT,
+#endif
+	BC_MT_K_N
+};
+
+typedef struct {
+	const uint8_t *src;
+	float *dst;
+	size_t n;
+	int chunks;
+} bc_metal_u8_to_f32_ctx;
+
+static void bc_metal_u8_to_f32_chunk(void *context, int lo, int hi) {
+	const bc_metal_u8_to_f32_ctx *u = (const bc_metal_u8_to_f32_ctx *)context;
+	size_t b0 = (u->n * (size_t)lo) / (size_t)u->chunks;
+	size_t b1 = (u->n * (size_t)(hi + 1)) / (size_t)u->chunks;
+	for (size_t i = b0; i < b1; i++) u->dst[i] = (float)u->src[i];
+}
+
+struct bc_metal_turbo_session {
+	id<MTLDevice> metal;
+	id<MTLCommandQueue> queue;
+	id<MTLComputePipelineState> pipe[BC_MT_K_N];
+	NSUInteger conv_threads;
+	bc_layer_offsets off[BC_MODEL_NHIDDEN];
+	uint32_t cls_off, cls_bias_off;
+	id<MTLBuffer> in, wbuf, lbuf, rwbuf, act[2], mom, stats, weff, labels;
+	NSUInteger out_bytes;
+	int pve_mode;
+};
+
+static bc_metal_turbo_session *metal_turbo_session_create(id<MTLDevice> metal,
+		const float *weights, int pve_mode) {
 	enum { CS=BC_CHAN_STRIDE, NL=BC_MODEL_NHIDDEN };
 	static const int dilation[]=BC_MODEL_DILATION;
-	(void)priors_prepared;
 	NSTimeInterval start=[NSDate timeIntervalSinceReferenceDate];
-	bc_layer_offsets off[NL];
-	uint32_t cls_off,cls_bias_off;
-	size_t wcount;
-	float *packed=bc_pack_weights(weights,off,&cls_off,&cls_bias_off,&wcount,0);
-	__fp16 *input=normalize_input(conformed);
-	bc_tc_plan plan;
-	if(!packed||!input||bc_tc_make(conformed,dilation,&plan)) { free(packed); free(input); return 1; }
+	bc_metal_turbo_session *s=new (std::nothrow) bc_metal_turbo_session{};
+	if(!s) return NULL;
+	s->metal=metal;
+	s->pve_mode=pve_mode?1:0;
 
-	enum {
-		K_CONV0, K_CONV, K_FINISH, K_PREP, K_NORM, K_CLASSIFY, K_FILL, K_FILL_LABELS,
-#if BC_HAS_PVE
-		K_PRIORS, K_FILL_PRIORS, K_PVE_BLUR, K_PVE_SUPPORT,
-#endif
-		K_N
-	};
-	const char *names[K_N]={
+	size_t wcount=0;
+	float *packed=bc_pack_weights(weights,s->off,&s->cls_off,&s->cls_bias_off,&wcount,0);
+	if(!packed) { delete s; return NULL; }
+
+	const char *names[BC_MT_K_N]={
 		"conv0","conv","finish","prep","norm","classify","fill","fill_labels"
 #if BC_HAS_PVE
 		,"priors_turbo","fill_priors","pve_blur_turbo","pve_support_turbo"
 #endif
 	};
 	NSString *source=[NSString stringWithUTF8String:bc_metal_turbo_source];
-	id<MTLComputePipelineState> pipe[K_N];
 	auto build=[&](MTLCompileOptions *opts, int tensor, NSError *__autoreleasing *err) -> int {
 		*err=nil;
 		id<MTLLibrary> lib=[metal newLibraryWithSource:source options:opts error:err];
 		if(!lib) return 0;
-		for(int k=0;k<K_N;k++) {
-			const char *fn=k==K_CONV&&tensor?"conv_t":names[k];
+		for(int k=0;k<BC_MT_K_N;k++) {
+			const char *fn=k==BC_MT_K_CONV&&tensor?"conv_t":names[k];
 			id<MTLFunction> f=[lib newFunctionWithName:[NSString stringWithUTF8String:fn]];
 			*err=nil;
-			pipe[k]=f?[metal newComputePipelineStateWithFunction:f error:err]:nil;
+			s->pipe[k]=f?[metal newComputePipelineStateWithFunction:f error:err]:nil;
 			/* The epilogue, finish and matrix lane layout assume 32-wide simdgroups. */
-			if(!pipe[k]||pipe[k].maxTotalThreadsPerThreadgroup<(k==K_FINISH?1024u:256u)||
-					pipe[k].threadExecutionWidth!=32) return 0;
+			if(!s->pipe[k]||s->pipe[k].maxTotalThreadsPerThreadgroup<(k==BC_MT_K_FINISH?1024u:256u)||
+					s->pipe[k].threadExecutionWidth!=32) return 0;
 		}
 		return 1;
 	};
-	NSUInteger conv_threads=256/BC_MT_VOX;
+	s->conv_threads=CS>16?256:(256/BC_MT_VOX);
 	int built=0;
+	int dmax=0;
+	for(int l=1;l<NL;l++) dmax=dilation[l]>dmax?dilation[l]:dmax;
 	const char *nt=getenv("BRAINCHOPC_METAL_NO_TENSOR");
 	/* Apple10 (M5) matrix units: compile once at Metal 4 when available.
 	   BRAINCHOPC_METAL_NO_TENSOR=1 keeps the simdgroup kernel M1-M4 run. */
@@ -408,13 +449,11 @@ static int run_turbo(id<MTLDevice> metal, const unsigned char *conformed, float 
 		const MTLLanguageVersion msl40=(MTLLanguageVersion)(4u<<16);
 #endif
 		if([metal supportsFamily:apple10]&&!(nt&&nt[0]&&strcmp(nt,"0"))) {
-			int dmax=0;
-			for(int l=1;l<NL;l++) dmax=dilation[l]>dmax?dilation[l]:dmax;
 			MTLCompileOptions *o4=[MTLCompileOptions new];
 			o4.languageVersion=msl40;
 			o4.preprocessorMacros=@{@"BC_MT_TENSOR":@1,@"BC_MT_DMAX":@(dmax)};
 			NSError *err4=nil;
-			if(build(o4,1,&err4)) { built=1; conv_threads=256; }
+			if(build(o4,1,&err4)) { built=1; s->conv_threads=256; }
 			else fprintf(stderr,"brainchop-core: Metal 4 conv unavailable, using simdgroup kernel: %s\n",
 				err4?err4.localizedDescription.UTF8String:"missing kernel or unsupported threadgroup/SIMD width");
 		}
@@ -422,98 +461,134 @@ static int run_turbo(id<MTLDevice> metal, const unsigned char *conformed, float 
 	if(!built) {
 		/* Fast math (the default) is 3-5% faster; the kernels therefore use finite
 		   min/max sentinels, never INFINITY. */
+		MTLCompileOptions *opts=[MTLCompileOptions new];
+		opts.preprocessorMacros=@{@"BC_MT_DMAX":@(dmax)};
 		NSError *error=nil;
-		if(!build([MTLCompileOptions new],0,&error)) {
+		if(!build(opts,0,&error)) {
 			fprintf(stderr,"brainchop-core: Metal turbo pipeline failed: %s\n",
 				error?error.localizedDescription.UTF8String:"missing kernel or unsupported threadgroup/SIMD width");
-			free(packed); free(input); bc_tc_free(&plan);
-			return 1;
+			free(packed); delete s; return NULL;
 		}
 	}
 	NSTimeInterval compiled=[NSDate timeIntervalSinceReferenceDate];
 
 	const MTLResourceOptions shared=MTLResourceStorageModeShared, priv=MTLResourceStorageModePrivate;
-	id<MTLBuffer> in=[metal newBufferWithBytes:input length:BC_NVOX*sizeof(__fp16) options:shared];
-	id<MTLBuffer> wbuf=[metal newBufferWithBytes:packed length:wcount*sizeof(float) options:shared];
-	id<MTLBuffer> lbuf=[metal newBufferWithBytes:plan.list length:plan.n*sizeof(uint32_t) options:shared];
-	id<MTLBuffer> rwbuf=[metal newBufferWithBytes:plan.weight length:plan.n*sizeof(float) options:shared];
-	free(input); free(packed);
-	id<MTLBuffer> act[2]={[metal newBufferWithLength:BC_NVOX*CS options:priv],
-		[metal newBufferWithLength:BC_NVOX*CS options:priv]};
-	id<MTLBuffer> mom=[metal newBufferWithLength:BC_NVOX/BC_MT_BLK*CS*16 options:priv];
-	id<MTLBuffer> stats=[metal newBufferWithLength:CS*16 options:priv];
-	id<MTLBuffer> weff=[metal newBufferWithLength:27*CS*CS*2 options:priv];
-	NSUInteger out_bytes=tissue_planes?(NSUInteger)BC_NVOX*BC_PRIOR_PLANES*sizeof(float):(NSUInteger)BC_NVOX;
-	id<MTLBuffer> labels=[metal newBufferWithLength:out_bytes options:shared];
-	if(!in||!wbuf||!lbuf||!rwbuf||!act[0]||!act[1]||!mom||!stats||!weff||!labels) {
+	const size_t max_tc=bc_tc_max_entries();
+	s->in=[metal newBufferWithLength:BC_NVOX*sizeof(__fp16) options:shared];
+	s->wbuf=[metal newBufferWithBytes:packed length:wcount*sizeof(float) options:shared];
+	s->lbuf=[metal newBufferWithLength:max_tc*sizeof(uint32_t) options:shared];
+	s->rwbuf=[metal newBufferWithLength:max_tc*sizeof(float) options:shared];
+	free(packed);
+	s->act[0]=[metal newBufferWithLength:BC_NVOX*CS options:priv];
+	s->act[1]=[metal newBufferWithLength:BC_NVOX*CS options:priv];
+	s->mom=[metal newBufferWithLength:BC_NVOX/BC_MT_BLK*CS*16 options:priv];
+	s->stats=[metal newBufferWithLength:CS*16 options:priv];
+	s->weff=[metal newBufferWithLength:27*CS*CS*2 options:priv];
+	s->out_bytes=s->pve_mode?(NSUInteger)BC_NVOX*BC_PRIOR_PLANES*sizeof(float):(NSUInteger)BC_NVOX;
+	s->labels=[metal newBufferWithLength:s->out_bytes options:shared];
+	s->queue=[metal newCommandQueue];
+	if(!s->in||!s->wbuf||!s->lbuf||!s->rwbuf||!s->act[0]||!s->act[1]||!s->mom||
+			!s->stats||!s->weff||!s->labels||!s->queue) {
 		fprintf(stderr,"brainchop-core: unable to allocate Metal turbo memory\n");
-		bc_tc_free(&plan);
-		return 1;
+		delete s;
+		return NULL;
 	}
+	if(getenv("BRAINCHOPC_METAL_PROFILE")) {
+		NSTimeInterval ready=[NSDate timeIntervalSinceReferenceDate];
+		fprintf(stderr,"brainchop-core: Metal turbo init compile %.3fs, alloc %.3fs\n",
+			compiled-start,ready-compiled);
+	}
+	return s;
+}
 
-	id<MTLCommandQueue> queue=[metal newCommandQueue];
-	id<MTLCommandBuffer> command=[queue commandBuffer];
+static void metal_turbo_session_destroy(bc_metal_turbo_session *s) {
+	delete s;
+}
+
+static int metal_turbo_session_run(bc_metal_turbo_session *s, const unsigned char *conformed,
+		float *result, float *tissue_planes, int *priors_prepared) {
+	enum { CS=BC_CHAN_STRIDE, NL=BC_MODEL_NHIDDEN };
+	static const int dilation[]=BC_MODEL_DILATION;
+	(void)priors_prepared;
+	if(!s||((tissue_planes!=NULL)!=(s->pve_mode!=0))) return 1;
+	NSTimeInterval start=[NSDate timeIntervalSinceReferenceDate];
+	normalize_input_into(conformed,(__fp16 *)s->in.contents);
+	bc_tc_plan plan;
+	if(bc_tc_make_into(conformed,dilation,&plan,1,
+			(uint32_t *)s->lbuf.contents,(float *)s->rwbuf.contents))
+		return 1;
+	NSTimeInterval planned=[NSDate timeIntervalSinceReferenceDate];
+
+	const char *names[BC_MT_K_N]={
+		"conv0","conv","finish","prep","norm","classify","fill","fill_labels"
+#if BC_HAS_PVE
+		,"priors_turbo","fill_priors","pve_blur_turbo","pve_support_turbo"
+#endif
+	};
+	id<MTLCommandBuffer> command=[s->queue commandBuffer];
 	/* Rows the cone leaves unlabelled are background (0 labels or 0 priors). */
 	id<MTLBlitCommandEncoder> blit=[command blitCommandEncoder];
-	[blit fillBuffer:labels range:NSMakeRange(0,out_bytes) value:0];
+	[blit fillBuffer:s->labels range:NSMakeRange(0,s->out_bytes) value:0];
 	[blit endEncoding];
 	id<MTLComputeCommandEncoder> e=[command computeCommandEncoder];
 	/* BRAINCHOPC_METAL_PROFILE=2: one command buffer per kernel, GPU time per kind. */
 	const char *prof=getenv("BRAINCHOPC_METAL_PROFILE");
 	const int split=prof&&!strcmp(prof,"2");
-	double gpu[K_N]={0};
+	double gpu[BC_MT_K_N]={0};
 	int last=-1, failed=0;
 	auto stage=[&](int k) {
 		if(split&&last>=0) {
 			[e endEncoding]; [command commit]; [command waitUntilCompleted];
 			failed|=command.status==MTLCommandBufferStatusError;
 			gpu[last]+=command.GPUEndTime-command.GPUStartTime;
-			command=[queue commandBuffer]; e=[command computeCommandEncoder];
+			command=[s->queue commandBuffer]; e=[command computeCommandEncoder];
 		}
 		last=k;
-		[e setComputePipelineState:pipe[k]];
-		[e setBuffer:lbuf offset:0 atIndex:6];
-		[e setBuffer:rwbuf offset:0 atIndex:7];
+		[e setComputePipelineState:s->pipe[k]];
+		[e setBuffer:s->lbuf offset:0 atIndex:6];
+		[e setBuffer:s->rwbuf offset:0 atIndex:7];
 	};
 	const MTLSize row=MTLSizeMake(256/BC_MT_VOX,1,1), g256=MTLSizeMake(256,1,1);
 	const NSUInteger rowq=CS/4; /* 256-thread threadgroups per row of uchar4 */
 	for(int l=0;l<NL;l++) {
 		const bc_tc_layer *t=&plan.layer[l];
-		bc_turbo_layer layer={dilation[l],off[l].kernel_off,off[l].affine_off,off[l].bias_off,
-			l+1<NL?off[l+1].kernel_off:0,t->list_off,t->count,t->pure_off,t->npure,t->rep,plan.cls_off},
+		bc_turbo_layer layer={dilation[l],s->off[l].kernel_off,s->off[l].affine_off,
+			s->off[l].bias_off,l+1<NL?s->off[l+1].kernel_off:0,
+			t->list_off,t->count,t->pure_off,t->npure,t->rep,plan.cls_off},
 			*p=&layer;
-		id<MTLBuffer> dst=act[l&1];
-		stage(l?K_CONV:K_CONV0);
-		[e setBuffer:l?act[(l+1)&1]:in offset:0 atIndex:0];
+		id<MTLBuffer> dst=s->act[l&1];
+		stage(l?BC_MT_K_CONV:BC_MT_K_CONV0);
+		[e setBuffer:l?s->act[(l+1)&1]:s->in offset:0 atIndex:0];
 		[e setBuffer:dst offset:0 atIndex:1];
-		[e setBuffer:mom offset:0 atIndex:2];
-		[e setBuffer:l?weff:wbuf offset:0 atIndex:3];
+		[e setBuffer:s->mom offset:0 atIndex:2];
+		[e setBuffer:l?s->weff:s->wbuf offset:0 atIndex:3];
 		[e setBytes:p length:sizeof *p atIndex:4];
-		[e dispatchThreadgroups:MTLSizeMake(t->count,1,1) threadsPerThreadgroup:l?MTLSizeMake(conv_threads,1,1):row];
+		[e dispatchThreadgroups:MTLSizeMake(t->count,1,1)
+			threadsPerThreadgroup:l?MTLSizeMake(s->conv_threads,1,1):row];
 		[e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-		stage(K_FINISH);
-		[e setBuffer:mom offset:0 atIndex:0];
-		[e setBuffer:stats offset:0 atIndex:1];
-		[e setBuffer:wbuf offset:0 atIndex:2];
+		stage(BC_MT_K_FINISH);
+		[e setBuffer:s->mom offset:0 atIndex:0];
+		[e setBuffer:s->stats offset:0 atIndex:1];
+		[e setBuffer:s->wbuf offset:0 atIndex:2];
 		[e setBytes:p length:sizeof *p atIndex:3];
 		[e dispatchThreadgroups:MTLSizeMake(CS,1,1) threadsPerThreadgroup:MTLSizeMake(1024,1,1)];
 		[e memoryBarrierWithScope:MTLBarrierScopeBuffers];
 		if(l+1<NL) {
-			stage(K_PREP);
-			[e setBuffer:wbuf offset:0 atIndex:0];
-			[e setBuffer:stats offset:0 atIndex:1];
-			[e setBuffer:weff offset:0 atIndex:2];
+			stage(BC_MT_K_PREP);
+			[e setBuffer:s->wbuf offset:0 atIndex:0];
+			[e setBuffer:s->stats offset:0 atIndex:1];
+			[e setBuffer:s->weff offset:0 atIndex:2];
 			[e setBytes:p length:sizeof *p atIndex:3];
 			[e dispatchThreadgroups:MTLSizeMake((27*CS*CS+255)/256,1,1) threadsPerThreadgroup:g256];
-			stage(K_NORM);
+			stage(BC_MT_K_NORM);
 			[e setBuffer:dst offset:0 atIndex:0];
-			[e setBuffer:mom offset:0 atIndex:1];
-			[e setBuffer:stats offset:0 atIndex:2];
+			[e setBuffer:s->mom offset:0 atIndex:1];
+			[e setBuffer:s->stats offset:0 atIndex:2];
 			[e setBytes:p length:sizeof *p atIndex:3];
 			[e dispatchThreadgroups:MTLSizeMake(t->count*rowq,1,1) threadsPerThreadgroup:g256];
 			if(t->npure) {
 				[e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-				stage(K_FILL);
+				stage(BC_MT_K_FILL);
 				[e setBuffer:dst offset:0 atIndex:0];
 				[e setBytes:p length:sizeof *p atIndex:3];
 				[e dispatchThreadgroups:MTLSizeMake(t->npure*rowq,1,1) threadsPerThreadgroup:g256];
@@ -521,60 +596,60 @@ static int run_turbo(id<MTLDevice> metal, const unsigned char *conformed, float 
 		} else {
 			/* Classifier offsets ride in the spare fields. */
 			bc_turbo_layer c=*p;
-			c.next_w_off=cls_off;
-			c.aff_off=cls_bias_off;
+			c.next_w_off=s->cls_off;
+			c.aff_off=s->cls_bias_off;
 #if BC_HAS_PVE
 			if(tissue_planes) {
 				/* Dead activation buffer holds 3-plane blur scratch (201 MB <= 403 MB). */
 				_Static_assert((size_t)BC_NVOX * CS >= 3ULL * BC_NVOX * sizeof(float),
 					"inactive turbo activation must hold 3 float blur planes");
-				id<MTLBuffer> blur_scratch=act[(l+1)&1];
-				stage(K_PRIORS);
+				id<MTLBuffer> blur_scratch=s->act[(l+1)&1];
+				stage(BC_MT_K_PRIORS);
 				[e setBuffer:dst offset:0 atIndex:0];
-				[e setBuffer:mom offset:0 atIndex:1];
-				[e setBuffer:stats offset:0 atIndex:2];
+				[e setBuffer:s->mom offset:0 atIndex:1];
+				[e setBuffer:s->stats offset:0 atIndex:2];
 				[e setBytes:&c length:sizeof c atIndex:3];
-				[e setBuffer:wbuf offset:0 atIndex:4];
-				[e setBuffer:labels offset:0 atIndex:5];
+				[e setBuffer:s->wbuf offset:0 atIndex:4];
+				[e setBuffer:s->labels offset:0 atIndex:5];
 				[e dispatchThreadgroups:MTLSizeMake(plan.ncls,1,1) threadsPerThreadgroup:g256];
 				if(t->npure) {
 					[e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-					stage(K_FILL_PRIORS);
+					stage(BC_MT_K_FILL_PRIORS);
 					[e setBytes:&c length:sizeof c atIndex:3];
-					[e setBuffer:labels offset:0 atIndex:5];
+					[e setBuffer:s->labels offset:0 atIndex:5];
 					[e dispatchThreadgroups:MTLSizeMake(t->npure,1,1) threadsPerThreadgroup:g256];
 				}
 				if(priors_prepared) {
 					for(uint32_t axis=0;axis<3;axis++) {
 						[e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-						stage(K_PVE_BLUR);
-						[e setBuffer:axis==1?blur_scratch:labels offset:0 atIndex:0];
-						[e setBuffer:axis==1?labels:blur_scratch offset:0 atIndex:1];
+						stage(BC_MT_K_PVE_BLUR);
+						[e setBuffer:axis==1?blur_scratch:s->labels offset:0 atIndex:0];
+						[e setBuffer:axis==1?s->labels:blur_scratch offset:0 atIndex:1];
 						[e setBytes:&axis length:sizeof(axis) atIndex:2];
 						[e dispatchThreadgroups:MTLSizeMake(BC_NVOX/256,3,1) threadsPerThreadgroup:g256];
 					}
 					[e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-					stage(K_PVE_SUPPORT);
+					stage(BC_MT_K_PVE_SUPPORT);
 					[e setBuffer:blur_scratch offset:0 atIndex:0];
-					[e setBuffer:labels offset:0 atIndex:1];
+					[e setBuffer:s->labels offset:0 atIndex:1];
 					[e dispatchThreadgroups:MTLSizeMake(BC_NVOX/256,3,1) threadsPerThreadgroup:g256];
 				}
 			} else
 #endif
 			{
-				stage(K_CLASSIFY);
+				stage(BC_MT_K_CLASSIFY);
 				[e setBuffer:dst offset:0 atIndex:0];
-				[e setBuffer:mom offset:0 atIndex:1];
-				[e setBuffer:stats offset:0 atIndex:2];
+				[e setBuffer:s->mom offset:0 atIndex:1];
+				[e setBuffer:s->stats offset:0 atIndex:2];
 				[e setBytes:&c length:sizeof c atIndex:3];
-				[e setBuffer:wbuf offset:0 atIndex:4];
-				[e setBuffer:labels offset:0 atIndex:5];
+				[e setBuffer:s->wbuf offset:0 atIndex:4];
+				[e setBuffer:s->labels offset:0 atIndex:5];
 				[e dispatchThreadgroups:MTLSizeMake(plan.ncls,1,1) threadsPerThreadgroup:g256];
 				if(t->npure) {
 					[e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-					stage(K_FILL_LABELS);
+					stage(BC_MT_K_FILL_LABELS);
 					[e setBytes:&c length:sizeof c atIndex:3];
-					[e setBuffer:labels offset:0 atIndex:5];
+					[e setBuffer:s->labels offset:0 atIndex:5];
 					[e dispatchThreadgroups:MTLSizeMake(t->npure,1,1) threadsPerThreadgroup:g256];
 				}
 			}
@@ -586,31 +661,29 @@ static int run_turbo(id<MTLDevice> metal, const unsigned char *conformed, float 
 	[command waitUntilCompleted];
 	if(split) {
 		gpu[last]+=command.GPUEndTime-command.GPUStartTime;
-		for(int k=0;k<K_N;k++) fprintf(stderr,"brainchop-core: turbo %-14s %7.1f ms\n",names[k],gpu[k]*1e3);
+		for(int k=0;k<BC_MT_K_N;k++) fprintf(stderr,"brainchop-core: turbo %-14s %7.1f ms\n",names[k],gpu[k]*1e3);
 	}
 	if(failed||command.status==MTLCommandBufferStatusError) {
 		fprintf(stderr,"brainchop-core: Metal turbo execution failed: %s\n",
 			command.error?command.error.localizedDescription.UTF8String:"an earlier command buffer failed");
-		bc_tc_free(&plan);
 		return 1;
 	}
 	NSTimeInterval finished=[NSDate timeIntervalSinceReferenceDate];
 	size_t work=0;
 	for(int l=0;l<NL;l++) work+=plan.layer[l].count;
-	bc_tc_free(&plan);
 #if BC_HAS_PVE
 	if(tissue_planes) {
-		memcpy(tissue_planes,labels.contents,(size_t)BC_NVOX*BC_PRIOR_PLANES*sizeof(float));
+		memcpy(tissue_planes,s->labels.contents,(size_t)BC_NVOX*BC_PRIOR_PLANES*sizeof(float));
 		if(priors_prepared)*priors_prepared=1;
 	} else
 #endif
 	{
-		const uint8_t *lab=(const uint8_t *)labels.contents;
-		for(size_t i=0;i<BC_NVOX;i++) result[i]=lab[i];
+		bc_metal_u8_to_f32_ctx uctx = { (const uint8_t *)s->labels.contents, result, BC_NVOX, 32 };
+		bc_parallel_for(0, uctx.chunks - 1, 0, bc_metal_u8_to_f32_chunk, &uctx);
 	}
 	if(prof)
-		fprintf(stderr,"brainchop-core: Metal turbo plan+compile %.3fs, run %.3fs, read %.3fs, "
-			"%.0f%% of rows computed\n",compiled-start,finished-compiled,
+		fprintf(stderr,"brainchop-core: Metal turbo plan %.3fs, run %.3fs, read %.3fs, "
+			"%.0f%% of rows computed\n",planned-start,finished-planned,
 			[NSDate timeIntervalSinceReferenceDate]-finished,100.0*work/(NL*65536.0));
 	return 0;
 }

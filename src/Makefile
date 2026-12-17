@@ -31,27 +31,25 @@ BC_DEPFLAGS ?= -MMD -MP
 BC_NVCC_DEPFLAGS ?= -MD
 LDFLAGS += -flto
 
-# zlib, and an OPT-IN faster one.
+# gzip I/O: vendored static libdeflate (default), system zlib fallback, and
+# optional ZLIBNG_ROOT.
 #
-# The default is the system zlib (-lz), present on every platform this builds
-# for: macOS ships /usr/lib/libz.1.dylib in the dyld shared cache, Linux has it,
-# and MSYS2's UCRT64 provides it. Nothing needs installing, and nothing changes
-# for anyone who does not set ZLIBNG_ROOT. This was never an availability
-# question -- only a speed one.
+# Native builds compile and link a minimal MIT-licensed libdeflate subset
+# statically (`LIBDEFLATE=1`, default) for fast in-process .nii.gz inflate and
+# deflate with zero new runtime dependencies. System zlib (`-lz`) remains linked
+# for streaming fallbacks (>2 GiB in-memory cap, non-regular/FIFO inputs, or
+# `LIBDEFLATE=0`) and is present on every platform this builds for (macOS
+# /usr/lib/libz.1.dylib, Linux, MSYS2 UCRT64). Setting `LIBDEFLATE=0` reverts
+# completely to system zlib; setting `ZLIBNG_ROOT` defaults `LIBDEFLATE=0` and
+# links a static ZLIB_COMPAT zlib-ng archive instead.
 #
-# ZLIBNG_ROOT links a static zlib-ng instead, which is markedly faster at
-# DEFLATE (inflate is unaffected) and emits a slightly smaller file. project notes's
-# *Faster gzip, opt-in* OWNS the measurements and the size cost -- they are not
-# restated here, because that file says in as many words not to, and an audit
-# caught this block breaching that rule one commit after it was written.
+# Note on test/baseline.sh: raw .nii.gz byte hashes depend on the deflate
+# encoder (zlib vs libdeflate vs zlib-ng); `test/baseline.sh compare` falls back
+# to decompressed NIfTI comparison (`nii_diff.py`) when a manifest was captured
+# with a different deflate implementation and retained outputs exist, and
+# `make test` always compares decompressed content.
 #
-# WHY IT IS NOT THE DEFAULT, which is the question a reader has at this ifdef:
-# test/baseline.sh compares output files by SHA-256, so a different deflate
-# implementation strands every .nii.gz case in a suite whose capture step is a
-# deliberate refusal. `make test` is unaffected -- it compares decompressed
-# content.
-#
-# FOUR THINGS THAT ARE NOT OBVIOUS AND BELONG HERE:
+# FOUR THINGS ABOUT ZLIBNG_ROOT THAT ARE NOT OBVIOUS AND BELONG HERE:
 #
 #  - IT MUST BE A ZLIB_COMPAT BUILD -- a drop-in libz.a plus zlib.h, which is
 #    what the two wildcards below look for. An INSTALLED zlib-ng (Homebrew,
@@ -144,6 +142,15 @@ LDLIBS += -lz -lm
 BC_ZLIB_ID := system
 endif
 
+# Static vendored libdeflate (default ON for native builds; LIBDEFLATE=0 reverts
+# to system zlib, and setting ZLIBNG_ROOT defaults LIBDEFLATE to 0 so an explicit
+# zlib-ng build is not silently bypassed). Stays out of WASM targets, whose JS
+# wrapper handles gzip. Tracked in .build-config so toggling rebuilds cleanly.
+LIBDEFLATE ?= $(if $(ZLIBNG_ROOT),0,1)
+ifeq ($(filter $(LIBDEFLATE),0 1),)
+$(error LIBDEFLATE must be 0 or 1)
+endif
+
 # .nii.zst I/O (HAVE_ZSTD in nifti_io.c) when pkg-config finds libzstd; ZSTD=0
 # disables. It links dynamically, so the release packagers pass ZSTD=0: their
 # audits accept only system libraries. The resolved flags and version go into
@@ -219,6 +226,7 @@ EXEEXT := $(if $(BC_WINDOWS),.exe,)
 # is gone -- but a link probe is still required; see the CC block below.
 BC_PROBE_ISA := .bc-probe-isa$(EXEEXT)
 BC_PROBE_CC := .bc-probe-cc$(EXEEXT)
+BC_PROBE_LD := .bc-probe-ld.o
 
 # Where the test recipes put their intermediates. On Unix this is /tmp, exactly
 # as it has always been. On Windows it MUST be relative, and the reason is a
@@ -471,6 +479,61 @@ ifneq ($(THREADS),0)
 CPPFLAGS += -DBC_THREADS
 CFLAGS += -pthread
 LDFLAGS += -pthread
+endif
+
+# ---------------------------------------------------- vendored static libdeflate
+#
+# Built once per configuration (shared across all four per-model executables)
+# from the minimal gzip/DEFLATE C subset under third_party/libdeflate/ with
+# runtime CPU SIMD dispatch on arm64 and x86-64. Compiled without -Wpedantic or
+# -ffast-math so upstream files stay untouched while project sources retain full
+# strict warnings.
+BC_LIBDEFLATE_DIR := third_party/libdeflate
+BC_LIBDEFLATE_SRCS := \
+	lib/arm/cpu_features.c \
+	lib/x86/cpu_features.c \
+	lib/utils.c \
+	lib/deflate_compress.c \
+	lib/deflate_decompress.c \
+	lib/crc32.c \
+	lib/gzip_decompress.c
+BC_LIBDEFLATE_OBJS :=
+BC_LIBDEFLATE_EXTRA_FLAGS :=
+BC_LIBDEFLATE_DCOMP_FLAGS :=
+ifeq ($(LIBDEFLATE),1)
+CPPFLAGS += -DHAVE_LIBDEFLATE
+BC_LIBDEFLATE_OBJS := $(patsubst %.c,build/libdeflate/%.o,$(BC_LIBDEFLATE_SRCS))
+# Apple clang outlines cold code even at -O2/-O3, slowing deflate_compress.c
+# (matches upstream libdeflate CMakeLists.txt).
+ifeq ($(UNAME_S),Darwin)
+BC_LD_NO_OUTLINE := $(shell printf 'int f(void){return 0;}\n' | \
+	$(CC) -mno-outline -c -x c - -o $(BC_PROBE_LD) 2>/dev/null && \
+	rm -f $(BC_PROBE_LD) && echo 1)
+ifeq ($(BC_LD_NO_OUTLINE),1)
+BC_LIBDEFLATE_DCOMP_FLAGS += -mno-outline
+endif
+endif
+# Guard against newer GCC paired with older binutils that lack VPCLMULQDQ/SHA3
+# assembly support (matches upstream libdeflate CMakeLists.txt).
+ifeq ($(UNAME_S),Linux)
+ifeq ($(UNAME_M),x86_64)
+BC_LD_VPCLMUL_OK := $(shell printf 'vpclmulqdq $$0, %%zmm0, %%zmm0, %%zmm0\n' | \
+	$(CC) -c -x assembler - -o $(BC_PROBE_LD) 2>/dev/null && \
+	rm -f $(BC_PROBE_LD) && echo 1)
+ifneq ($(BC_LD_VPCLMUL_OK),1)
+BC_LIBDEFLATE_EXTRA_FLAGS += -DLIBDEFLATE_ASSEMBLER_DOES_NOT_SUPPORT_VPCLMULQDQ
+endif
+else ifneq ($(filter aarch64 arm64,$(UNAME_M)),)
+BC_LD_SHA3_OK := $(shell printf '.arch armv8.2-a+sha3\neor3 v0.16b, v0.16b, v0.16b, v0.16b\n' | \
+	$(CC) -c -x assembler - -o $(BC_PROBE_LD) 2>/dev/null && \
+	rm -f $(BC_PROBE_LD) && echo 1)
+ifneq ($(BC_LD_SHA3_OK),1)
+BC_LIBDEFLATE_EXTRA_FLAGS += -DLIBDEFLATE_ASSEMBLER_DOES_NOT_SUPPORT_SHA3
+endif
+endif
+endif
+BC_LIBDEFLATE_CFLAGS := $(filter-out -std=% -Wpedantic -Wextra -ffast-math -fno-finite-math-only,$(CFLAGS)) \
+	-std=c11 -DNDEBUG -Wall -Wno-unused-parameter -I$(BC_LIBDEFLATE_DIR) $(BC_LIBDEFLATE_EXTRA_FLAGS)
 endif
 
 # ---------------------------------------------------------------------- models
@@ -765,7 +828,7 @@ all: models dispatcher
 # a different one would link silently. Objects depend on a stamp that changes
 # whenever the selected backends do. CUDA_MODELS is in it because adding a
 # fatbin drops a model's -UHAVE_CUDA; without it the new module was ignored.
-BUILD_CONFIG := CPUFLAGS=$(subst $() ,+,$(CPUFLAGS)) CC=$(CC) METAL=$(METAL) CUDA=$(CUDA) HIP=$(HIP) HIP_ARCH=$(HIP_ARCH) OPENCL=$(OPENCL) THREADS=$(THREADS) TURBO_CONE=$(TURBO_CONE) CUDA_GENCODE=$(CUDA_GENCODE) X86_ISA=$(X86_ISA) ZLIB=$(BC_ZLIB_ID) ZSTD=$(subst $() ,+,$(strip $(ZSTD) $(BC_ZSTD_ID))) WINDOWS_STATIC=$(WINDOWS_STATIC) MACOSX_DEPLOYMENT_TARGET=$(MACOSX_DEPLOYMENT_TARGET) CUDA_MODELS=$(subst $() ,+,$(sort $(CUDA_MODELS))) HIP_MODELS=$(subst $() ,+,$(sort $(HIP_MODELS)))
+BUILD_CONFIG := CPUFLAGS=$(subst $() ,+,$(CPUFLAGS)) CC=$(CC) METAL=$(METAL) CUDA=$(CUDA) HIP=$(HIP) HIP_ARCH=$(HIP_ARCH) OPENCL=$(OPENCL) THREADS=$(THREADS) TURBO_CONE=$(TURBO_CONE) CUDA_GENCODE=$(CUDA_GENCODE) X86_ISA=$(X86_ISA) LIBDEFLATE=$(LIBDEFLATE) ZLIB=$(BC_ZLIB_ID) ZSTD=$(subst $() ,+,$(strip $(ZSTD) $(BC_ZSTD_ID))) WINDOWS_STATIC=$(WINDOWS_STATIC) MACOSX_DEPLOYMENT_TARGET=$(MACOSX_DEPLOYMENT_TARGET) CUDA_MODELS=$(subst $() ,+,$(sort $(CUDA_MODELS))) HIP_MODELS=$(subst $() ,+,$(sort $(HIP_MODELS)))
 .build-config: FORCE
 	@[ "$$(cat $@ 2>/dev/null)" = "$(BUILD_CONFIG)" ] || \
 		{ echo "$(BUILD_CONFIG)" > $@; echo "configuration changed; rebuilding"; }
@@ -1369,12 +1432,26 @@ endif
 # BC_ZLIB_DEP is empty for the system zlib and the archive path for zlib-ng, so
 # replacing that archive relinks. It is a prerequisite only -- LDLIBS already
 # names it on the command line.
-$$(exe_$(1)): $$($(1)_OBJS) $$($(1)_LINK_EXTRA) $$(BC_ZLIB_DEP)
-	$$(CC) $$(LDFLAGS) -o $$@ $$($(1)_OBJS) $$($(1)_LINK_EXTRA) $$(LDLIBS)
+$$(exe_$(1)): $$($(1)_OBJS) $$(BC_LIBDEFLATE_OBJS) $$($(1)_LINK_EXTRA) $$(BC_ZLIB_DEP)
+	$$(CC) $$(LDFLAGS) -o $$@ $$($(1)_OBJS) $$(BC_LIBDEFLATE_OBJS) $$($(1)_LINK_EXTRA) $$(LDLIBS)
 
 -include $$(patsubst %.o,%.d,$$($(1)_OBJS))
 endef
 $(foreach m,$(MODELS),$(eval $(call BC_MODEL_RULES,$(m))))
+
+ifeq ($(LIBDEFLATE),1)
+$(BC_LIBDEFLATE_OBJS): .build-config
+
+build/libdeflate/lib/deflate_compress.o: $(BC_LIBDEFLATE_DIR)/lib/deflate_compress.c
+	@mkdir -p $(dir $@)
+	$(CC) $(BC_DEPFLAGS) $(BC_LIBDEFLATE_CFLAGS) $(BC_LIBDEFLATE_DCOMP_FLAGS) -c $< -o $@
+
+build/libdeflate/%.o: $(BC_LIBDEFLATE_DIR)/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(BC_DEPFLAGS) $(BC_LIBDEFLATE_CFLAGS) -c $< -o $@
+
+-include $(patsubst %.o,%.d,$(BC_LIBDEFLATE_OBJS))
+endif
 
 MODEL_EXES = $(foreach m,$(MODELS),$(exe_$(m)))
 DISPATCHER_EXE = brainchop$(EXEEXT)
@@ -1520,6 +1597,7 @@ endif
 	$(MAKE) test-cpu-turbo
 	$(MAKE) test-cpu-sme
 	$(MAKE) test-guards
+	$(MAKE) test-nifti-gzip
 	$(MAKE) test-mindgrab-encoding
 	$(MAKE) test-label-cleanup
 	$(MAKE) test-label-quality
@@ -1667,8 +1745,15 @@ test-models: models $(TEST_MG) $(TEST_M16) $(TEST_M16_NATIVE) $(TEST_MM) $(TEST_
 # under Windows CUDA=1). Omitting either breaks only a Windows build, which is
 # how it was fixed recipe by recipe until it became this macro.
 bc_link_model = $(CC) $(CPPFLAGS) $(CFLAGS) -I. -Imodels/$(1) -D$(sel_$(1))=1 \
-	$(2) $(filter-out build/$(1)/brainchopc.o,$($(1)_OBJS)) \
+	$(2) $(filter-out build/$(1)/brainchopc.o,$($(1)_OBJS)) $(BC_LIBDEFLATE_OBJS) \
 	$($(1)_LINK_EXTRA) $(LDFLAGS) $(LDLIBS)
+
+.PHONY: test-nifti-gzip
+test-nifti-gzip: $(BC_LIBDEFLATE_OBJS) $(BC_ZLIB_DEP) | $(BC_TMP)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -pthread -I. ../test/nifti_gzip_check.c nifti_io.c \
+		$(BC_LIBDEFLATE_OBJS) $(LDFLAGS) -pthread $(LDLIBS) \
+		-o $(BC_TMP)/nifti-gzip-check$(EXEEXT)
+	$(BC_TMP)/nifti-gzip-check$(EXEEXT) $(TEST_2MM) $(BC_TMP)
 
 .PHONY: test-mindgrab-encoding
 test-mindgrab-encoding: models | $(BC_TMP)
@@ -2063,11 +2148,23 @@ tsan-threads: | $(BC_TMP)
 tsan-pve: | $(BC_TMP)
 	@$(CC) -I. -DBC_PAYLOAD_PATH='"models/mindmap/model.bin"' \
 		-DBC_PAYLOAD_SYM=bc_model_payload -c payload.S -o $(BC_TMP)/bc-tsan-pve-payload.o || exit 1
-	@$(CC) -O1 -g -std=c11 -Wall -Wextra -Wpedantic -fsanitize=thread -pthread \
-		-DBC_THREADS -DHAVE_ZLIB -DBC_MODEL_IS_MINDMAP=1 -I. -Imodels/mindmap \
+	@ld_objs=""; ld_defs=""; \
+	if [ "$(LIBDEFLATE)" = "1" ]; then \
+		mkdir -p $(BC_TMP)/bc-tsan-pve-ld; \
+		for src in $(BC_LIBDEFLATE_SRCS); do \
+			obj="$(BC_TMP)/bc-tsan-pve-ld/$$(printf '%s' "$$src" | tr '/.' '__').o"; \
+			$(CC) -O1 -g -std=c11 -DNDEBUG -Wall -Wno-unused-parameter \
+				-fsanitize=thread -pthread -I$(BC_LIBDEFLATE_DIR) $(BC_LIBDEFLATE_EXTRA_FLAGS) \
+				-c "$(BC_LIBDEFLATE_DIR)/$$src" -o "$$obj" || exit 1; \
+			ld_objs="$$ld_objs $$obj"; \
+		done; \
+		ld_defs="-DHAVE_LIBDEFLATE"; \
+	fi; \
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Wpedantic -fsanitize=thread -pthread \
+		-DBC_THREADS -DHAVE_ZLIB $$ld_defs -DBC_MODEL_IS_MINDMAP=1 -I. -Imodels/mindmap \
 		$(if $(BC_ZNG_INC),-I$(dir $(BC_ZNG_INC)),) \
 		../test/pve_tsan_check.c $(filter-out brainchopc.c,$(COMMON_SOURCES)) \
-		$(BC_TMP)/bc-tsan-pve-payload.o \
+		$$ld_objs $(BC_TMP)/bc-tsan-pve-payload.o \
 		$(if $(BC_ZNG_LIB),$(BC_ZNG_LIB),-lz) -lm \
 		-o $(BC_TMP)/bc-tsan-pve$(EXEEXT) || exit 1
 	@for n in 1 8 16; do \
@@ -2088,6 +2185,22 @@ tsan-pve: | $(BC_TMP)
 		echo "FAIL: pve_tsan_check output differs between 1 and 16 threads"; exit 1; }
 	@rm -f $(BC_TMP)/bc-tsan-pve-1.bin $(BC_TMP)/bc-tsan-pve-8.bin $(BC_TMP)/bc-tsan-pve-16.bin
 	@echo "tsan-pve: 4-file NIfTI I/O, reslice, and CAT-lite PVE clean and bit-identical across 1/8/16 threads"
+
+.PHONY: test-batch tsan-batch
+test-batch: models dispatcher
+	python3 ../test/test_batch_mode.py -v
+
+tsan-batch: build/model16chan18cls/payload.o | $(BC_TMP)
+	@mkdir -p $(BC_TMP)/bc-tsan-batch
+	@$(CC) -O1 -g -std=c11 -Wall -Wextra -fsanitize=thread -pthread -DBC_THREADS \
+		-DHAVE_ZLIB $(if $(filter 1,$(ZSTD)),-DHAVE_ZSTD $(BC_ZSTD_CFLAGS),) \
+		-DBC_MODEL_IS_MODEL16CHAN18CLS=1 -I. -Imodels/model16chan18cls \
+		../test/batch_pipeline_tsan.c cli.c preprocess.c backend.c backend_accel.c \
+		bc_threads.c cat_lite.c conform.c model_specs.c bwlabel.c nifti_io.c \
+		build/model16chan18cls/payload.o $(LDLIBS) \
+		-o $(BC_TMP)/bc-tsan-batch-bin$(EXEEXT)
+	@BC_NUM_THREADS=4 TSAN_OPTIONS="abort_on_error=0 halt_on_error=0 exitcode=66" \
+		$(BC_TMP)/bc-tsan-batch-bin$(EXEEXT) $(TEST_IN) $(TEST_2MM) $(BC_TMP)/bc-tsan-batch
 
 ubsan: clean
 	$(MAKE) CFLAGS="-O1 -g -std=c11 -Wall -Wextra -fsanitize=undefined -fno-sanitize-recover=all" \
@@ -2212,7 +2325,7 @@ clean:
 	# The probes above delete their own output on success. These are the
 	# leftovers from a probe that failed partway, which is exactly the case
 	# where something is being debugged and a stale file would confuse it.
-	rm -f $(BC_PROBE_ISA) $(BC_PROBE_CC)
+	rm -f $(BC_PROBE_ISA) $(BC_PROBE_CC) $(BC_PROBE_LD)
 	# The Windows CUDA DLLs sit BESIDE the executables rather than under build/,
 	# because that is where Windows' loader looks for them at run time, so
 	# removing build/ does not catch them.

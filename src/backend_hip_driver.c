@@ -397,16 +397,56 @@ static int upload_weights(void *arena, const float *weights) {
 	return failed || placement != expected;
 }
 
-static int hip_segment(const unsigned char *conformed, float *result,
-		const float *weights, const bc_inference_options *options) {
-	const bc_hip_profile *profile = &bc_hip_artifact_profile;
-	if (!conformed || !result || !weights || !profile_valid()) return 1;
-	const int pve = options && options->tissue_planes;
-	if (options && (options->roi_enabled || options->class_writer)) return 2;
-	if (pve && !profile->supports_pve) return 2;
+struct bc_backend_session {
+	const bc_hip_profile *profile;
+	HIPdevice device;
+	HIPcontext context;
+	HIPdeviceptr buffers[3];
+	uint64_t sizes[3];
+	HIPmodule *modules;
+	HIPfunction *functions;
+	float *normalized;
+	uint16_t *input;
+	uint8_t *labels;
+	int pve;
+};
+
+static int hip_options_unsupported(const bc_hip_profile *profile,
+		const bc_inference_options *options) {
+	const int pve = options && (options->tissue_planes || options->pve_mode);
+	if (options && (options->roi_enabled || options->class_writer)) return 1;
+	if (pve && !profile->supports_pve) return 1;
 #if !defined(BC_HIP_PVE_REVISION) || BC_HIP_PVE_REVISION < BC_PVE_PRIOR_REVISION
-	if (pve) return 2;
+	if (pve) return 1;
 #endif
+	return 0;
+}
+
+static void hip_session_destroy(bc_backend_session *s) {
+	if (!s) return;
+	free(s->labels);
+	free(s->input);
+	free(s->normalized);
+	if (s->modules)
+		for (size_t index = s->profile->kernel_count; index-- > 0;)
+			if (s->modules[index]) (void)d.module_unload(s->modules[index]);
+	free(s->functions);
+	free(s->modules);
+	for (int index = 3; index-- > 0;)
+		if (s->buffers[index]) (void)d.free_fn(s->buffers[index]);
+	if (s->context) {
+		(void)d.ctx_set(NULL);
+		(void)d.ctx_release(s->device);
+	}
+	free(s);
+}
+
+static bc_backend_session *hip_session_create(const float *weights,
+		const bc_inference_options *options) {
+	const bc_hip_profile *profile = &bc_hip_artifact_profile;
+	if (!weights || !profile_valid() || hip_options_unsupported(profile, options))
+		return NULL;
+	const int pve = (options && (options->tissue_planes || options->pve_mode)) ? 1 : 0;
 	HIPdevice device;
 	bc_hip_device_prop properties;
 	int requested = options ? options->adapter : -1;
@@ -414,46 +454,44 @@ static int hip_segment(const unsigned char *conformed, float *result,
 	if (ordinal < 0) {
 		fprintf(stderr, "brainchop-core: no selected HIP adapter matches %s\n",
 			profile->architecture);
-		return 1;
+		return NULL;
 	}
 	fprintf(stderr, "brainchop-core: HIP, %s %s, %zu offline kernels\n",
 		properties.name, profile->architecture, profile->kernel_count);
 
-	HIPcontext context = NULL;
-	HIPdeviceptr buffers[3] = {NULL, NULL, NULL};
-	HIPmodule *modules = NULL;
-	HIPfunction *functions = NULL;
-	float *normalized = NULL;
-	uint16_t *input = NULL;
-	uint8_t *labels = NULL;
-	int failed = hip_error(d.ctx_retain(&context, device), "retaining context");
-	if (!failed) failed = hip_error(d.ctx_set(context), "activating context");
+	bc_backend_session *s = (bc_backend_session *)calloc(1, sizeof(*s));
+	if (!s) return NULL;
+	s->profile = profile;
+	s->device = device;
+	s->pve = pve;
+
+	int failed = hip_error(d.ctx_retain(&s->context, device), "retaining context");
+	if (!failed) failed = hip_error(d.ctx_set(s->context), "activating context");
 	const uint64_t voxels = (uint64_t)BRAINCHOP_MODEL_DIM *
 		BRAINCHOP_MODEL_DIM * BRAINCHOP_MODEL_DIM;
-	uint64_t sizes[3] = {profile->arena_bytes, profile->input_bytes,
-		pve ? profile->pve_output_bytes : voxels};
-	if (!failed) failed = allocate_buffers(buffers, sizes);
+	s->sizes[0] = profile->arena_bytes;
+	s->sizes[1] = profile->input_bytes;
+	s->sizes[2] = pve ? profile->pve_output_bytes : voxels;
+	if (!failed) failed = allocate_buffers(s->buffers, s->sizes);
 	if (!failed && getenv("BC_HIP_MEMORY"))
 		fprintf(stderr, "brainchop-core: HIP allocations: arena=%llu input=%llu output=%llu "
 			"high_water=%llu bytes (3 live hipMalloc allocations; driver/private excluded) "
 			"model=%s mode=%s\n",
-			(unsigned long long)sizes[0], (unsigned long long)sizes[1],
-			(unsigned long long)sizes[2],
-			(unsigned long long)(sizes[0] + sizes[1] + sizes[2]),
+			(unsigned long long)s->sizes[0], (unsigned long long)s->sizes[1],
+			(unsigned long long)s->sizes[2],
+			(unsigned long long)(s->sizes[0] + s->sizes[1] + s->sizes[2]),
 			profile->model, pve ? "pve" : "labels");
-	if (!failed) normalized = bc_accel_normalize_input(conformed);
-	if (!failed && normalized) input = bc_accel_narrow_input(normalized);
-	free(normalized);
-	if (!failed && !input) failed = 1;
-	if (!failed) failed = hip_error(d.copy_htod(buffers[1], input,
-		(size_t)profile->input_bytes), "uploading input");
-	free(input);
-	if (!failed) failed = upload_weights(buffers[0], weights);
-
+	if (!failed) failed = upload_weights(s->buffers[0], weights);
 	if (!failed) {
-		modules = (HIPmodule *)calloc(profile->kernel_count, sizeof(*modules));
-		functions = (HIPfunction *)calloc(profile->kernel_count, sizeof(*functions));
-		failed = !modules || !functions;
+		s->normalized = (float *)malloc((size_t)voxels * sizeof(*s->normalized));
+		s->input = (uint16_t *)malloc((size_t)voxels * sizeof(*s->input));
+		if (!pve) s->labels = (uint8_t *)malloc((size_t)voxels);
+		if (!s->normalized || !s->input || (!pve && !s->labels)) failed = 1;
+	}
+	if (!failed) {
+		s->modules = (HIPmodule *)calloc(profile->kernel_count, sizeof(*s->modules));
+		s->functions = (HIPfunction *)calloc(profile->kernel_count, sizeof(*s->functions));
+		failed = !s->modules || !s->functions;
 	}
 	for (size_t index = 0; index < profile->kernel_count && !failed; index++) {
 		const bc_hip_kernel *kernel = &profile->kernels[index];
@@ -461,15 +499,38 @@ static int hip_segment(const unsigned char *conformed, float *result,
 		HIPjit_option options_array[2] = {
 			BC_HIP_JIT_ERROR_LOG_SIZE, BC_HIP_JIT_ERROR_LOG_BUFFER};
 		void *option_values[2] = {(void *)(uintptr_t)sizeof(log), log};
-		hipError_t status = d.module_load(&modules[index],
+		hipError_t status = d.module_load(&s->modules[index],
 			bc_hip_kernels_begin + kernel->offset, 2, options_array, option_values);
 		if (status != BC_HIP_SUCCESS) {
 			(void)hip_error(status, "loading code object");
 			if (log[0]) fprintf(stderr, "brainchop-core: HIP load log: %s\n", log);
 			failed = 1;
-		} else failed = hip_error(d.function_get(&functions[index], modules[index],
+		} else failed = hip_error(d.function_get(&s->functions[index], s->modules[index],
 			kernel->entry), "resolving kernel");
 	}
+	if (failed) {
+		hip_session_destroy(s);
+		return NULL;
+	}
+	return s;
+}
+
+static int hip_session_segment(bc_backend_session *s, const unsigned char *conformed,
+		float *result, const bc_inference_options *options) {
+	if (!s || !conformed || !result) return 1;
+	const bc_hip_profile *profile = s->profile;
+	if (hip_options_unsupported(profile, options)) return 2;
+	const int pve = (options && options->tissue_planes) ? 1 : 0;
+	if (pve != s->pve) return 1;
+	const uint64_t voxels = (uint64_t)BRAINCHOP_MODEL_DIM *
+		BRAINCHOP_MODEL_DIM * BRAINCHOP_MODEL_DIM;
+
+	int failed = hip_error(d.ctx_set(s->context), "activating context");
+	if (!failed) failed = bc_accel_normalize_into(conformed, s->normalized);
+	if (!failed) bc_accel_narrow_into(s->normalized, s->input);
+	if (!failed) failed = hip_error(d.copy_htod(s->buffers[1], s->input,
+		(size_t)profile->input_bytes), "uploading input");
+
 	const int time_gpu = getenv("BC_TIME_GPU") != NULL;
 	struct timespec start = {0, 0}, end = {0, 0};
 	size_t launched = 0;
@@ -489,16 +550,16 @@ static int hip_segment(const unsigned char *conformed, float *result,
 			const bc_hip_argument *item =
 				&profile->args[dispatch->first_arg + argument];
 			if (item->kind == BC_HIP_ARG_BUFFER && item->buffer < 3 &&
-				item->offset <= sizes[item->buffer] &&
-				item->size <= sizes[item->buffer] - item->offset) {
-				HIPdeviceptr pointer = (char *)buffers[item->buffer] + item->offset;
+				item->offset <= s->sizes[item->buffer] &&
+				item->size <= s->sizes[item->buffer] - item->offset) {
+				HIPdeviceptr pointer = (char *)s->buffers[item->buffer] + item->offset;
 				memcpy(&values[argument], &pointer, sizeof(pointer));
 			} else if (item->kind == BC_HIP_ARG_SCALAR) values[argument] = item->scalar;
 			else failed = 1;
 			parameters[argument] = &values[argument];
 		}
 		if (!failed)
-			failed = hip_error(d.launch(functions[dispatch->kernel],
+			failed = hip_error(d.launch(s->functions[dispatch->kernel],
 				dispatch->grid[0], dispatch->grid[1], dispatch->grid[2],
 				dispatch->block[0], dispatch->block[1], dispatch->block[2],
 				dispatch->dynamic_lds_bytes, NULL, parameters, NULL),
@@ -514,29 +575,29 @@ static int hip_segment(const unsigned char *conformed, float *result,
 			1e-9 * (double)(end.tv_nsec - start.tv_nsec));
 	}
 	if (!failed && pve)
-		failed = hip_error(d.copy_dtoh(options->tissue_planes, buffers[2],
+		failed = hip_error(d.copy_dtoh(options->tissue_planes, s->buffers[2],
 			(size_t)profile->pve_output_bytes), "downloading tissue priors");
-	if (!failed && !pve) labels = (uint8_t *)malloc((size_t)voxels);
-	if (!failed && !pve && !labels) failed = 1;
-	if (!failed && !pve) failed = hip_error(d.copy_dtoh(labels, buffers[2],
+	if (!failed && !pve) failed = hip_error(d.copy_dtoh(s->labels, s->buffers[2],
 		(size_t)voxels), "downloading labels");
 	if (!failed && !pve)
 		for (size_t index = 0; index < (size_t)voxels; index++)
-			result[index] = (float)labels[index];
-	free(labels);
-	if (modules)
-		for (size_t index = profile->kernel_count; index-- > 0;)
-			if (modules[index]) (void)d.module_unload(modules[index]);
-	free(functions); free(modules);
-	for (int index = 3; index-- > 0;)
-		if (buffers[index]) (void)d.free_fn(buffers[index]);
-	if (context) {
-		(void)d.ctx_set(NULL);
-		(void)d.ctx_release(device);
-	}
+			result[index] = (float)s->labels[index];
 	return failed ? 1 : 0;
 }
 
+static int hip_segment(const unsigned char *conformed, float *result,
+		const float *weights, const bc_inference_options *options) {
+	const bc_hip_profile *profile = &bc_hip_artifact_profile;
+	if (!conformed || !result || !weights || !profile_valid()) return 1;
+	if (hip_options_unsupported(profile, options)) return 2;
+	bc_backend_session *session = hip_session_create(weights, options);
+	if (!session) return 1;
+	int status = hip_session_segment(session, conformed, result, options);
+	hip_session_destroy(session);
+	return status;
+}
+
 const bc_backend bc_hip_backend = {
-	"hip", hip_available, hip_segment, hip_adapter_count, hip_adapter_name
+	"hip", hip_available, hip_segment, hip_adapter_count, hip_adapter_name,
+	hip_session_create, hip_session_segment, hip_session_destroy
 };

@@ -57,7 +57,7 @@ static void print_list(FILE *out) {
 
 static void print_help(FILE *out, const char *prog) {
 	fprintf(out,
-		"usage: %s [-h] [-v] [-l] [-m MODEL | --skull-strip] [MODEL_OPTIONS ...] INPUT\n\n"
+		"usage: %s [-h] [-v] [-l] [-m MODEL | --skull-strip] [MODEL_OPTIONS ...] [INPUT ... | --batch MANIFEST]\n\n"
 		"BrainChop %s: native brain segmentation and skull stripping\n\n"
 		"Dispatcher options:\n"
 		"  -m, --model MODEL   select model (default: mindmap)\n"
@@ -71,11 +71,13 @@ static void print_help(FILE *out, const char *prog) {
 	fprintf(out,
 		"\nExamples:\n"
 		"  %s -o labels.nii.gz input.nii.gz\n"
+		"  %s -m mindmap --output-dir out/ scan1.nii.gz scan2.nii.gz\n"
+		"  %s -m mindmap --batch manifest.tsv\n"
 		"  %s -m mindmap --pve -o brain.nii.gz input.nii.gz\n"
 		"  %s -m mindsnap -o parcels.nii.gz input.nii.gz\n"
 		"  %s --skull-strip --mask brain_mask.nii.gz -o stripped.nii.gz input.nii.gz\n"
 		"\nAll other options are forwarded verbatim to `brainchop-<model>`.\n",
-		prog, prog, prog, prog);
+		prog, prog, prog, prog, prog, prog);
 }
 
 static const char *resolve_model(const char *raw) {

@@ -1051,5 +1051,8 @@ const bc_backend bc_opencl_backend = {
 	opencl_available,
 	opencl_segment,
 	opencl_adapter_count,
-	opencl_adapter_name
+	opencl_adapter_name,
+	NULL,
+	NULL,
+	NULL
 };

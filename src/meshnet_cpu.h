@@ -50,4 +50,12 @@ int meshnet_cpu_infer(const unsigned char *conformed, float *labels,
 int meshnet_cpu_segment(const unsigned char *conformed, float *result,
 		const float *weights, const bc_inference_options *options);
 
+/* Persistent CPU session: prepares weights and scratch buffers once across scans. */
+bc_backend_session *meshnet_cpu_session_create(const float *weights,
+		const bc_inference_options *options);
+int meshnet_cpu_session_segment(bc_backend_session *session,
+		const unsigned char *conformed, float *result,
+		const bc_inference_options *options);
+void meshnet_cpu_session_destroy(bc_backend_session *session);
+
 #endif

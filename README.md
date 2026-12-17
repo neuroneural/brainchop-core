@@ -137,6 +137,12 @@ brainchop input.nii.gz --skull-strip --mask brain_mask.nii.gz -o stripped.nii.gz
 # Keep label output in conformed 256^3 1 mm space instead of input space
 brainchop input.nii.gz -m mindmap --save-conform -o labels_conformed.nii.gz
 
+# Persistent multi-scan batch mode (keeps GPU context, kernels & workspaces warm)
+brainchop scan1.nii.gz scan2.nii.gz scan3.nii.gz -m mindmap --output-dir out/
+brainchop-mindmap --output-dir out/ scan1.nii.gz scan2.nii.gz scan3.nii.gz
+printf 'scan1.nii.gz\tout/scan1_seg.nii.gz\nscan2.nii.gz\tout/scan2_seg.nii.gz\n' | \
+  brainchop-mindmap --batch -
+
 # List embedded models or inspect GPU adapters
 brainchop --list
 brainchop-mindmap -a -1
@@ -163,6 +169,9 @@ labels_conf = bc.segment("input.nii.gz", "mindsnap", save_conform=True)
 # Experimental GM/WM/CSF/Brain partial-volume tissue fractions
 tissues = bc.segment("input.nii.gz", "mindmap", pve=True)
 bc.save(tissues["gm"], "gm.nii.gz")
+
+# Persistent multi-scan batching (single native invocation for the list)
+batch_labels = bc.segment(["scan1.nii.gz", "scan2.nii.gz"], "mindmap")
 ```
 
 ### Browser / JavaScript (WebGPU + WebGL2 + WASM CPU)

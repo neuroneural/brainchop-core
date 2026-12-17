@@ -800,42 +800,17 @@ static int mn_make_region(const bc_inference_options *options, mn_region *region
 #include "meshnet_sme.h"
 #include "meshnet_turbo.h"
 
-int meshnet_cpu_infer(const unsigned char *conformed, float *labels,
-		const meshnet_cpu_plan *plan, const bc_inference_options *options) {
-	/* Turbo is the default for whole-volume labels; ROI, class export and
-	   tissue planes stay exact. */
-	if (!(options && (options->no_turbo || options->roi_enabled || options->class_writer ||
-			options->tissue_planes))) {
-		mt_block_fn block2, block1;
-		int mode = MT_MODE_INT8;
-		const char *kernel = mt_select_ex(&block2, &block1, &mode);
-		if (kernel) {
-			return mt_infer(conformed, labels, plan, block2, block1, kernel, mode);
-		}
-#ifndef __EMSCRIPTEN__ /* wasm has no turbo kernels */
-		printfx("%s: this CPU lacks i8mm/DotProd/AVX2; turbo runs the exact engine\n", BC_MODEL_NAME);
-#endif
-	}
+static int mn_exact_infer_scratch(const unsigned char *conformed, float *labels,
+		const meshnet_cpu_plan *plan, const bc_inference_options *options,
+		float *first, float *second, double *partial, int announce_sme) {
 	mn_region region;
 	if (mn_make_region(options, &region)) return 1;
-	float *first = (float *)malloc(MN_NVOX * MN_CS * sizeof(*first));
-	float *second = (float *)malloc(MN_NVOX * MN_CS * sizeof(*second));
-	double *partial = (double *)malloc(
-		(size_t)MN_DIM * 2 * MN_CS * sizeof(*partial));
-	if (!first || !second || !partial) {
-		printfx("%s: out of memory (activation buffers need about %.1f GB)\n",
-			BC_MODEL_NAME, 2.0 * (double)MN_NVOX * MN_CS * sizeof(float) / 1e9);
-		free(first);
-		free(second);
-		free(partial);
-		return 1;
-	}
-
 #if MN_SME
 	const int sme = region.count == MN_NVOX && mn_sme_available("hw.optional.arm.SME_F32F32");
-	if (sme) printfx("%s: CPU exact (fp32, SME)\n", BC_MODEL_NAME);
+	if (sme && announce_sme) printfx("%s: CPU exact (fp32, SME)\n", BC_MODEL_NAME);
 #define MN_NORM_FN(layer) (sme && (layer) + 1 < plan->layer_count ? mn_sme_norm : mn_norm)
 #else
+	(void)announce_sme;
 #define MN_NORM_FN(layer) mn_norm
 #endif
 
@@ -876,7 +851,41 @@ int meshnet_cpu_infer(const unsigned char *conformed, float *labels,
 	if (options && options->tissue_planes)
 		mn_tissue_priors(last, plan, &region, options->tissue_planes);
 #endif
-	int export_status = mn_export_classes(last, plan, &region, options);
+	return mn_export_classes(last, plan, &region, options);
+}
+
+int meshnet_cpu_infer(const unsigned char *conformed, float *labels,
+		const meshnet_cpu_plan *plan, const bc_inference_options *options) {
+	/* Turbo is the default for whole-volume labels; ROI, class export and
+	   tissue planes stay exact. */
+	if (!(options && (options->no_turbo || options->roi_enabled || options->class_writer ||
+			options->tissue_planes))) {
+		mt_block_fn block2, block1;
+		int mode = MT_MODE_INT8;
+		const char *kernel = mt_select_ex(&block2, &block1, &mode);
+		if (kernel) {
+			return mt_infer(conformed, labels, plan, block2, block1, kernel, mode);
+		}
+#ifndef __EMSCRIPTEN__ /* wasm has no turbo kernels */
+		printfx("%s: this CPU lacks i8mm/DotProd/AVX2; turbo runs the exact engine\n", BC_MODEL_NAME);
+#endif
+	}
+	mn_region region;
+	if (mn_make_region(options, &region)) return 1;
+	float *first = (float *)malloc(MN_NVOX * MN_CS * sizeof(*first));
+	float *second = (float *)malloc(MN_NVOX * MN_CS * sizeof(*second));
+	double *partial = (double *)malloc(
+		(size_t)MN_DIM * 2 * MN_CS * sizeof(*partial));
+	if (!first || !second || !partial) {
+		printfx("%s: out of memory (activation buffers need about %.1f GB)\n",
+			BC_MODEL_NAME, 2.0 * (double)MN_NVOX * MN_CS * sizeof(float) / 1e9);
+		free(first);
+		free(second);
+		free(partial);
+		return 1;
+	}
+	int export_status = mn_exact_infer_scratch(conformed, labels, plan, options,
+		first, second, partial, 1);
 	free(first);
 	free(second);
 	free(partial);
@@ -949,4 +958,98 @@ int meshnet_cpu_segment(const unsigned char *conformed, float *result,
 	int status = meshnet_cpu_infer(conformed, result, &plan, options);
 	meshnet_cpu_destroy_plan(&plan);
 	return status;
+}
+
+struct bc_backend_session {
+	meshnet_cpu_plan plan;
+	int use_turbo;
+	int turbo_mode;
+	mt_block_fn block2, block1;
+	const char *turbo_kernel;
+	mt_scratch turbo_sc;
+	float *exact_first;
+	float *exact_second;
+	double *exact_partial;
+	int announced_exact_sme;
+};
+
+static int cpu_exact_alloc(bc_backend_session *s) {
+	if (s->exact_first) return 0;
+	s->exact_first = (float *)malloc(MN_NVOX * MN_CS * sizeof(*s->exact_first));
+	s->exact_second = (float *)malloc(MN_NVOX * MN_CS * sizeof(*s->exact_second));
+	s->exact_partial = (double *)malloc((size_t)MN_DIM * 2 * MN_CS * sizeof(*s->exact_partial));
+	if (!s->exact_first || !s->exact_second || !s->exact_partial) {
+		printfx("%s: out of memory (activation buffers need about %.1f GB)\n",
+			BC_MODEL_NAME, 2.0 * (double)MN_NVOX * MN_CS * sizeof(float) / 1e9);
+		free(s->exact_first); free(s->exact_second); free(s->exact_partial);
+		s->exact_first = s->exact_second = NULL;
+		s->exact_partial = NULL;
+		return 1;
+	}
+	return 0;
+}
+
+void meshnet_cpu_session_destroy(bc_backend_session *session) {
+	if (!session) return;
+	mt_scratch_free(&session->turbo_sc);
+	free(session->exact_first);
+	free(session->exact_second);
+	free(session->exact_partial);
+	meshnet_cpu_destroy_plan(&session->plan);
+	free(session);
+}
+
+bc_backend_session *meshnet_cpu_session_create(const float *weights,
+		const bc_inference_options *options) {
+	if (!weights) return NULL;
+	bc_backend_session *s = (bc_backend_session *)calloc(1, sizeof(*s));
+	if (!s) return NULL;
+	if (meshnet_cpu_prepare(&s->plan, weights)) {
+		free(s);
+		return NULL;
+	}
+	int force_exact = options && (options->no_turbo || options->roi_enabled ||
+		options->class_writer || options->tissue_planes || options->pve_mode);
+	if (!force_exact) {
+		s->turbo_mode = MT_MODE_INT8;
+		s->turbo_kernel = mt_select_ex(&s->block2, &s->block1, &s->turbo_mode);
+		if (s->turbo_kernel) {
+			if (mt_sme_available()) s->turbo_mode = MT_MODE_SME;
+			s->use_turbo = 1;
+			if (mt_scratch_alloc(&s->turbo_sc)) {
+				meshnet_cpu_session_destroy(s);
+				return NULL;
+			}
+			const int is_fp16 = s->turbo_mode != MT_MODE_INT8;
+			printfx("%s: CPU turbo (%s, %s)\n", BC_MODEL_NAME,
+				is_fp16 ? "fp16" : "int8",
+				s->turbo_mode == MT_MODE_SME ? "SME" : s->turbo_kernel);
+			return s;
+		}
+#ifndef __EMSCRIPTEN__
+		printfx("%s: this CPU lacks i8mm/DotProd/AVX2; turbo runs the exact engine\n", BC_MODEL_NAME);
+#endif
+	}
+	if (cpu_exact_alloc(s)) {
+		meshnet_cpu_session_destroy(s);
+		return NULL;
+	}
+	return s;
+}
+
+int meshnet_cpu_session_segment(bc_backend_session *session,
+		const unsigned char *conformed, float *result,
+		const bc_inference_options *options) {
+	if (!session || !conformed || !result) return 1;
+	int need_exact = options && (options->no_turbo || options->roi_enabled ||
+		options->class_writer || options->tissue_planes || options->pve_mode);
+	if (session->use_turbo && !need_exact) {
+		return mt_infer_scratch(conformed, result, &session->plan,
+			session->block2, session->block1, session->turbo_mode, &session->turbo_sc);
+	}
+	if (cpu_exact_alloc(session)) return 1;
+	int announce = !session->announced_exact_sme;
+	session->announced_exact_sme = 1;
+	return mn_exact_infer_scratch(conformed, result, &session->plan, options,
+		session->exact_first, session->exact_second, session->exact_partial, announce);
 }

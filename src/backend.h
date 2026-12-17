@@ -51,7 +51,12 @@ typedef struct {
 	/* --no-turbo: the CPU runs its exact engine, GPUs their fp16 path.
 	   Appended for the same ABI reason. */
 	int no_turbo;
+	/* Session-creation hint: non-zero when the session will produce --pve
+	   tissue planes rather than label maps. Appended for the same ABI reason. */
+	int pve_mode;
 } bc_inference_options;
+
+typedef struct bc_backend_session bc_backend_session;
 
 typedef struct bc_backend {
 	const char *name;
@@ -78,6 +83,24 @@ typedef struct bc_backend {
 	 */
 	int (*adapter_count)(void);
 	int (*adapter_name)(int index, char *description, size_t capacity);
+	/*
+	 * Optional persistent session lifecycle for multi-scan batch execution.
+	 * Keeping these inside bc_backend preserves the single-symbol Windows DLL
+	 * boundary (cuda_exports.def). Backends leaving them NULL fall back
+	 * transparently to per-scan segment().
+	 *
+	 * session_create initializes device context, compiled kernels/pipelines,
+	 * packed/uploaded weights, tuning, and reusable workspaces for the fixed
+	 * session options (adapter, no_turbo, force_tuning, pve_mode, roi/export).
+	 * session_segment runs one conformed 256^3 volume without leaking state
+	 * across scans. session_destroy releases all device and host resources.
+	 */
+	bc_backend_session *(*session_create)(const float *weights,
+	                                      const bc_inference_options *options);
+	int (*session_segment)(bc_backend_session *session,
+	                       const unsigned char *conformed, float *result,
+	                       const bc_inference_options *options);
+	void (*session_destroy)(bc_backend_session *session);
 } bc_backend;
 
 #ifdef __cplusplus

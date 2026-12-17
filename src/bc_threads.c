@@ -127,6 +127,9 @@ static struct {
 /* 0 uninitialised, 1 pool usable, -1 run everything on the calling thread. */
 static int pool_state;
 static long pool_requested;
+/* Guards pool ownership across concurrent application threads (prefetch, GPU,
+   writeback) and protects lazy initialization / count configuration. */
+static pthread_mutex_t pool_caller_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /*
  * Claim the next chunk. Returns 0 once the region is exhausted, which is what
@@ -319,7 +322,16 @@ static int start_pool(void) {
 void bc_parallel_for(int low, int high, int grain,
 		bc_parallel_fn fn, void *context) {
 	if (high < low) return;
+	/* Non-blocking pool claim: if another pipeline thread is already running a
+	   parallel region on the workers, run inline on this thread instead of
+	   blocking (which would stall the GPU thread behind long host work) or
+	   oversubscribing the CPU. */
+	if (pthread_mutex_trylock(&pool_caller_mutex) != 0) {
+		fn(context, low, high);
+		return;
+	}
 	if (!start_pool()) {
+		pthread_mutex_unlock(&pool_caller_mutex);
 		fn(context, low, high);
 		return;
 	}
@@ -353,9 +365,11 @@ void bc_parallel_for(int low, int high, int grain,
 	pthread_mutex_lock(&pool.mutex);
 	while (pool.running > 0) pthread_cond_wait(&pool.done, &pool.mutex);
 	pthread_mutex_unlock(&pool.mutex);
+	pthread_mutex_unlock(&pool_caller_mutex);
 }
 
 void bc_threads_set_count(long count) {
+	pthread_mutex_lock(&pool_caller_mutex);
 	/*
 	 * Stored raw; resolve_count() owns the clamp. A call after the pool has been
 	 * sized cannot take effect, and would otherwise be a silent no-op no test
@@ -363,16 +377,21 @@ void bc_threads_set_count(long count) {
 	 * says so instead.
 	 */
 	if (pool_state != 0) {
+		int kept = pool.count;
+		pthread_mutex_unlock(&pool_caller_mutex);
 		fprintf(stderr, "brainchop-core: warning: thread count set after the pool "
-			"was sized; keeping %d\n", pool.count);
+			"was sized; keeping %d\n", kept);
 		return;
 	}
 	if (count > 0) pool_requested = count;
+	pthread_mutex_unlock(&pool_caller_mutex);
 }
 
 int bc_threads_count(void) {
-	if (!start_pool()) return 1;
-	return pool.count;
+	pthread_mutex_lock(&pool_caller_mutex);
+	int count = start_pool() ? pool.count : 1;
+	pthread_mutex_unlock(&pool_caller_mutex);
+	return count;
 }
 
 #endif

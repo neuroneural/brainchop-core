@@ -2,9 +2,11 @@
 #import <Metal/Metal.h>
 
 #include "backend.h"
+#include "bc_threads.h"
 #include "cat_lite.h"
 #include "model_specs.h"
 #include <math.h>
+#include <new>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -81,9 +83,53 @@ static double quantile_u8(const int64_t *cum, size_t n, double q, int upper) {
 }
 #endif
 
-static __fp16 *normalize_input(const unsigned char *src) {
+typedef struct {
+	const unsigned char *src;
+	__fp16 *out;
+	float lo, den;
+} bc_metal_norm_args;
+
+static void metal_normalize_range(void *context, int lo_idx, int hi_idx) {
+	const bc_metal_norm_args *a = (const bc_metal_norm_args *)context;
+	const unsigned char *src = a->src;
+	__fp16 *out = a->out;
+	float lo = a->lo, den = a->den;
+	for (int i = lo_idx; i <= hi_idx; i++) {
+		float v = ((float)src[i] - lo) / den;
+#if BC_MODEL_NORM_CLAMP
+		if (!(v > 0)) v = 0;
+		if (v > 1) v = 1;
+#endif
+		out[i] = (__fp16)v;
+	}
+}
+
+#define BC_METAL_HIST_CHUNKS 16
+
+typedef struct {
+	const unsigned char *src;
+	int64_t bins[BC_METAL_HIST_CHUNKS][256];
+} bc_metal_hist_args;
+
+static void metal_hist_chunk(void *context, int lo, int hi) {
+	bc_metal_hist_args *a = (bc_metal_hist_args *)context;
+	const unsigned char *src = a->src;
+	for (int ch = lo; ch <= hi; ch++) {
+		size_t i0 = (size_t)ch * BC_NVOX / BC_METAL_HIST_CHUNKS;
+		size_t i1 = (size_t)(ch + 1) * BC_NVOX / BC_METAL_HIST_CHUNKS;
+		int64_t *h = a->bins[ch];
+		memset(h, 0, 256 * sizeof(*h));
+		for (size_t i = i0; i < i1; i++) h[src[i]]++;
+	}
+}
+
+static void normalize_input_into(const unsigned char *src, __fp16 *out) {
+	bc_metal_hist_args hargs;
+	hargs.src = src;
+	bc_parallel_for(0, BC_METAL_HIST_CHUNKS - 1, 1, metal_hist_chunk, &hargs);
 	int64_t hist[256]={0},cum[256],run=0;
-	for(size_t i=0;i<BC_NVOX;i++)hist[src[i]]++;
+	for(int ch=0;ch<BC_METAL_HIST_CHUNKS;ch++)
+		for(int b=0;b<256;b++) hist[b]+=hargs.bins[ch][b];
 	for(int i=0;i<256;i++){run+=hist[i];cum[i]=run;}
 	float lo=(float)quantile_u8(cum,BC_NVOX,BC_MODEL_NORM_Q_LOW,0);
 	float hi=(float)quantile_u8(cum,BC_NVOX,BC_MODEL_NORM_Q_HIGH,1);
@@ -98,17 +144,8 @@ static __fp16 *normalize_input(const unsigned char *src) {
 	}
 	float den=hi-lo+BC_MODEL_NORM_DENOM_EPS;
 	if(!(den>0))den=1;
-	__fp16 *out=(__fp16 *)malloc(BC_NVOX*sizeof(*out));
-	if(!out)return NULL;
-	for(size_t i=0;i<BC_NVOX;i++) {
-		float v=((float)src[i]-lo)/den;
-#if BC_MODEL_NORM_CLAMP
-		if(!(v>0))v=0;
-		if(v>1)v=1;
-#endif
-		out[i]=(__fp16)v;
-	}
-	return out;
+	bc_metal_norm_args args = { src, out, lo, den };
+	bc_parallel_for(0, (int)BC_NVOX - 1, 0, metal_normalize_range, &args);
 }
 
 /*
@@ -339,9 +376,9 @@ static int pve_layout_invalid(void) {
 	return bad;
 }
 
-/* Returns 0 on success; `prepare` adds the blur and support gate. */
-static int encode_pve_head(id<MTLDevice> metal, id<MTLComputeCommandEncoder> encoder,
-		id<MTLBuffer> arena, int prepare) {
+/* Compile the three PVE head pipelines once per session. */
+static int compile_pve_pipelines(id<MTLDevice> metal,
+		__strong id<MTLComputePipelineState> *pipelines) {
 	NSError *error=nil;
 	MTLCompileOptions *options=[MTLCompileOptions new];
 	options.fastMathEnabled=NO;
@@ -352,7 +389,6 @@ static int encode_pve_head(id<MTLDevice> metal, id<MTLComputeCommandEncoder> enc
 			error.localizedDescription.UTF8String);
 		return 1;
 	}
-	id<MTLComputePipelineState> pipelines[3];
 	const char *names[3]={"bc_pve_priors","bc_pve_blur","bc_pve_support"};
 	for(int k=0;k<3;k++) {
 		id<MTLFunction> function=[library newFunctionWithName:[NSString stringWithUTF8String:names[k]]];
@@ -363,6 +399,13 @@ static int encode_pve_head(id<MTLDevice> metal, id<MTLComputeCommandEncoder> enc
 			return 1;
 		}
 	}
+	return 0;
+}
+
+/* Returns 0 on success; `prepare` adds the blur and support gate. */
+static void encode_pve_head_cached(id<MTLComputeCommandEncoder> encoder,
+		__strong id<MTLComputePipelineState> const *pipelines,
+		id<MTLBuffer> arena, int prepare) {
 	const NSUInteger plane=BC_NVOX*sizeof(float), a=0, b=4*plane;
 	const bc_metal_weight *classifier=&BC_M(_weights)[3*BC_MODEL_NHIDDEN];
 	const MTLSize group=MTLSizeMake(256,1,1);
@@ -372,7 +415,7 @@ static int encode_pve_head(id<MTLDevice> metal, id<MTLComputeCommandEncoder> enc
 	[encoder setBuffer:arena offset:classifier[1].offset atIndex:2];
 	[encoder setBuffer:arena offset:a atIndex:3];
 	[encoder dispatchThreadgroups:MTLSizeMake(BC_NVOX/256,1,1) threadsPerThreadgroup:group];
-	if(!prepare)return 0;
+	if(!prepare)return;
 	/* A -> B -> A -> B along x, y, z; support then writes B * A[3] into A. */
 	[encoder setComputePipelineState:pipelines[1]];
 	for(uint32_t axis=0;axis<3;axis++) {
@@ -387,22 +430,39 @@ static int encode_pve_head(id<MTLDevice> metal, id<MTLComputeCommandEncoder> enc
 	[encoder setBuffer:arena offset:b atIndex:0];
 	[encoder setBuffer:arena offset:a atIndex:1];
 	[encoder dispatchThreadgroups:MTLSizeMake(BC_NVOX/256,3,1) threadsPerThreadgroup:group];
-	return 0;
 }
 #endif
 
-static int run_generated(id<MTLDevice> metal,
-		const unsigned char *conformed, float *result, const float *weights,
-		const char *source_text, const char *const *kernel_names,
+struct bc_metal_generated_session {
+	id<MTLDevice> metal;
+	id<MTLCommandQueue> queue;
+	NSArray<id<MTLComputePipelineState>> *pipelines;
+#if BC_HAS_PVE
+	id<MTLComputePipelineState> pve_pipelines[3];
+#endif
+	id<MTLBuffer> buffers[3];
+	const bc_metal_arg *args;
+	const bc_metal_dispatch *dispatches;
+	size_t dispatch_count;
+	size_t output_bytes;
+	int pve_mode;
+};
+
+static bc_metal_generated_session *metal_generated_session_create(id<MTLDevice> metal,
+		const float *weights, const char *source_text, const char *const *kernel_names,
 		size_t kernel_count, const bc_metal_arg *args,
 		const bc_metal_dispatch *dispatches, size_t dispatch_count,
 		size_t arena_bytes, size_t input_bytes, size_t output_bytes,
-		bc_metal_weight_packer pack_weights, float *tissue_planes,
-		int *priors_prepared) {
-	(void)priors_prepared; /* only read by --pve builds */
+		bc_metal_weight_packer pack_weights, int pve_mode) {
 	NSTimeInterval start=[NSDate timeIntervalSinceReferenceDate];
-	__fp16 *input=normalize_input(conformed);
-	if(!input)return 1;
+	bc_metal_generated_session *s=new (std::nothrow) bc_metal_generated_session{};
+	if(!s)return NULL;
+	s->metal=metal;
+	s->args=args;
+	s->dispatches=dispatches;
+	s->dispatch_count=dispatch_count;
+	s->output_bytes=output_bytes;
+	s->pve_mode=pve_mode?1:0;
 
 	NSError *error=nil;
 	MTLCompileOptions *options=[MTLCompileOptions new];
@@ -413,8 +473,8 @@ static int run_generated(id<MTLDevice> metal,
 	if(!library) {
 		fprintf(stderr,"brainchop-core: Metal shader compilation failed: %s\n",
 			error.localizedDescription.UTF8String);
-		free(input);
-		return 1;
+		delete s;
+		return NULL;
 	}
 
 	NSMutableArray<id<MTLComputePipelineState>> *pipelines=
@@ -427,53 +487,75 @@ static int run_generated(id<MTLDevice> metal,
 		if(!pipeline) {
 			fprintf(stderr,"brainchop-core: Metal pipeline %s failed: %s\n",
 				kernel_names[i],error.localizedDescription.UTF8String);
-			free(input);
-			return 1;
+			delete s;
+			return NULL;
 		}
 		[pipelines addObject:pipeline];
 	}
+	s->pipelines=pipelines;
+#if BC_HAS_PVE
+	if(s->pve_mode && compile_pve_pipelines(metal, s->pve_pipelines)) {
+		delete s;
+		return NULL;
+	}
+#endif
 	NSTimeInterval compiled=[NSDate timeIntervalSinceReferenceDate];
 
-	id<MTLBuffer> buffers[3]={
-		[metal newBufferWithLength:(NSUInteger)arena_bytes
-			options:MTLResourceStorageModeShared],
-		[metal newBufferWithBytes:input length:(NSUInteger)input_bytes
-			options:MTLResourceStorageModeShared],
-		/* --pve stops before the classifier and never writes labels. */
-		tissue_planes?nil:[metal newBufferWithLength:(NSUInteger)output_bytes
-			options:MTLResourceStorageModeShared]
-	};
-	free(input);
-	if(!buffers[0]||!buffers[1]||(!buffers[2]&&!tissue_planes)) {
+	s->buffers[0]=[metal newBufferWithLength:(NSUInteger)arena_bytes
+		options:MTLResourceStorageModeShared];
+	s->buffers[1]=[metal newBufferWithLength:(NSUInteger)input_bytes
+		options:MTLResourceStorageModeShared];
+	/* --pve stops before the classifier and never writes labels. */
+	s->buffers[2]=s->pve_mode?nil:[metal newBufferWithLength:(NSUInteger)output_bytes
+		options:MTLResourceStorageModeShared];
+	s->queue=[metal newCommandQueue];
+	if(!s->buffers[0]||!s->buffers[1]||(!s->buffers[2]&&!s->pve_mode)||!s->queue) {
 		fprintf(stderr,"brainchop-core: unable to allocate Metal working memory\n");
-		return 1;
+		delete s;
+		return NULL;
 	}
-	pack_weights(buffers[0].contents,weights);
+	pack_weights(s->buffers[0].contents,weights);
+	if(getenv("BRAINCHOPC_METAL_PROFILE")) {
+		NSTimeInterval ready=[NSDate timeIntervalSinceReferenceDate];
+		fprintf(stderr,"brainchop-core: Metal init compile %.3fs, alloc %.3fs\n",
+			compiled-start,ready-compiled);
+	}
+	return s;
+}
 
-	id<MTLCommandQueue> queue=[metal newCommandQueue];
-	id<MTLCommandBuffer> command=[queue commandBuffer];
+static void metal_generated_session_destroy(bc_metal_generated_session *s) {
+	delete s;
+}
+
+static int metal_generated_session_run(bc_metal_generated_session *s,
+		const unsigned char *conformed, float *result,
+		float *tissue_planes, int *priors_prepared) {
+	(void)priors_prepared; /* only read by --pve builds */
+	if(!s||((tissue_planes!=NULL)!=(s->pve_mode!=0))) return 1;
+	NSTimeInterval start=[NSDate timeIntervalSinceReferenceDate];
+	normalize_input_into(conformed,(__fp16 *)s->buffers[1].contents);
+	NSTimeInterval prepped=[NSDate timeIntervalSinceReferenceDate];
+
+	id<MTLCommandBuffer> command=[s->queue commandBuffer];
 	id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoder];
-	for(size_t i=0;i<dispatch_count;i++) {
-		const bc_metal_dispatch *dispatch=&dispatches[i];
-		[encoder setComputePipelineState:pipelines[dispatch->kernel]];
+	for(size_t i=0;i<s->dispatch_count;i++) {
+		const bc_metal_dispatch *dispatch=&s->dispatches[i];
+		[encoder setComputePipelineState:s->pipelines[dispatch->kernel]];
 		for(unsigned int a=0;a<dispatch->arg_count;a++) {
-			const bc_metal_arg *arg=&args[dispatch->first_arg+a];
-			[encoder setBuffer:buffers[arg->buffer] offset:arg->offset atIndex:a];
+			const bc_metal_arg *arg=&s->args[dispatch->first_arg+a];
+			[encoder setBuffer:s->buffers[arg->buffer] offset:arg->offset atIndex:a];
 		}
 		[encoder dispatchThreadgroups:MTLSizeMake(dispatch->groups[0],
 			dispatch->groups[1],dispatch->groups[2])
 			threadsPerThreadgroup:MTLSizeMake(dispatch->threads[0],
 				dispatch->threads[1],dispatch->threads[2])];
-		if(i+1<dispatch_count)
+		if(i+1<s->dispatch_count)
 			[encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 	}
 #if BC_HAS_PVE
 	if(tissue_planes) {
 		[encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-		if(encode_pve_head(metal,encoder,buffers[0],priors_prepared!=NULL)) {
-			[encoder endEncoding];
-			return 1;
-		}
+		encode_pve_head_cached(encoder,s->pve_pipelines,s->buffers[0],priors_prepared!=NULL);
 	}
 #endif
 	[encoder endEncoding];
@@ -487,55 +569,117 @@ static int run_generated(id<MTLDevice> metal,
 	NSTimeInterval finished=[NSDate timeIntervalSinceReferenceDate];
 #if BC_HAS_PVE
 	if(tissue_planes) {
-		/* Planes A sit at arena offset 0 (encode_pve_head). */
-		memcpy(tissue_planes,buffers[0].contents,BC_NVOX*BC_PVE_PLANES*sizeof(float));
+		/* Planes A sit at arena offset 0 (encode_pve_head_cached). */
+		memcpy(tissue_planes,s->buffers[0].contents,BC_NVOX*BC_PVE_PLANES*sizeof(float));
 		if(priors_prepared)*priors_prepared=1;
 	} else
 #endif
-	memcpy(result,buffers[2].contents,output_bytes);
+	memcpy(result,s->buffers[2].contents,s->output_bytes);
 	if(getenv("BRAINCHOPC_METAL_PROFILE")) {
 		NSTimeInterval end=[NSDate timeIntervalSinceReferenceDate];
-		fprintf(stderr,"brainchop-core: Metal compile %.3fs, run %.3fs, read %.3fs\n",
-			compiled-start,finished-compiled,end-finished);
+		fprintf(stderr,"brainchop-core: Metal prep %.3fs, run %.3fs, read %.3fs\n",
+			prepped-start,finished-prepped,end-finished);
 	}
 	return 0;
 }
 
-static int metal_segment(const unsigned char *conformed, float *result,
-		const float *weights, const bc_inference_options *options) {
-	if(!conformed||!result||!weights)return 1;
-	if(options&&(options->roi_enabled||options->class_writer))return 2;
-	float *planes=options?options->tissue_planes:NULL;
+struct bc_backend_session {
+	int no_turbo;
+	bc_metal_turbo_session *turbo;
+	bc_metal_generated_session *generated;
+};
+
+static int metal_options_unsupported(const bc_inference_options *options) {
+	if(options&&(options->roi_enabled||options->class_writer))return 1;
+	int pve=options&&(options->tissue_planes||options->pve_mode);
+#if !BC_HAS_PVE
+	if(pve)return 1;
+#else
+	(void)pve;
+#endif
+	return 0;
+}
+
+static bc_backend_session *metal_session_create(const float *weights,
+		const bc_inference_options *options) {
+	if(!weights||metal_options_unsupported(options))return NULL;
+	int pve=options&&(options->tissue_planes||options->pve_mode);
 	int no_turbo=options&&options->no_turbo;
 	size_t dispatch_count=sizeof(BC_M(_dispatches))/sizeof(BC_M(_dispatches)[0]);
 #if BC_HAS_PVE
-	if(planes) {
-		if(no_turbo&&pve_layout_invalid())return 1;
+	if(pve) {
+		if(no_turbo&&pve_layout_invalid())return NULL;
 		dispatch_count=BC_M_UC(_CLASSIFIER_DISPATCH);
 	}
-#else
-	if(planes)return 2;
 #endif
 	@autoreleasepool {
 		@try {
 			id<MTLDevice> metal=MTLCreateSystemDefaultDevice();
-			if(!metal)return 1;
-			if(!no_turbo)
-				return run_turbo(metal,conformed,result,weights,planes,
-					planes?options->tissue_priors_prepared:NULL);
-			return run_generated(metal,conformed,result,weights,
-				BC_M(_source),BC_M(_kernel_names),
-				sizeof(BC_M(_kernel_names))/sizeof(BC_M(_kernel_names)[0]),
-				BC_M(_args),BC_M(_dispatches),dispatch_count,
-				BC_M_UC(_ARENA_BYTES),BC_M_UC(_INPUT_BYTES),
-				BC_M_UC(_OUTPUT_BYTES),pack_model_weights,planes,
-				planes?options->tissue_priors_prepared:NULL);
+			if(!metal)return NULL;
+			bc_backend_session *s=new (std::nothrow) bc_backend_session{};
+			if(!s)return NULL;
+			s->no_turbo=no_turbo;
+			if(!no_turbo) {
+				s->turbo=metal_turbo_session_create(metal,weights,pve);
+				if(!s->turbo) { delete s; return NULL; }
+			} else {
+				s->generated=metal_generated_session_create(metal,weights,
+					BC_M(_source),BC_M(_kernel_names),
+					sizeof(BC_M(_kernel_names))/sizeof(BC_M(_kernel_names)[0]),
+					BC_M(_args),BC_M(_dispatches),dispatch_count,
+					BC_M_UC(_ARENA_BYTES),BC_M_UC(_INPUT_BYTES),
+					BC_M_UC(_OUTPUT_BYTES),pack_model_weights,pve);
+				if(!s->generated) { delete s; return NULL; }
+			}
+			return s;
+		} @catch(NSException *exception) {
+			fprintf(stderr,"brainchop-core: Metal backend error: %s\n",
+				exception.reason.UTF8String);
+			return NULL;
+		}
+	}
+}
+
+static int metal_session_segment(bc_backend_session *session,
+		const unsigned char *conformed, float *result,
+		const bc_inference_options *options) {
+	if(!session||!conformed||!result)return 1;
+	if(metal_options_unsupported(options))return 2;
+	float *planes=options?options->tissue_planes:NULL;
+	int *priors_prepared=(planes&&options)?options->tissue_priors_prepared:NULL;
+	@autoreleasepool {
+		@try {
+			if(!session->no_turbo)
+				return metal_turbo_session_run(session->turbo,conformed,result,
+					planes,priors_prepared);
+			return metal_generated_session_run(session->generated,conformed,result,
+				planes,priors_prepared);
 		} @catch(NSException *exception) {
 			fprintf(stderr,"brainchop-core: Metal backend error: %s\n",
 				exception.reason.UTF8String);
 			return 1;
 		}
 	}
+}
+
+static void metal_session_destroy(bc_backend_session *session) {
+	if(!session)return;
+	@autoreleasepool {
+		metal_turbo_session_destroy(session->turbo);
+		metal_generated_session_destroy(session->generated);
+		delete session;
+	}
+}
+
+static int metal_segment(const unsigned char *conformed, float *result,
+		const float *weights, const bc_inference_options *options) {
+	if(!conformed||!result||!weights)return 1;
+	if(metal_options_unsupported(options))return 2;
+	bc_backend_session *session=metal_session_create(weights,options);
+	if(!session)return 1;
+	int status=metal_session_segment(session,conformed,result,options);
+	metal_session_destroy(session);
+	return status;
 }
 
 const bc_backend bc_metal_backend={
@@ -546,5 +690,8 @@ const bc_backend bc_metal_backend={
 	   discrete GPU, but Apple Silicon has exactly one device, which is the only
 	   configuration this backend is built for today. */
 	NULL,
-	NULL
+	NULL,
+	metal_session_create,
+	metal_session_segment,
+	metal_session_destroy
 };

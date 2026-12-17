@@ -79,12 +79,29 @@ Common to all four:
 ```text
 -h, --help
 -o, --output PATH
+--output-dir DIR
+--batch FILE|-
+--continue-on-error
 --ct
 --comply
 --export-classes
 -cpu N
 -backend auto|cpu|cuda|hip|opencl|metal
 ```
+
+**Persistent multi-scan batch mode (`--batch` / multiple inputs):**
+Passing `--batch <manifest.tsv>` (or `--batch -` for stdin) or multiple positional
+input paths with `--output-dir DIR` keeps the selected backend session (device
+context, compiled Metal/CUDA/HIP modules, uploaded weights, and GPU/CPU
+workspaces) alive across all scans in a single process. On GPU backends, a
+strictly bounded 3-stage pipeline overlaps next-scan read/conform (`i+1`) and
+previous-scan `bwlabel`/reslice/write (`i-1`) with GPU inference (`i`) at zero
+extra VRAM (`BRAINCHOPC_PIPELINE=0` disables overlap; CPU batches run
+sequentially by default). Manifest lines are tab-separated (`<input>\t<output>`,
+`<input>\t<output>\t<mask>` for `mindgrab`, or `<input>` with `--output-dir`);
+blank lines and `#` comments are ignored. Failures stop immediately by default
+and exit non-zero; pass `--continue-on-error` to keep processing remaining scans
+and still exit non-zero if any scan failed.
 
 `--help` lists only the backends the executable was actually built with, so the
 line above is the union rather than what any one binary prints. The two browser

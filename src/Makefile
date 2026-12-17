@@ -2060,6 +2060,22 @@ tsan-threads: | $(BC_TMP)
 			cat $(BC_TMP)/bc-tsan-race.log; exit 1; }
 	@echo "tsan-threads: disjoint writes clean, planted race caught"
 
+.PHONY: test-batch tsan-batch
+test-batch: models dispatcher
+	python3 ../test/test_batch_mode.py -v
+
+tsan-batch: build/model16chan18cls/payload.o | $(BC_TMP)
+	@mkdir -p $(BC_TMP)/bc-tsan-batch
+	@$(CC) -O1 -g -std=c11 -Wall -Wextra -fsanitize=thread -pthread -DBC_THREADS \
+		-DHAVE_ZLIB $(if $(filter 1,$(ZSTD)),-DHAVE_ZSTD $(BC_ZSTD_CFLAGS),) \
+		-DBC_MODEL_IS_MODEL16CHAN18CLS=1 -I. -Imodels/model16chan18cls \
+		../test/batch_pipeline_tsan.c cli.c preprocess.c backend.c backend_accel.c \
+		bc_threads.c cat_lite.c conform.c model_specs.c bwlabel.c nifti_io.c \
+		build/model16chan18cls/payload.o $(LDLIBS) \
+		-o $(BC_TMP)/bc-tsan-batch-bin$(EXEEXT)
+	@BC_NUM_THREADS=4 TSAN_OPTIONS="abort_on_error=0 halt_on_error=0 exitcode=66" \
+		$(BC_TMP)/bc-tsan-batch-bin$(EXEEXT) $(TEST_IN) $(TEST_2MM) $(BC_TMP)/bc-tsan-batch
+
 ubsan: clean
 	$(MAKE) CFLAGS="-O1 -g -std=c11 -Wall -Wextra -fsanitize=undefined -fno-sanitize-recover=all" \
 		LDFLAGS="-fsanitize=undefined" THREADS=0 METAL=0 CUDA=0 OPENCL=0 models

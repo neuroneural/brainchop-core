@@ -32,6 +32,10 @@
 
 enum { BC_TC_ROWS = 65536 };
 
+static inline size_t bc_tc_max_entries(void) {
+	return (size_t)(BC_MODEL_NHIDDEN + 1) * BC_TC_ROWS;
+}
+
 typedef struct {
 	uint32_t list_off, count; /* computed rows and their moment weights */
 	uint32_t pure_off, npure; /* rows copied from `rep` after the norm */
@@ -47,7 +51,7 @@ typedef struct {
 } bc_tc_plan;
 
 /* Safe to call twice: bc_tc_make frees on failure and callers free again. */
-static void bc_tc_free(bc_tc_plan *plan) {
+static inline void bc_tc_free(bc_tc_plan *plan) {
 	free(plan->list);
 	free(plan->weight);
 	plan->list = NULL;
@@ -81,35 +85,35 @@ static int bc_tc_count(const uint8_t *m) {
 }
 #endif
 
-/* Returns 0, or 1 when out of memory.
-   allow_cone=1 enables both exact pure-background copies (PURE) and the
-   approximate backward-cone lattice (CONE); allow_cone=0 uses exact PURE only
-   (0.000 Dice/voxel drift from full-volume moments). */
-static int bc_tc_make_ex(const unsigned char *conformed, const int *dilation,
-		bc_tc_plan *p, int allow_cone) {
+/* Fill caller-owned list_buf/weight_buf (capacity >= bc_tc_max_entries())
+   without allocating p->list or p->weight. Do not pass `p` to bc_tc_free(). */
+static inline int bc_tc_make_into(const unsigned char *conformed, const int *dilation,
+		bc_tc_plan *p, int allow_cone, uint32_t *list_buf, float *weight_buf) {
 	enum { L = BC_MODEL_NHIDDEN, N = BC_TC_ROWS };
 	(void)conformed; (void)dilation; (void)allow_cone;
 	memset(p, 0, sizeof *p);
-	/* Every layer lists N rows at most (a pure layer's computed and copied rows
-	   partition them), plus the classifier rows. */
-	size_t cap = (size_t)(L + 1) * N;
-	p->list = (uint32_t *)malloc(cap * sizeof *p->list);
-	p->weight = (float *)malloc(cap * sizeof *p->weight);
-	if (!p->list || !p->weight) { bc_tc_free(p); return 1; }
+	if (!list_buf || !weight_buf) return 1;
+	p->list = list_buf;
+	p->weight = weight_buf;
 #if BC_TURBO_CONE
 	int mode[L];
 	for (int l = 0; l < L; l++) mode[l] = BC_TC_FULL;
 	uint8_t *m = (uint8_t *)calloc((size_t)(3 * L + 4) * N, 1);
-	if (!m) { bc_tc_free(p); return 1; }
+	if (!m) { p->list = NULL; p->weight = NULL; return 1; }
 	uint8_t *head = m, *cls = m + N, *lat = m + 2 * N, *tmp = m + 3 * N;
 	uint8_t *pure = m + 4 * N, *cone = pure + (size_t)L * N, *comp = cone + (size_t)L * N;
 	const unsigned char bg = conformed[0];
 	int nhead = 0;
 	if (conformed[(size_t)N * 256 - 1] == bg) {
+		const uint64_t bg8 = (uint64_t)bg * UINT64_C(0x0101010101010101);
 		for (int r = 0; r < N; r++) {
 			const unsigned char *v = conformed + (size_t)r * 256;
 			int any = 0;
-			for (int x = 0; x < 256; x++) any |= v[x] != bg;
+			for (int x = 0; x < 256; x += 8) {
+				uint64_t word;
+				memcpy(&word, v + x, sizeof(word));
+				if (word != bg8) { any = 1; break; }
+			}
 			head[r] = (uint8_t)any;
 			nhead += any;
 		}
@@ -218,6 +222,29 @@ static int bc_tc_make_ex(const unsigned char *conformed, const int *dilation,
 	}
 	free(m);
 #endif
+	return 0;
+}
+
+/* Returns 0, or 1 when out of memory.
+   allow_cone=1 enables both exact pure-background copies (PURE) and the
+   approximate backward-cone lattice (CONE); allow_cone=0 uses exact PURE only
+   (0.000 Dice/voxel drift from full-volume moments). */
+static inline int bc_tc_make_ex(const unsigned char *conformed, const int *dilation,
+		bc_tc_plan *p, int allow_cone) {
+	size_t cap = bc_tc_max_entries();
+	uint32_t *list_buf = (uint32_t *)malloc(cap * sizeof *list_buf);
+	float *weight_buf = (float *)malloc(cap * sizeof *weight_buf);
+	if (!list_buf || !weight_buf) {
+		free(list_buf);
+		free(weight_buf);
+		memset(p, 0, sizeof *p);
+		return 1;
+	}
+	if (bc_tc_make_into(conformed, dilation, p, allow_cone, list_buf, weight_buf)) {
+		free(list_buf);
+		free(weight_buf);
+		return 1;
+	}
 	return 0;
 }
 

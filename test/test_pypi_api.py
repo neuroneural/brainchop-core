@@ -112,6 +112,21 @@ class BrainchopApiTests(unittest.TestCase):
 
         def fake_run(cmd, capture_output=True, text=True):
             captured_cmds.append(list(cmd))
+            if "--batch" in cmd:
+                manifest = Path(cmd[cmd.index("--batch") + 1]).read_text(encoding="utf-8")
+                for line in manifest.strip().splitlines():
+                    cols = line.split("\t")
+                    out_p = cols[1]
+                    Path(out_p).write_bytes(label_nii)
+                    if len(cols) >= 3:
+                        Path(cols[2]).write_bytes(make_tiny_nifti((4, 5, 6), datatype=2, fill=1))
+                    if "--export-classes" in cmd:
+                        base = out_p[:-4]
+                        for c in range(2):
+                            Path(f"{base}_c{c}.nii").write_bytes(
+                                make_tiny_nifti((4, 5, 6), datatype=16, fill=c + 1)
+                            )
+                return subprocess.CompletedProcess(cmd, 0, "", "")
             out_idx = cmd.index("-o") + 1
             Path(cmd[out_idx]).write_bytes(label_nii)
             if "--mask" in cmd:
@@ -154,10 +169,23 @@ class BrainchopApiTests(unittest.TestCase):
             self.assertNotIn("--save-conform", captured_cmds[-1])
             self.assertIsInstance(res3, Volume)
 
-            # Batch input returns list
+            # Batch input invokes native --batch ONCE and returns list
+            before_batch = len(captured_cmds)
             batch_res = segment([self.in_gz, self.in_nii], "mindmap")
             self.assertIsInstance(batch_res, list)
             self.assertEqual(len(batch_res), 2)
+            self.assertEqual(len(captured_cmds) - before_batch, 1)
+            self.assertIn("--batch", captured_cmds[-1])
+
+            # MindGrab batch with mask=True invokes --batch once and returns (vol, mask) pairs
+            before_mg_batch = len(captured_cmds)
+            mg_batch = segment([self.in_gz, self.in_nii], "mindgrab", mask=True)
+            self.assertEqual(len(mg_batch), 2)
+            self.assertEqual(len(captured_cmds) - before_mg_batch, 1)
+            self.assertIn("--batch", captured_cmds[-1])
+            for stripped_v, mask_v in mg_batch:
+                self.assertIsInstance(stripped_v, Volume)
+                self.assertIsInstance(mask_v, Volume)
 
             # MindGrab with mask + return_raw + export_classes
             (stripped, mask_vol), raw = segment(

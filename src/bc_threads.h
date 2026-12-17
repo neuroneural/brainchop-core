@@ -31,18 +31,14 @@
  * 1. NO NESTING. bc_parallel_for must not be called from inside fn. The pool
  *    would deadlock waiting for itself.
  *
- * 2. ONE CALLER. Only one thread may be inside bc_parallel_for at a time, and
- *    bc_threads_set_count must be called before any of them. The pool has one
- *    set of job state -- fn, context, bounds, generation, running -- and the
- *    mutex protects individual updates to it, NOT a region as a whole. A second
- *    application thread entering while a region is live would overwrite that
- *    state, mixing callbacks or hanging the completion wait. Lazy init and
- *    bc_threads_set_count are unsynchronized for the same reason.
- *
- *    Every caller today is the main thread, and no path introduces a second:
- *    the CLI is single-threaded, and the wasm modules and the Windows CUDA DLL
- *    compile the serial fallback below. Note why serializing whole
- *    regions was rejected rather than merely skipped.
+ * 2. CONCURRENT CALLERS. When the batched pipeline overlaps host prefetch,
+ *    inference, and writeback threads, multiple application threads may call
+ *    bc_parallel_for concurrently. The pool serializes ownership with a
+ *    non-blocking try-lock: the first thread uses the worker pool while any
+ *    concurrent caller executes its range directly on its own thread, avoiding
+ *    both data races and oversubscription (and never stalling the GPU thread
+ *    behind a long host parallel region). bc_threads_set_count must still be
+ *    called before the first parallel region.
  *
  * 3. NO FORK once the pool exists. A forked child inherits pool.spawned counting
  *    workers that did not survive the fork, so its next bc_parallel_for waits

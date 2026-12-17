@@ -23,5 +23,8 @@ const bc_backend bc_cpu_backend = {
 	   backend is absent from the listing. Spelled out rather than left to the
 	   partial-initializer rule, which -Wextra warns about. */
 	NULL,
-	NULL
+	NULL,
+	meshnet_cpu_session_create,
+	meshnet_cpu_session_segment,
+	meshnet_cpu_session_destroy
 };

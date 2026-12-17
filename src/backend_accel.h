@@ -49,7 +49,10 @@ int bc_accel_tune_store(const char *key, const int *values, int count);
 
 /* Host-side preparation shared by CUDA and OpenCL. Returned buffers are owned. */
 float *bc_accel_normalize_input(const unsigned char *source);
+/* In-place buffer-reusing variants for persistent batch sessions. */
+int bc_accel_normalize_into(const unsigned char *source, float *normalized);
 float *bc_accel_copy_weights(const float *weights);
+void bc_accel_narrow_into(const float *normalized, uint16_t *narrow);
 
 /*
  * Narrow a normalized fp32 input volume to fp16, in place of the identical

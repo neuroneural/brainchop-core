@@ -76,6 +76,12 @@ def validate_options(args, model_name):
         raise ValueError("--threads must be nonnegative (0 selects automatically).")
     if args.threads is not None and args.native_backend not in (None, "auto", "cpu"):
         raise ValueError("--threads forces CPU execution; omit --backend or select cpu.")
+    output_dir = getattr(args, "output_dir", None)
+    if output_dir is not None:
+        if not Path(output_dir).is_dir():
+            raise ValueError(f"--output-dir does not exist or is not a directory: {output_dir}")
+        if len(args.input) == 1 and args.output != "output.nii.gz":
+            raise ValueError("--output and --output-dir cannot be combined.")
     for path in args.input:
         if not Path(path).is_file():
             raise ValueError(f"input does not exist: {path}")
@@ -106,6 +112,34 @@ def command(args, model_name, executable, input_path, output_path):
     return cmd
 
 
+def batch_command(args, model_name, executable, manifest="-"):
+    """Build native executable argv for persistent multi-scan --batch mode."""
+    cmd = [executable, "--batch", manifest]
+    if model_name != "mindgrab" and args.save_conform:
+        cmd.append("--save-conform")
+    for name in ("ct", "comply", "export_classes", "pve", "no_turbo"):
+        if getattr(args, name):
+            cmd.append("--" + name.replace("_", "-"))
+    if getattr(args, "continue_on_error", False):
+        cmd.append("--continue-on-error")
+    if args.crop is not None:
+        cmd.extend(["--crop", str(args.crop)])
+    if args.mask is not None and model_name != "mindgrab":
+        # Forward invalid --mask so the native CLI emits its standard rejection.
+        cmd.extend(["--mask", args.mask])
+    if args.border:
+        cmd.extend(["--border", str(args.border)])
+    if args.threads is not None:
+        cmd.extend(["-cpu", str(args.threads)])
+    elif args.native_backend is not None:
+        cmd.extend(["-backend", args.native_backend])
+    return cmd
+
+
+def _manifest_safe(path):
+    return "\t" not in path and "\n" not in path and "\r" not in path
+
+
 def export_legacy_filenames(output_path, model_name):
     """The Python CLI always exports uncompressed <base>_cN.nii raw maps."""
     if not output_path.endswith(".nii.gz"):
@@ -122,9 +156,46 @@ def export_legacy_filenames(output_path, model_name):
 def run(args, model_name, output_path_for):
     validate_options(args, model_name)
     executable = find_executable(model_name)
-    for index, input_path in enumerate(args.input):
-        output_path = output_path_for(args, model_name, index, input_path)
-        print(f"brainchop :: [{index + 1}/{len(args.input)}] {input_path}", flush=True)
+    pairs = [
+        (input_path, output_path_for(args, model_name, index, input_path))
+        for index, input_path in enumerate(args.input)
+    ]
+    can_batch = len(pairs) > 1 and all(
+        _manifest_safe(os.path.abspath(inp)) and _manifest_safe(out)
+        for inp, out in pairs
+    ) and (args.mask is None or _manifest_safe(args.mask))
+
+    if can_batch:
+        lines = []
+        for input_path, output_path in pairs:
+            abs_in = os.path.abspath(input_path)
+            if args.mask is not None and model_name == "mindgrab":
+                lines.append(f"{abs_in}\t{output_path}\t{args.mask}\n")
+            else:
+                lines.append(f"{abs_in}\t{output_path}\n")
+        manifest_text = "".join(lines)
+        try:
+            subprocess.run(
+                batch_command(args, model_name, executable, "-"),
+                input=manifest_text,
+                text=True,
+                check=True,
+            )
+        except KeyboardInterrupt:
+            raise SystemExit(130) from None
+        except subprocess.CalledProcessError as exc:
+            # Native stderr is inherited, and a failure never triggers a different model.
+            raise SystemExit(exc.returncode if exc.returncode > 0 else 128 - exc.returncode)
+        kind = "partial-volume maps for " if args.pve else ""
+        for _, output_path in pairs:
+            if args.export_classes:
+                export_legacy_filenames(output_path, model_name)
+            print(f"brainchop :: Saved {kind}{output_path}", flush=True)
+        print("brainchop :: Done!", flush=True)
+        return
+
+    for index, (input_path, output_path) in enumerate(pairs):
+        print(f"brainchop :: [{index + 1}/{len(pairs)}] {input_path}", flush=True)
         try:
             subprocess.run(command(args, model_name, executable, input_path, output_path),
                            check=True)

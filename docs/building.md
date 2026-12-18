@@ -773,7 +773,7 @@ into any given module.
   inference, connected components, reslice, write -- to stderr. On a GPU run most
   of the wall clock is these stages rather than the GPU, so this is where to look
   when a run is slower than the GPU time suggests. It does not account for all of
-  the wall clock; three windows are deliberately unmarked.
+  the wall clock; two windows are deliberately unmarked.
 - An automatically chosen GPU that fails during inference falls back to CPU.
 - An explicitly selected unavailable or failing GPU reports an error rather
   than silently changing backends.

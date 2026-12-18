@@ -167,8 +167,7 @@ static void accel_hist_chunk(void *context, int lo, int hi) {
 	}
 }
 
-int bc_accel_normalize_into(const unsigned char *source, float *normalized) {
-	if (!source || !normalized) return 1;
+void bc_accel_normalization_range(const unsigned char *source, float *offset, float *scale) {
 	accel_hist_args hargs;
 	hargs.source = source;
 	bc_parallel_for(0, ACCEL_HIST_CHUNKS - 1, 1, accel_hist_chunk, &hargs);
@@ -193,8 +192,14 @@ int bc_accel_normalize_into(const unsigned char *source, float *normalized) {
 	}
 	float denominator = high - low + BC_MODEL_NORM_DENOM_EPS;
 	if (!(denominator > 0.0f)) denominator = 1.0f;
-	accel_normalize_args args = { .source = source, .normalized = normalized,
-		.low = low, .denominator = denominator };
+	*offset = low;
+	*scale = denominator;
+}
+
+int bc_accel_normalize_into(const unsigned char *source, float *normalized) {
+	if (!source || !normalized) return 1;
+	accel_normalize_args args = { .source = source, .normalized = normalized };
+	bc_accel_normalization_range(source, &args.low, &args.denominator);
 	bc_parallel_for(0, (int)ACCEL_NVOX - 1, 0, accel_normalize_range, &args);
 	return 0;
 }

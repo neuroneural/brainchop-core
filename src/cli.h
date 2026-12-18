@@ -7,7 +7,6 @@
 #include <string.h>
 
 typedef struct {
-	const char *input;
 	const char *output;
 	const char *mask_output;
 	const char *backend;
@@ -47,11 +46,11 @@ typedef struct {
 	int no_turbo;
 	/* Multi-scan batch mode: --batch PATH (or "-" for stdin), --output-dir DIR,
 	   multiple positional inputs, and --continue-on-error. */
+	int batch;
 	const char *batch_manifest;
 	const char *output_dir;
 	const char **inputs;
 	int input_count;
-	int output_explicit;
 	int mask_explicit;
 	int continue_on_error;
 } bc_cli_options;
@@ -80,10 +79,7 @@ typedef struct {
 /* Usage text for this build, listing only the options it can honour. */
 void bc_cli_help(FILE *stream, const char *program);
 
-/* Returns 0 to run, 1 after a successful informational action, or 2 on error. */
+/* Returns 0 to run, 1 for help/version/listing, 2 on error. Free inputs on every return. */
 int bc_cli_parse(int argc, char **argv, bc_cli_options *options);
-
-/* Release any heap memory allocated inside options by bc_cli_parse. */
-void bc_cli_free(bc_cli_options *options);
 
 #endif

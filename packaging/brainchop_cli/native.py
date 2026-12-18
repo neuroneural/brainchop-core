@@ -99,54 +99,47 @@ def _batched(args):
     return len(args.input) > 1 or getattr(args, "output_dir", None) is not None
 
 
-def command(args, model_name, executable, input_path, output_path, mask_path=None):
-    """Build native executable argv; input space is the default for all models."""
-    cmd = [executable, "-o", output_path]
-    if model_name != "mindgrab" and args.save_conform:
-        cmd.append("--save-conform")
-    for name in ("ct", "comply", "export_classes", "pve", "no_turbo"):
-        if getattr(args, name):
-            cmd.append("--" + name.replace("_", "-"))
-    if args.crop is not None:
-        cmd.extend(["--crop", str(args.crop)])
-    if args.mask is not None:
-        cmd.extend(["--mask", mask_path or args.mask])
-    if args.border:
-        cmd.extend(["--border", str(args.border)])
-    if args.threads is not None:
-        cmd.extend(["-cpu", str(args.threads)])
-    elif args.native_backend is not None:
-        cmd.extend(["-backend", args.native_backend])
-    # Absolute input paths also prevent leading '-' from becoming an option.
-    cmd.append(os.path.abspath(input_path))
+def flags(*, save_conform, ct, comply, export_classes, pve, no_turbo, crop, mask,
+          border, threads, backend, continue_on_error=False):
+    switches = (("--save-conform", save_conform), ("--ct", ct), ("--comply", comply),
+                ("--export-classes", export_classes), ("--pve", pve), ("--no-turbo", no_turbo),
+                ("--continue-on-error", continue_on_error))
+    cmd = [flag for flag, enabled in switches if enabled]
+    if crop is not None:
+        cmd.extend(["--crop", str(crop)])
+    if mask is not None:
+        cmd.extend(["--mask", str(mask)])
+    if border:
+        cmd.extend(["--border", str(border)])
+    if threads is not None:
+        cmd.extend(["-cpu", str(threads)])
+    elif backend is not None:
+        cmd.extend(["-backend", backend])
     return cmd
+
+
+def _cli_flags(args, model_name, mask, batch=False):
+    return flags(
+        save_conform=model_name != "mindgrab" and args.save_conform, ct=args.ct,
+        comply=args.comply, export_classes=args.export_classes, pve=args.pve,
+        no_turbo=args.no_turbo, crop=args.crop, border=args.border, threads=args.threads,
+        backend=args.native_backend, mask=mask,
+        continue_on_error=batch and getattr(args, "continue_on_error", False),
+    )
+
+
+def command(args, model_name, executable, input_path, output_path, mask_path=None):
+    options = _cli_flags(args, model_name, mask_path or args.mask)
+    return [executable, "-o", output_path, *options, os.path.abspath(input_path)]
 
 
 def batch_command(args, model_name, executable, manifest="-"):
-    """Build native executable argv for persistent multi-scan --batch mode."""
-    cmd = [executable, "--batch", manifest]
-    if model_name != "mindgrab" and args.save_conform:
-        cmd.append("--save-conform")
-    for name in ("ct", "comply", "export_classes", "pve", "no_turbo"):
-        if getattr(args, name):
-            cmd.append("--" + name.replace("_", "-"))
-    if getattr(args, "continue_on_error", False):
-        cmd.append("--continue-on-error")
-    if args.crop is not None:
-        cmd.extend(["--crop", str(args.crop)])
-    if args.mask is not None and model_name != "mindgrab":
-        # Forward invalid --mask so the native CLI emits its standard rejection.
-        cmd.extend(["--mask", args.mask])
-    if args.border:
-        cmd.extend(["--border", str(args.border)])
-    if args.threads is not None:
-        cmd.extend(["-cpu", str(args.threads)])
-    elif args.native_backend is not None:
-        cmd.extend(["-backend", args.native_backend])
-    return cmd
+    # MindGrab masks travel in the manifest. Forward invalid masks for native rejection.
+    mask = None if model_name == "mindgrab" else args.mask
+    return [executable, "--batch", manifest, *_cli_flags(args, model_name, mask, batch=True)]
 
 
-def _manifest_safe(path):
+def manifest_safe(path):
     return "\t" not in path and "\n" not in path and "\r" not in path
 
 
@@ -185,10 +178,11 @@ def run(args, model_name, output_path_for):
             raise ValueError("an output or mask path would overwrite an input or another output.")
     # Per-file runs for --export-classes convert each success even when a later scan fails.
     can_batch = len(pairs) > 1 and not args.export_classes and all(
-        _manifest_safe(os.path.abspath(inp)) and _manifest_safe(out)
+        manifest_safe(os.path.abspath(inp)) and manifest_safe(out)
         for inp, out in pairs
-    ) and (args.mask is None or all(map(_manifest_safe, masks)))
+    ) and (args.mask is None or all(map(manifest_safe, masks)))
 
+    kind = "partial-volume maps for " if args.pve else ""
     if can_batch:
         lines = []
         for (input_path, output_path), mask_path in zip(pairs, masks):
@@ -211,10 +205,7 @@ def run(args, model_name, output_path_for):
         except subprocess.CalledProcessError as exc:
             # Native stderr is inherited, and a failure never triggers a different model.
             raise SystemExit(exc.returncode if exc.returncode > 0 else 128 - exc.returncode)
-        kind = "partial-volume maps for " if args.pve else ""
         for _, output_path in pairs:
-            if args.export_classes:
-                export_legacy_filenames(output_path, model_name)
             print(f"brainchop :: Saved {kind}{output_path}", flush=True)
         print("brainchop :: Done!", flush=True)
         return
@@ -238,7 +229,6 @@ def run(args, model_name, output_path_for):
                 continue
             # Native stderr is inherited, and a failure never triggers a different model.
             raise SystemExit(code if code > 0 else 128 - code)
-        kind = "partial-volume maps for " if args.pve else ""
         print(f"brainchop :: Saved {kind}{output_path}", flush=True)
     if failed:
         raise SystemExit(1)

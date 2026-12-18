@@ -276,6 +276,15 @@ class NativeBatchTests(unittest.TestCase):
         self.assertFalse(pff_1.is_file())
         self.assertFalse(pff_2.is_file())
 
+        # A failed write must cancel the scan already in inference.
+        bad_out = self.root / "missing" / "out.nii.gz"
+        r = self._run([mm_fast, "--batch", "-"],
+                      stdin_text=f"{vols['2mm']}\t{bad_out}\n{vols['2mm']}\t{pff_2}\n",
+                      env_extra={"BRAINCHOPC_PIPELINE": "1"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("unable to write", r.stderr)
+        self.assertFalse(pff_2.exists())
+
         # --continue-on-error (pipelined): processes scan 0 and scan 2 despite scan 1 missing/constant
         coe_0 = self.root / "coe_0.nii.gz"
         coe_1 = self.root / "coe_1.nii.gz"

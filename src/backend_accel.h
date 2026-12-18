@@ -47,7 +47,9 @@ const bc_accel_model_spec *bc_accel_spec(void);
 int bc_accel_tune_load(const char *key, int *values, int count);
 int bc_accel_tune_store(const char *key, const int *values, int count);
 
-/* Host-side preparation shared by CUDA and OpenCL. Returned buffers are owned. */
+/* Shared input transform (value - offset) / scale. */
+void bc_accel_normalization_range(const unsigned char *source, float *offset, float *scale);
+/* Returned buffers are owned by the caller. */
 float *bc_accel_normalize_input(const unsigned char *source);
 /* In-place buffer-reusing variants for persistent batch sessions. */
 int bc_accel_normalize_into(const unsigned char *source, float *normalized);

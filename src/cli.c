@@ -297,10 +297,12 @@ int bc_cli_parse(int argc, char **argv, bc_cli_options *options) {
 	const char *slash = strrchr(program, '/');
 	if (slash) program = slash + 1;
 	int stop_opts = 0;
-	options->inputs = calloc((size_t)argc, sizeof(*options->inputs));
-	if (!options->inputs && argc) {
-		fprintf(stderr, "brainchop: out of memory\n");
-		return 2;
+	if (argc > 1) {
+		options->inputs = calloc((size_t)(argc - 1), sizeof(*options->inputs));
+		if (!options->inputs) {
+			fprintf(stderr, "brainchop: out of memory\n");
+			return 2;
+		}
 	}
 
 	for (int index = 1; index < argc; index++) {

@@ -56,6 +56,7 @@ import {
 import {
   conformVolumeData,
   INFERENCE_CONFORM_FHIGH,
+  detectRawHuCt,
   hounsfieldToCormackInPlace,
 } from '../src/webgpu/conform-volume.js'
 import {
@@ -111,9 +112,9 @@ function flatToNested4x4(m) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. parseModelBin parity against model.safetensors for ALL 4 models
+// 1. parseModelBin parity against model.safetensors for ALL 5 models
 // ---------------------------------------------------------------------------
-test('parseModelBin matches model.safetensors tensor names, shapes, and values for all 4 models', () => {
+test('parseModelBin matches model.safetensors tensor names, shapes, and values for all 5 models', () => {
   const models = [
     {
       canonical: 'mindgrab',
@@ -133,6 +134,10 @@ test('parseModelBin matches model.safetensors tensor names, shapes, and values f
       canonical: 'mindmap',
       srcDir: 'mindmap',
       remoteSt: 'public/models/model24chan18cls_gdice_prio/model.safetensors',
+    },
+    {
+      canonical: 'mindmap-omni',
+      srcDir: 'mindmap_omni',
     },
     {
       canonical: 'mindsnap',
@@ -579,7 +584,7 @@ test('conform (fHigh=0.98, CT Cormack, comply), bwlabels/EDT, and native label r
   assert.ok(fg > 100_000, `expected >100k foreground resliced voxels, got ${fg}`)
 })
 
-test('sha256Prefix8 matches node:crypto across edge lengths and all 4 model.bin payloads', async () => {
+test('sha256Prefix8 matches node:crypto across edge lengths and all 5 model.bin payloads', async () => {
   for (const len of [0, 1, 55, 56, 63, 64, 65, 119, 120, 128, 1024]) {
     const buf = new Uint8Array(len)
     for (let i = 0; i < len; i++) buf[i] = (i * 37 + 13) & 0xff
@@ -588,7 +593,7 @@ test('sha256Prefix8 matches node:crypto across edge lengths and all 4 model.bin 
     // Repeated call hits WeakMap cache with identical value
     assert.equal(await sha256Prefix8(buf), expected)
   }
-  for (const dir of ['mindgrab', 'mindmap', 'mindsnap', 'model16chan18cls']) {
+  for (const dir of ['mindgrab', 'mindmap', 'mindmap_omni', 'mindsnap', 'model16chan18cls']) {
     const raw = new Uint8Array(readFileSync(join(repoRoot, 'src', 'models', dir, 'model.bin')))
     const expected = createHash('sha256').update(raw).digest('hex').slice(0, 8)
     assert.equal(await sha256Prefix8(raw), expected, `model.bin SHA-256 prefix mismatch for ${dir}`)
@@ -892,7 +897,7 @@ test('Stage 2: fused constant/all-NaN guard, reusable bwlabels scratch, persiste
 
     const mod = await import(`file://${distIndex}?v=${Date.now()}`)
     // mindmap-fast & 16chan18cls must be refused for segmentTissues (matching model_capabilities.json)
-    for (const m of ['mindmap-fast', '16chan18cls', 'mindgrab', 'mindsnap']) {
+    for (const m of ['mindmap-fast', '16chan18cls', 'mindgrab', 'mindmap-omni', 'mindsnap']) {
       await assert.rejects(
         () => mod.segmentTissues(new Uint8Array([1, 2, 3, 4]), { model: m }),
         (err) => err && err.code === 'unsupported-option',
@@ -1173,6 +1178,74 @@ test('streaming 2x2x2 trilinear label reslicing eliminates oblique Moire spikes 
   })
   assert.equal(resEmpty.hdrPatch.cal_max, 77)
   assert.ok(resEmpty.img.every((v) => v === 77), 'non-zero labelLut[0] must fill skipped background voxels')
+})
+
+// ---------------------------------------------------------------------------
+// 9. Deterministic raw-HU CT auto-Cormack detector (soft_iqr <= 160 HU)
+// ---------------------------------------------------------------------------
+test('detectRawHuCt triggers on raw-HU CT (incl. soft_iqr=148) and rejects Cormack, [0..255], and MRI', () => {
+  const makeCt = (softSpread) => {
+    const n = 4096
+    const v = new Float32Array(n)
+    for (let i = 0; i < n; i++) {
+      if (i < 2200) v[i] = -1000 + (i % 25) - 12        // air (~54%)
+      else if (i < 3700) {
+        // soft tissue + fat/CSF/parenchyma spanning [-softSpread/2, +softSpread/2] around +25 HU
+        const t = ((i - 2200) / 1499) - 0.5
+        v[i] = 25 + t * softSpread
+      } else if (i < 3850) v[i] = 200 + (i % 50)         // transition (<10% of fg)
+      else v[i] = 650 + (i % 700)                        // skull cortical bone (+650..+1350 HU)
+    }
+    return v
+  }
+
+  // 1. Standard raw-HU CT & wider clinical CT (soft_iqr ~ 148 HU, like SynthStrip cim_ct_0014)
+  const ctTight = makeCt(80)
+  const ctWide = makeCt(296) // uniform over 296 HU => IQR = 148 HU (<= 160)
+  assert.equal(detectRawHuCt(ctTight), true, 'must detect standard raw-HU CT')
+  assert.equal(detectRawHuCt(ctWide), true, 'must detect clinical raw-HU CT with soft_iqr=148 HU')
+
+  // 2. Already-Cormack CT must never double-trigger
+  const ctCormack = new Float32Array(ctTight)
+  hounsfieldToCormackInPlace(ctCormack)
+  assert.equal(detectRawHuCt(ctCormack), false, 'already-Cormack CT must not double-trigger')
+
+  // 3. Pre-conformed [0..255] CT & magnitude MRI must never trigger
+  const u8Like = new Float32Array(4096)
+  for (let i = 0; i < 4096; i++) u8Like[i] = i < 2000 ? 0 : (i % 256)
+  assert.equal(detectRawHuCt(u8Like), false, 'pre-conformed [0..255] volume must not trigger')
+
+  // 4. Signed / z-scored MRI with negative noise must never trigger
+  const signedMri = new Float32Array(4096)
+  for (let i = 0; i < 4096; i++) signedMri[i] = ((i % 200) - 100) * 1.5
+  assert.equal(detectRawHuCt(signedMri), false, 'signed MRI must not trigger')
+
+  // 5. conformVolumeData({ autoCt: true }) must be bit-identical to explicit { ct: true } on raw-HU CT
+  //    and bit-identical to { ct: false } on MRI
+  const dims = [3, 16, 16, 16, 1, 1, 1, 1]
+  const affine = [2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1]
+  const autoRes = conformVolumeData({
+    img: ctWide, datatypeCode: NIFTI_DT.FLOAT32, dims, affine,
+    fHigh: INFERENCE_CONFORM_FHIGH, autoCt: true,
+  })
+  const explicitRes = conformVolumeData({
+    img: ctWide, datatypeCode: NIFTI_DT.FLOAT32, dims, affine,
+    fHigh: INFERENCE_CONFORM_FHIGH, ct: true,
+  })
+  assert.equal(autoRes.autoCtApplied, true)
+  assert.equal(explicitRes.autoCtApplied, false)
+  assert.deepEqual(autoRes.img, explicitRes.img, 'autoCt output must match explicit ct bit-for-bit on raw-HU CT')
+
+  const mriAuto = conformVolumeData({
+    img: u8Like, datatypeCode: NIFTI_DT.FLOAT32, dims, affine,
+    fHigh: INFERENCE_CONFORM_FHIGH, autoCt: true,
+  })
+  const mriPlain = conformVolumeData({
+    img: u8Like, datatypeCode: NIFTI_DT.FLOAT32, dims, affine,
+    fHigh: INFERENCE_CONFORM_FHIGH, ct: false,
+  })
+  assert.equal(mriAuto.autoCtApplied, false)
+  assert.deepEqual(mriAuto.img, mriPlain.img, 'autoCt must be a no-op on non-CT MRI')
 })
 
 test('WebGL2 context-loss log detection covers Linux/Mesa 0x0507 and WebGL 0x9242', () => {

@@ -9,6 +9,8 @@ typedef struct {
 	int z_low, z_high;
 } bc_crop_box;
 
+int brainchopc_is_raw_hu_ct(const nifti_image *image);
+
 int brainchopc_hounsfield_to_cormack(nifti_image *image);
 
 int brainchopc_crop_box(const unsigned char *volume, int nx, int ny, int nz,

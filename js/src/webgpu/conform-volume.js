@@ -25,6 +25,91 @@ const CONFORM_NVOX = CONFORM_DIM * CONFORM_DIM * CONFORM_DIM;
 export const DISPLAY_CONFORM_FHIGH = 0.999;
 export const INFERENCE_CONFORM_FHIGH = 0.98;
 
+function sortedPercentileF32(arr, start, count, q) {
+  const pos = q * (count - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.min(count - 1, Math.ceil(pos));
+  const frac = pos - lo;
+  const a = arr[start + lo];
+  const b = arr[start + hi];
+  return a + (b - a) * frac;
+}
+
+/**
+ * Deterministic raw Hounsfield-unit CT detector (soft-tissue IQR <= 160 HU),
+ * matching `brainchopc_is_raw_hu_ct()` in `src/preprocess.c`.
+ *
+ * Fires on calibrated raw-HU head CT (air near -1000, soft tissue in [-150, +160],
+ * dense bone tail >= +300) and rejects MRI, PET, already-Cormack CT, and
+ * pre-conformed [0..255] volumes.
+ *
+ * @param {Float32Array} vol
+ * @returns {boolean}
+ */
+export function detectRawHuCt(vol) {
+  const nvox = vol ? vol.length : 0;
+  if (nvox < 64) return false;
+  const stride = Math.max(1, (Math.floor(nvox / 262144) | 1));
+  const n = Math.ceil(nvox / stride);
+  if (n < 64) return false;
+
+  const s = new Float32Array(n);
+  for (let idx = 0, i = 0; i < nvox; i += stride, idx++) {
+    const v = vol[i];
+    if (!Number.isFinite(v)) return false;
+    s[idx] = v;
+  }
+  s.sort();
+
+  const p01 = sortedPercentileF32(s, 0, n, 0.01);
+  const p995 = sortedPercentileF32(s, 0, n, 0.995);
+  if (!(p01 >= -3500.0 && p01 <= -700.0 && p995 >= 300.0 && p995 <= 10000.0 && (p995 - p01) >= 800.0)) {
+    return false;
+  }
+
+  let negEnd = 0;
+  let negLe700 = 0;
+  let fgStart = n;
+  let softStart = n;
+  let softEnd = 0;
+  let midN = 0;
+  for (let i = 0; i < n; i++) {
+    const v = s[i];
+    if (v < -350.0) {
+      negEnd = i + 1;
+      if (v <= -700.0) negLe700++;
+    }
+    if (v > -250.0 && fgStart === n) fgStart = i;
+    if (v >= -150.0 && v <= 160.0) {
+      if (softStart === n) softStart = i;
+      softEnd = i + 1;
+    } else if (v > 160.0 && v < 300.0) {
+      midN++;
+    }
+  }
+
+  const minNeg = Math.max(4, Math.floor(0.01 * n));
+  if (negEnd < minNeg || sortedPercentileF32(s, 0, negEnd, 0.5) > -750.0 || negLe700 / negEnd < 0.65) {
+    return false;
+  }
+
+  const fgN = fgStart < n ? n - fgStart : 0;
+  const softN = softStart < softEnd ? softEnd - softStart : 0;
+  const minFg = Math.max(16, Math.floor(0.03 * n));
+  const minSoft = Math.max(16, Math.floor(0.02 * n));
+  if (fgN < minFg || softN < minSoft) return false;
+  if (softN < 0.50 * fgN || midN > 0.25 * fgN) return false;
+
+  const sq25 = sortedPercentileF32(s, softStart, softN, 0.25);
+  const sq75 = sortedPercentileF32(s, softStart, softN, 0.75);
+  const fgMed = sortedPercentileF32(s, fgStart, fgN, 0.5);
+  const softMed = sortedPercentileF32(s, softStart, softN, 0.5);
+  if (sq75 - sq25 > 160.0 || !(fgMed >= -85.0 && fgMed <= 120.0) || !(softMed >= -90.0 && softMed <= 115.0)) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * In-place CT Hounsfield-to-Cormack intensity transform, matching
  * `brainchopc_hounsfield_to_cormack()` in `src/preprocess.c`.
@@ -438,6 +523,7 @@ export function conformVolumeData({
   fHigh = DISPLAY_CONFORM_FHIGH,
   inferenceFHigh = null,
   ct = false,
+  autoCt = false,
   comply = false,
   rejectConstant = false,
 }) {
@@ -521,8 +607,10 @@ export function conformVolumeData({
     );
   }
 
-  if (ct) {
+  let autoCtApplied = false;
+  if (ct || (autoCt && detectRawHuCt(vol))) {
     hounsfieldToCormackInPlace(vol);
+    autoCtApplied = !ct;
   }
 
   // Optional `--comply` transform before standard conform (matches src/brainchopc.c:483):
@@ -835,6 +923,7 @@ export function conformVolumeData({
 
   const out = {
     img: outImg,
+    autoCtApplied,
     dims: [3, CONFORM_DIM, CONFORM_DIM, CONFORM_DIM, 1, 1, 1, 1],
     pixDims: [1, 1, 1, 1, 1, 0, 0, 0],
     affine: outAffine,

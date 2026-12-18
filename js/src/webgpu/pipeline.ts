@@ -674,6 +674,7 @@ export async function runWebGpuSegment(request: WebGpuSegmentRequest): Promise<W
       asFloat32: false,
       fHigh: INFERENCE_CONFORM_FHIGH,
       ct: Boolean(request.ct),
+      autoCt: !request.ct && canonical === 'mindmap-omni',
       comply: Boolean(request.comply),
       rejectConstant: true,
     })
@@ -684,6 +685,9 @@ export async function runWebGpuSegment(request: WebGpuSegmentRequest): Promise<W
       err instanceof Error ? err.message : String(err),
       log,
     )
+  }
+  if (conformed.autoCtApplied) {
+    record('brainchop-core: detected raw-HU CT input; applying Hounsfield-to-Cormack transform')
   }
   const conformedImg = conformed.img as Uint8Array
   reportProgress('conform', 0.25)

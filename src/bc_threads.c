@@ -127,8 +127,12 @@ static struct {
 /* 0 uninitialised, 1 pool usable, -1 run everything on the calling thread. */
 static int pool_state;
 static long pool_requested;
-/* Guards pool ownership across concurrent application threads (prefetch, GPU,
-   writeback) and protects lazy initialization / count configuration. */
+/* pool_init_mutex guards lazy initialization / count configuration so
+   bc_threads_count() can be called safely even from inside a bc_parallel_for()
+   worker (e.g. nifti_io.c -DPIGZ fork guard) without deadlocking on
+   pool_caller_mutex. pool_caller_mutex guards active region dispatch across
+   concurrent application threads (prefetch, GPU, writeback). */
+static pthread_mutex_t pool_init_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t pool_caller_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /*
@@ -330,7 +334,12 @@ void bc_parallel_for(int low, int high, int grain,
 		fn(context, low, high);
 		return;
 	}
-	if (!start_pool()) {
+	pthread_mutex_lock(&pool_init_mutex);
+	int usable = start_pool();
+	int ncount = pool.count;
+	int nspawned = pool.spawned;
+	pthread_mutex_unlock(&pool_init_mutex);
+	if (!usable) {
 		pthread_mutex_unlock(&pool_caller_mutex);
 		fn(context, low, high);
 		return;
@@ -345,7 +354,7 @@ void bc_parallel_for(int low, int high, int grain,
 	   INT_MAX, which an audit demonstrated under UBSan. See the field comment. */
 	int64_t span = (int64_t)high - low + 1;
 	int64_t chunk = grain;
-	if (chunk <= 0) chunk = (span + pool.count - 1) / pool.count;
+	if (chunk <= 0) chunk = (span + ncount - 1) / ncount;
 	if (chunk < 1) chunk = 1;
 
 	pthread_mutex_lock(&pool.mutex);
@@ -354,7 +363,7 @@ void bc_parallel_for(int low, int high, int grain,
 	pool.next = low;
 	pool.high = high;
 	pool.grain = chunk;
-	pool.running = pool.spawned;
+	pool.running = nspawned;
 	pool.generation++;
 	pthread_cond_broadcast(&pool.ready);
 	pthread_mutex_unlock(&pool.mutex);
@@ -369,7 +378,7 @@ void bc_parallel_for(int low, int high, int grain,
 }
 
 void bc_threads_set_count(long count) {
-	pthread_mutex_lock(&pool_caller_mutex);
+	pthread_mutex_lock(&pool_init_mutex);
 	/*
 	 * Stored raw; resolve_count() owns the clamp. A call after the pool has been
 	 * sized cannot take effect, and would otherwise be a silent no-op no test
@@ -378,19 +387,19 @@ void bc_threads_set_count(long count) {
 	 */
 	if (pool_state != 0) {
 		int kept = pool.count;
-		pthread_mutex_unlock(&pool_caller_mutex);
+		pthread_mutex_unlock(&pool_init_mutex);
 		fprintf(stderr, "brainchop-core: warning: thread count set after the pool "
 			"was sized; keeping %d\n", kept);
 		return;
 	}
 	if (count > 0) pool_requested = count;
-	pthread_mutex_unlock(&pool_caller_mutex);
+	pthread_mutex_unlock(&pool_init_mutex);
 }
 
 int bc_threads_count(void) {
-	pthread_mutex_lock(&pool_caller_mutex);
+	pthread_mutex_lock(&pool_init_mutex);
 	int count = start_pool() ? pool.count : 1;
-	pthread_mutex_unlock(&pool_caller_mutex);
+	pthread_mutex_unlock(&pool_init_mutex);
 	return count;
 }
 

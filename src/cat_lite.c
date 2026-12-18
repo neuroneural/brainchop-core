@@ -17,6 +17,7 @@
 
 #include "bc_threads.h"
 #include "bwlabel.h"
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -211,41 +212,150 @@ static void cl_weights(const cl_fit_data *fit, size_t i, double w[3]) {
 /* Positive comparisons preserve the reference's NaN-to-zero behavior here.
    Unlike fmaxf under GCC with -fno-finite-math-only, they do not call libm
    three times per voxel in each full-volume support scan. */
+#define CL_FIT_CHUNKS 64
+
+typedef struct {
+	const float *gm, *wm, *csf, *intensity;
+	size_t count;
+	int nchunks;
+	size_t chunk_counts[CL_FIT_CHUNKS];
+	size_t chunk_offsets[CL_FIT_CHUNKS];
+	cl_fit_data *fit;
+} cl_fit_make_ctx;
+
+static void cl_fit_count_chunk(void *context, int c0, int c1) {
+	cl_fit_make_ctx *c = (cl_fit_make_ctx *)context;
+	const float *gm = c->gm, *wm = c->wm, *csf = c->csf, *intensity = c->intensity;
+	for (int ch = c0; ch <= c1; ch++) {
+		size_t i0 = (size_t)ch * c->count / (size_t)c->nchunks;
+		size_t i1 = (size_t)(ch + 1) * c->count / (size_t)c->nchunks;
+		size_t cnt = 0;
+		for (size_t i = i0; i < i1; i++) {
+			double raw = (double)(gm[i] > 0 ? gm[i] : 0) +
+				(wm[i] > 0 ? wm[i] : 0) + (csf[i] > 0 ? csf[i] : 0);
+			if (raw >= CL_MIN_SUPPORT && isfinite(intensity[i])) cnt++;
+		}
+		c->chunk_counts[ch] = cnt;
+	}
+}
+
+static void cl_fit_fill_chunk(void *context, int c0, int c1) {
+	const cl_fit_make_ctx *c = (const cl_fit_make_ctx *)context;
+	const float *gm = c->gm, *wm = c->wm, *csf = c->csf, *intensity = c->intensity;
+	cl_fit_data *fit = c->fit;
+	for (int ch = c0; ch <= c1; ch++) {
+		size_t i0 = (size_t)ch * c->count / (size_t)c->nchunks;
+		size_t i1 = (size_t)(ch + 1) * c->count / (size_t)c->nchunks;
+		size_t k = c->chunk_offsets[ch];
+		for (size_t i = i0; i < i1; i++) {
+			double raw = (double)(gm[i] > 0 ? gm[i] : 0) +
+				(wm[i] > 0 ? wm[i] : 0) + (csf[i] > 0 ? csf[i] : 0);
+			if (!(raw >= CL_MIN_SUPPORT) || !isfinite(intensity[i])) continue;
+			fit->indices[k] = (uint32_t)i;
+			fit->values[k] = intensity[i];
+			if (fit->weights) cl_weights(fit, i, fit->weights + 3 * k);
+			k++;
+		}
+	}
+}
+
 static int cl_fit_make(cl_fit_data *fit, const float *gm, const float *wm,
 		const float *csf, const float *intensity, size_t count) {
 	*fit = (cl_fit_data){.gm=gm, .wm=wm, .csf=csf};
 	if (count > UINT32_MAX) return 1;
-	for (size_t i=0; i<count; i++) {
-		double raw = (double)(gm[i]>0?gm[i]:0) + (wm[i]>0?wm[i]:0) + (csf[i]>0?csf[i]:0);
-		if (raw >= CL_MIN_SUPPORT && isfinite(intensity[i])) fit->count++;
+	int nchunks = count >= 65536 ? CL_FIT_CHUNKS : 1;
+	cl_fit_make_ctx ctx;
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.gm = gm; ctx.wm = wm; ctx.csf = csf; ctx.intensity = intensity;
+	ctx.count = count; ctx.nchunks = nchunks; ctx.fit = fit;
+	if (count > 0)
+		bc_parallel_for(0, nchunks - 1, 1, cl_fit_count_chunk, &ctx);
+	size_t total = 0;
+	for (int ch = 0; ch < nchunks; ch++) {
+		ctx.chunk_offsets[ch] = total;
+		total += ctx.chunk_counts[ch];
 	}
+	fit->count = total;
 	size_t n = fit->count ? fit->count : 1;
 	fit->indices = malloc(n * sizeof(*fit->indices));
 	fit->values = malloc(n * sizeof(*fit->values));
 	if (n <= (192u * 1024u * 1024u) / 36u)
 		fit->weights = malloc(n * 3 * sizeof(*fit->weights));
 	if (!fit->indices || !fit->values) { cl_fit_free(fit); return 1; }
-	size_t k=0;
-	for (size_t i=0; i<count; i++) {
-		double raw = (double)(gm[i]>0?gm[i]:0) + (wm[i]>0?wm[i]:0) + (csf[i]>0?csf[i]:0);
-		if (!(raw >= CL_MIN_SUPPORT) || !isfinite(intensity[i])) continue;
-		fit->indices[k] = (uint32_t)i;
-		fit->values[k] = intensity[i];
-		if (fit->weights) cl_weights(fit, i, fit->weights + 3*k);
-		k++;
-	}
+	if (fit->count > 0)
+		bc_parallel_for(0, nchunks - 1, 1, cl_fit_fill_chunk, &ctx);
 	return 0;
+}
+
+#define CL_EST_CHUNKS 64
+
+typedef struct {
+	const cl_fit_data *fit;
+	int nchunks;
+	double mean[3];
+	double sums[CL_EST_CHUNKS][3];
+	double weights[CL_EST_CHUNKS][3];
+	double squares[CL_EST_CHUNKS][3];
+} cl_est_ctx;
+
+static void cl_estimate_means_chunk(void *context, int c0, int c1) {
+	cl_est_ctx *c = (cl_est_ctx *)context;
+	const cl_fit_data *fit = c->fit;
+	for (int ch = c0; ch <= c1; ch++) {
+		size_t k0 = (size_t)ch * fit->count / (size_t)c->nchunks;
+		size_t k1 = (size_t)(ch + 1) * fit->count / (size_t)c->nchunks;
+		double s0 = 0.0, s1 = 0.0, s2 = 0.0;
+		double w0 = 0.0, w1 = 0.0, w2 = 0.0;
+		for (size_t k = k0; k < k1; k++) {
+			double local[3];
+			const double *w = fit->weights ? fit->weights + 3 * k : local;
+			if (!fit->weights) cl_weights(fit, fit->indices[k], local);
+			double val = fit->values[k];
+			s0 += w[0] * val; w0 += w[0];
+			s1 += w[1] * val; w1 += w[1];
+			s2 += w[2] * val; w2 += w[2];
+		}
+		c->sums[ch][0] = s0; c->sums[ch][1] = s1; c->sums[ch][2] = s2;
+		c->weights[ch][0] = w0; c->weights[ch][1] = w1; c->weights[ch][2] = w2;
+	}
+}
+
+static void cl_estimate_vars_chunk(void *context, int c0, int c1) {
+	cl_est_ctx *c = (cl_est_ctx *)context;
+	const cl_fit_data *fit = c->fit;
+	const double m0 = c->mean[0], m1 = c->mean[1], m2 = c->mean[2];
+	for (int ch = c0; ch <= c1; ch++) {
+		size_t k0 = (size_t)ch * fit->count / (size_t)c->nchunks;
+		size_t k1 = (size_t)(ch + 1) * fit->count / (size_t)c->nchunks;
+		double q0 = 0.0, q1 = 0.0, q2 = 0.0;
+		for (size_t k = k0; k < k1; k++) {
+			double local[3];
+			const double *w = fit->weights ? fit->weights + 3 * k : local;
+			if (!fit->weights) cl_weights(fit, fit->indices[k], local);
+			double val = fit->values[k];
+			double d0 = val - m0, d1 = val - m1, d2 = val - m2;
+			q0 += w[0] * d0 * d0;
+			q1 += w[1] * d1 * d1;
+			q2 += w[2] * d2 * d2;
+		}
+		c->squares[ch][0] = q0; c->squares[ch][1] = q1; c->squares[ch][2] = q2;
+	}
 }
 
 static cl_stats cl_estimate(const cl_fit_data *fit, int means_only) {
 	cl_stats stats; memset(&stats, 0, sizeof(stats));
+	int nchunks = fit->count >= 4096 ? CL_EST_CHUNKS : 1;
+	cl_est_ctx ctx;
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.fit = fit;
+	ctx.nchunks = nchunks;
+	if (fit->count > 0)
+		bc_parallel_for(0, nchunks - 1, 1, cl_estimate_means_chunk, &ctx);
 	double sums[3] = {0}, weights[3] = {0};
-	for (size_t k=0; k<fit->count; k++) {
-		double local[3];
-		const double *w = fit->weights ? fit->weights+3*k : local;
-		if (!fit->weights) cl_weights(fit, fit->indices[k], local);
-		for (int t=0; t<3; t++) {
-			sums[t] += w[t] * fit->values[k]; weights[t] += w[t];
+	for (int ch = 0; ch < nchunks; ch++) {
+		for (int t = 0; t < 3; t++) {
+			sums[t] += ctx.sums[ch][t];
+			weights[t] += ctx.weights[ch][t];
 		}
 	}
 	for (int t=0; t<3; t++) {
@@ -256,15 +366,13 @@ static cl_stats cl_estimate(const cl_fit_data *fit, int means_only) {
 			stats.mean[1] + CL_MIN_SEPARATION < stats.mean[2])) { stats.refusal=2; return stats; }
 	stats.applied = 1;
 	if (means_only) return stats;
+	for (int t = 0; t < 3; t++) ctx.mean[t] = stats.mean[t];
+	if (fit->count > 0)
+		bc_parallel_for(0, nchunks - 1, 1, cl_estimate_vars_chunk, &ctx);
 	double squares[3] = {0};
-	for (size_t k=0; k<fit->count; k++) {
-		double local[3];
-		const double *w = fit->weights ? fit->weights+3*k : local;
-		if (!fit->weights) cl_weights(fit, fit->indices[k], local);
-		for (int t=0; t<3; t++) {
-			double d = fit->values[k] - stats.mean[t];
-			squares[t] += w[t] * d * d;
-		}
+	for (int ch = 0; ch < nchunks; ch++) {
+		for (int t = 0; t < 3; t++)
+			squares[t] += ctx.squares[ch][t];
 	}
 	for (int t=0; t<3; t++) {
 		double variance = squares[t] / weights[t];
@@ -278,6 +386,89 @@ static cl_stats cl_estimate(const cl_fit_data *fit, int means_only) {
  * trilinearly interpolated back. Nearest-cell lookup would step every block
  * and those steps become contours once the likelihoods are evaluated.
  */
+typedef struct {
+	const float *gm, *wm, *csf, *intensity;
+	const double *mean;
+	size_t nx, ny, nz, plane, gx, gy;
+	double *sums, *weights;
+} cl_bias_accum_ctx;
+
+static void cl_bias_accum_row(void *context, int r0, int r1) {
+	const cl_bias_accum_ctx *c = (const cl_bias_accum_ctx *)context;
+	const float *gm = c->gm, *wm = c->wm, *csf = c->csf, *intensity = c->intensity;
+	const double *mean = c->mean;
+	const size_t nx = c->nx, ny = c->ny, nz = c->nz, plane = c->plane;
+	const size_t gx = c->gx, gy = c->gy;
+	for (int r = r0; r <= r1; r++) {
+		size_t zb = (size_t)r / gy;
+		size_t yb = (size_t)r % gy;
+		size_t z_start = zb * CL_BIAS_BLOCK;
+		size_t z_end = z_start + CL_BIAS_BLOCK;
+		if (z_end > nz) z_end = nz;
+		size_t y_start = yb * CL_BIAS_BLOCK;
+		size_t y_end = y_start + CL_BIAS_BLOCK;
+		if (y_end > ny) y_end = ny;
+		double *row_sums = c->sums + ((zb * gy + yb) * gx);
+		double *row_weights = c->weights + ((zb * gy + yb) * gx);
+		for (size_t z = z_start; z < z_end; z++)
+			for (size_t y = y_start; y < y_end; y++)
+				for (size_t x = 0; x < nx; x++) {
+					size_t i = x + y * nx + z * plane;
+					double g = gm[i] > 0 ? gm[i] : 0, w = wm[i] > 0 ? wm[i] : 0;
+					double ch = csf[i] > 0 ? csf[i] : 0;
+					double raw = g + w + ch, support = raw < 1.0 ? raw : 1.0;
+					if (!(support >= CL_MIN_SUPPORT) || !isfinite(intensity[i])) continue;
+					double pg = g / raw, pw = w / raw, pc = ch / raw;
+					double expected = pc * mean[0] + pg * mean[1] + pw * mean[2];
+					double confidence = support * (pc * pc + pg * pg + pw * pw);
+					size_t xb = x / CL_BIAS_BLOCK;
+					row_sums[xb] += confidence * (intensity[i] - expected);
+					row_weights[xb] += confidence;
+				}
+	}
+}
+
+typedef struct {
+	const float *intensity, *values;
+	const int64_t *low, *high;
+	const double *frac;
+	cl_fit_data *fit;
+	size_t nx, plane, gx, gy, max_axis;
+	int nchunks;
+} cl_bias_apply_ctx;
+
+static void cl_bias_apply_chunk(void *context, int c0, int c1) {
+	const cl_bias_apply_ctx *b = (const cl_bias_apply_ctx *)context;
+	const float *intensity = b->intensity, *values = b->values;
+	const int64_t *low = b->low, *high = b->high;
+	const double *frac = b->frac;
+	cl_fit_data *fit = b->fit;
+	const size_t nx = b->nx, plane = b->plane, gx = b->gx, gy = b->gy, max_axis = b->max_axis;
+	for (int ch = c0; ch <= c1; ch++) {
+		size_t k0 = (size_t)ch * fit->count / (size_t)b->nchunks;
+		size_t k1 = (size_t)(ch + 1) * fit->count / (size_t)b->nchunks;
+		for (size_t k = k0; k < k1; k++) {
+			size_t i = fit->indices[k], z = i / plane, y = (i % plane) / nx, x = i % nx;
+			size_t zs = 2 * max_axis + z, ys = max_axis + y;
+			size_t r00 = ((size_t)low[zs] * gy + (size_t)low[ys]) * gx;
+			size_t r01 = ((size_t)low[zs] * gy + (size_t)high[ys]) * gx;
+			size_t r10 = ((size_t)high[zs] * gy + (size_t)low[ys]) * gx;
+			size_t r11 = ((size_t)high[zs] * gy + (size_t)high[ys]) * gx;
+			size_t x0 = (size_t)low[x], x1 = (size_t)high[x];
+			double tx = frac[x], ty = frac[ys], tz = frac[zs];
+			double a = values[r00 + x0] + (values[r00 + x1] - values[r00 + x0]) * tx;
+			double bv = values[r01 + x0] + (values[r01 + x1] - values[r01 + x0]) * tx;
+			double c = values[r10 + x0] + (values[r10 + x1] - values[r10 + x0]) * tx;
+			double d = values[r11 + x0] + (values[r11 + x1] - values[r11 + x0]) * tx;
+			double z0 = a + (bv - a) * ty, z1 = c + (d - c) * ty;
+			/* Keep the C reference's float32 bias boundary, then subtract in
+			   double once for both statistics and the likelihood evaluation. */
+			float bias = (float)(z0 + (z1 - z0) * tz);
+			fit->values[k] = (double)intensity[i] - bias;
+		}
+	}
+}
+
 static int cl_bias_values(const float *gm, const float *wm, const float *csf,
 		const float *intensity, const double mean[3], const size_t dim[3], cl_fit_data *fit) {
 	const size_t nx = dim[0], ny = dim[1], nz = dim[2], plane = nx * ny;
@@ -297,22 +488,13 @@ static int cl_bias_values(const float *gm, const float *wm, const float *csf,
 		return 1;
 	}
 
-	for (size_t z = 0; z < nz; z++)
-		for (size_t y = 0; y < ny; y++)
-			for (size_t x = 0; x < nx; x++) {
-				size_t i = x + y * nx + z * plane;
-				double g = gm[i] > 0 ? gm[i] : 0, w = wm[i] > 0 ? wm[i] : 0;
-				double c = csf[i] > 0 ? csf[i] : 0;
-				double raw = g + w + c, support = raw < 1.0 ? raw : 1.0;
-				if (!(support >= CL_MIN_SUPPORT) || !isfinite(intensity[i])) continue;
-				double pg = g / raw, pw = w / raw, pc = c / raw;
-				double expected = pc * mean[0] + pg * mean[1] + pw * mean[2];
-				double confidence = support * (pc * pc + pg * pg + pw * pw);
-				size_t cell = (z / CL_BIAS_BLOCK * gy + y / CL_BIAS_BLOCK) * gx +
-					x / CL_BIAS_BLOCK;
-				sums[cell] += confidence * (intensity[i] - expected);
-				weights[cell] += confidence;
-			}
+	cl_bias_accum_ctx actx = {
+		.gm = gm, .wm = wm, .csf = csf, .intensity = intensity, .mean = mean,
+		.nx = nx, .ny = ny, .nz = nz, .plane = plane, .gx = gx, .gy = gy,
+		.sums = sums, .weights = weights
+	};
+	if (gz * gy > 0 && gz * gy <= INT_MAX)
+		bc_parallel_for(0, (int)(gz * gy) - 1, 1, cl_bias_accum_row, &actx);
 	for (size_t i = 0; i < cells; i++)
 		if (weights[i] > 1.0) { values[i] = (float)(sums[i] / weights[i]); valid[i] = 1; }
 
@@ -363,24 +545,15 @@ static int cl_bias_values(const float *gm, const float *wm, const float *csf,
 			frac[slot] = g - (double)base;
 		}
 
-	for (size_t k=0; k<fit->count; k++) {
-		size_t i=fit->indices[k], z=i/plane, y=(i%plane)/nx, x=i%nx;
-		size_t zs=2*max_axis+z, ys=max_axis+y;
-		size_t r00=((size_t)low[zs]*gy+(size_t)low[ys])*gx;
-		size_t r01=((size_t)low[zs]*gy+(size_t)high[ys])*gx;
-		size_t r10=((size_t)high[zs]*gy+(size_t)low[ys])*gx;
-		size_t r11=((size_t)high[zs]*gy+(size_t)high[ys])*gx;
-		size_t x0=(size_t)low[x], x1=(size_t)high[x];
-		double tx=frac[x], ty=frac[ys], tz=frac[zs];
-		double a=values[r00+x0]+(values[r00+x1]-values[r00+x0])*tx;
-		double b=values[r01+x0]+(values[r01+x1]-values[r01+x0])*tx;
-		double c=values[r10+x0]+(values[r10+x1]-values[r10+x0])*tx;
-		double d=values[r11+x0]+(values[r11+x1]-values[r11+x0])*tx;
-		double z0=a+(b-a)*ty, z1=c+(d-c)*ty;
-		/* Keep the C reference's float32 bias boundary, then subtract in
-		   double once for both statistics and the likelihood evaluation. */
-		float bias=(float)(z0+(z1-z0)*tz);
-		fit->values[k]=(double)intensity[i]-bias;
+	if (fit->count > 0) {
+		int apply_chunks = fit->count >= 4096 ? 64 : 1;
+		cl_bias_apply_ctx bctx = {
+			.intensity = intensity, .values = values,
+			.low = low, .high = high, .frac = frac, .fit = fit,
+			.nx = nx, .plane = plane, .gx = gx, .gy = gy, .max_axis = max_axis,
+			.nchunks = apply_chunks
+		};
+		bc_parallel_for(0, apply_chunks - 1, 1, cl_bias_apply_chunk, &bctx);
 	}
 
 	free(sums); free(weights); free(values); free(next); free(valid);
@@ -553,48 +726,349 @@ int bc_cat_lite_priors(float *planes, const size_t dim[3]) {
 	return 0;
 }
 
-/* Queue spans partition the support, so retaining the winner needs neither
-   a full uint32 label map nor a second flood fill. Below-threshold priors are
+#define CL_MAX_SLABS 16
+
+typedef struct {
+	uint32_t *parent;
+	uint32_t *size;
+	uint32_t *first;
+	uint32_t count;
+	uint32_t cap;
+	int failed;
+} cl_dsu;
+
+static void cl_dsu_free(cl_dsu *d) {
+	free(d->parent);
+	free(d->size);
+	free(d->first);
+	memset(d, 0, sizeof(*d));
+}
+
+static int cl_dsu_reserve(cl_dsu *d, uint32_t need) {
+	if (need <= d->cap) return 0;
+	uint32_t ncap = d->cap ? d->cap * 2u : 4096u;
+	while (ncap < need) {
+		if (ncap > UINT32_MAX / 2u) { ncap = need; break; }
+		ncap *= 2u;
+	}
+	uint32_t *np = realloc(d->parent, (size_t)ncap * sizeof(*np));
+	if (!np) return 1;
+	d->parent = np;
+	uint32_t *ns = realloc(d->size, (size_t)ncap * sizeof(*ns));
+	if (!ns) return 1;
+	d->size = ns;
+	uint32_t *nf = realloc(d->first, (size_t)ncap * sizeof(*nf));
+	if (!nf) return 1;
+	d->first = nf;
+	if (d->cap == 0) {
+		d->parent[0] = 0;
+		d->size[0] = 0;
+		d->first[0] = UINT32_MAX;
+	}
+	d->cap = ncap;
+	return 0;
+}
+
+static inline uint32_t cl_dsu_find(uint32_t *parent, uint32_t x) {
+	uint32_t r = x;
+	while (parent[r] != r) r = parent[r];
+	while (parent[x] != r) {
+		uint32_t next = parent[x];
+		parent[x] = r;
+		x = next;
+	}
+	return r;
+}
+
+static inline uint32_t cl_dsu_union(uint32_t *parent, uint32_t *size,
+		uint32_t *first, uint32_t a, uint32_t b) {
+	a = cl_dsu_find(parent, a);
+	b = cl_dsu_find(parent, b);
+	if (a == b) return a;
+	if (a > b) { uint32_t t = a; a = b; b = t; }
+	parent[b] = a;
+	size[a] += size[b];
+	if (first[b] < first[a]) first[a] = first[b];
+	return a;
+}
+
+static int cl_choose_slabs(size_t nz) {
+#ifdef BC_THREADS
+	if (bc_threads_count() <= 1 || nz < 16) return 1;
+	int s = (int)(nz / 8);
+	if (s < 2) s = 2;
+	if (s > CL_MAX_SLABS) s = CL_MAX_SLABS;
+	return s;
+#else
+	(void)nz;
+	return 1;
+#endif
+}
+
+typedef struct {
+	const float *gm, *wm, *csf;
+	uint8_t *fg;
+	size_t xy;
+} cl_fg_extract_ctx;
+
+static void cl_fg_extract_rows(void *ctx, int z0, int z1) {
+	const cl_fg_extract_ctx *c = (const cl_fg_extract_ctx *)ctx;
+	size_t start = (size_t)z0 * c->xy;
+	size_t end = (size_t)(z1 + 1) * c->xy;
+	const float *gm = c->gm, *wm = c->wm, *csf = c->csf;
+	uint8_t *fg = c->fg;
+	for (size_t i = start; i < end; i++) {
+		double raw = (double)(gm[i] > 0 ? gm[i] : 0) +
+			(wm[i] > 0 ? wm[i] : 0) + (csf[i] > 0 ? csf[i] : 0);
+		fg[i] = (raw >= CL_MIN_SUPPORT) ? 1u : 0u;
+	}
+}
+
+typedef struct {
+	const uint8_t *fg;
+	uint32_t *map;
+	size_t nx, ny, nz, xy;
+	int nslabs;
+	int slab_z0[CL_MAX_SLABS];
+	int slab_z1[CL_MAX_SLABS];
+	cl_dsu dsu[CL_MAX_SLABS];
+} cl_retain_slab_ctx;
+
+static void cl_retain_slab_run(void *ctx, int s0, int s1) {
+	cl_retain_slab_ctx *c = (cl_retain_slab_ctx *)ctx;
+	const size_t nx = c->nx, ny = c->ny, xy = c->xy;
+	const uint8_t *fg = c->fg;
+	uint32_t *map = c->map;
+	for (int s = s0; s <= s1; s++) {
+		cl_dsu *d = &c->dsu[s];
+		const int z0 = c->slab_z0[s], z1 = c->slab_z1[s];
+		for (int z = z0; z <= z1; z++) {
+			const size_t z_off = (size_t)z * xy;
+			for (size_t y = 0; y < ny; y++) {
+				const size_t row_off = z_off + y * nx;
+				const uint8_t *row = fg + row_off;
+				uint32_t *mrow = map + row_off;
+				size_t x = 0;
+				while (x < nx) {
+					/* Explicit background zeroing: map is allocated via malloc for parallel first-touch. */
+					while (x < nx && !row[x]) {
+						mrow[x] = 0;
+						x++;
+					}
+					if (x >= nx) break;
+					size_t rx0 = x;
+					while (x < nx && row[x]) x++;
+					size_t rx1 = x;
+					uint32_t run_len = (uint32_t)(rx1 - rx0);
+					uint32_t root = 0;
+
+					if (y > 0) {
+						const uint32_t *pm = mrow - nx;
+						for (size_t k = rx0; k < rx1; k++) {
+							uint32_t l = pm[k];
+							if (l) root = root ? cl_dsu_union(d->parent, d->size, d->first, root, l) : cl_dsu_find(d->parent, l);
+						}
+					}
+					if (z > z0) {
+						const uint32_t *pm = mrow - xy;
+						for (size_t k = rx0; k < rx1; k++) {
+							uint32_t l = pm[k];
+							if (l) root = root ? cl_dsu_union(d->parent, d->size, d->first, root, l) : cl_dsu_find(d->parent, l);
+						}
+					}
+
+					uint32_t first_idx = (uint32_t)(row_off + rx0);
+					if (!root) {
+						if (d->count >= UINT32_MAX - 1u) { d->failed = 1; return; }
+						uint32_t id = ++d->count;
+						if (cl_dsu_reserve(d, id + 1u)) { d->failed = 1; return; }
+						d->parent[id] = id;
+						d->size[id] = run_len;
+						d->first[id] = first_idx;
+						root = id;
+					} else {
+						d->size[root] += run_len;
+						if (first_idx < d->first[root]) d->first[root] = first_idx;
+					}
+					for (size_t k = rx0; k < rx1; k++) mrow[k] = root;
+				}
+			}
+		}
+	}
+}
+
+typedef struct {
+	float *gm, *wm, *csf;
+	const uint32_t *map;
+	const uint8_t *keep;
+	size_t xy;
+	int slab_z0[CL_MAX_SLABS];
+	int slab_z1[CL_MAX_SLABS];
+	uint32_t slab_off[CL_MAX_SLABS];
+} cl_retain_apply_ctx;
+
+static void cl_retain_apply_slab(void *ctx, int s0, int s1) {
+	const cl_retain_apply_ctx *c = (const cl_retain_apply_ctx *)ctx;
+	float *gm = c->gm, *wm = c->wm, *csf = c->csf;
+	const uint32_t *map = c->map;
+	const uint8_t *keep = c->keep;
+	for (int s = s0; s <= s1; s++) {
+		size_t start = (size_t)c->slab_z0[s] * c->xy;
+		size_t end = (size_t)(c->slab_z1[s] + 1) * c->xy;
+		uint32_t off = c->slab_off[s];
+		for (size_t i = start; i < end; i++) {
+			uint32_t l = map[i];
+			if (l && !keep[off + l]) gm[i] = wm[i] = csf[i] = 0.0f;
+		}
+	}
+}
+
+/* Parallel z-slab scanline 6-connected union-find; retains the last component
+   on size ties (maximizing (gsize[r], gfirst[r])). Below-threshold priors are
    untouched: they still contribute to neighboring spatial priors. */
 static int cl_retain_support(float *gm, float *wm, float *csf, const size_t dim[3],
 		bc_cat_lite_report *report) {
-	size_t nx=dim[0], ny=dim[1], xy=nx*ny, n=xy*dim[2], supported=0;
-	if (n > UINT32_MAX) return 1;
-	unsigned char *mask=calloc(n,1);
-	if (!mask) return 1;
-	for (size_t i=0; i<n; i++) {
-		double raw=(double)(gm[i]>0?gm[i]:0)+(wm[i]>0?wm[i]:0)+(csf[i]>0?csf[i]:0);
-		if (raw>=CL_MIN_SUPPORT) {mask[i]=1; supported++;}
+	if (!dim || dim[0] < 1 || dim[1] < 1 || dim[2] < 1) return 1;
+	if (dim[0] > SIZE_MAX / dim[1] || dim[0] * dim[1] > SIZE_MAX / dim[2]) return 1;
+	const size_t nx = dim[0], ny = dim[1], nz = dim[2];
+	const size_t xy = nx * ny, n = xy * nz;
+	if (n > UINT32_MAX || n > SIZE_MAX / sizeof(uint32_t)) return 1;
+
+	uint8_t *fg = malloc(n);
+	uint32_t *map = malloc(n * sizeof(*map));
+	if (!fg || !map) { free(fg); free(map); return 1; }
+
+	cl_fg_extract_ctx fctx = { .gm = gm, .wm = wm, .csf = csf, .fg = fg, .xy = xy };
+	bc_parallel_for(0, (int)nz - 1, 8, cl_fg_extract_rows, &fctx);
+
+	int nslabs = cl_choose_slabs(nz);
+	cl_retain_slab_ctx sc;
+	memset(&sc, 0, sizeof(sc));
+	sc.fg = fg; sc.map = map;
+	sc.nx = nx; sc.ny = ny; sc.nz = nz; sc.xy = xy;
+	sc.nslabs = nslabs;
+	for (int s = 0; s < nslabs; s++) {
+		sc.slab_z0[s] = (int)((size_t)s * nz / (size_t)nslabs);
+		sc.slab_z1[s] = (int)((size_t)(s + 1) * nz / (size_t)nslabs) - 1;
 	}
-	uint32_t *queue=malloc((supported?supported:1)*sizeof(*queue));
-	if (!queue) {free(mask); return 1;}
-	size_t tail=0, best_start=0, best_end=0;
-	for (size_t seed=0; seed<n; seed++) {
-		if (mask[seed]!=1) continue;
-		size_t start=tail;
-		if (report) report->component_count++;
-		queue[tail++]=(uint32_t)seed; mask[seed]=2;
-		for (size_t head=start; head<tail; head++) {
-			size_t i=queue[head], x=i%nx, y=(i%xy)/nx;
-			size_t neighbors[6]; int count=0;
-			if (x) neighbors[count++]=i-1;
-			if (x+1<nx) neighbors[count++]=i+1;
-			if (y) neighbors[count++]=i-nx;
-			if (y+1<ny) neighbors[count++]=i+nx;
-			if (i>=xy) neighbors[count++]=i-xy;
-			if (i+xy<n) neighbors[count++]=i+xy;
-			for (int j=0; j<count; j++) {
-				size_t q=neighbors[j];
-				if (mask[q]==1) {mask[q]=2; queue[tail++]=(uint32_t)q;}
-			}
+	bc_parallel_for(0, nslabs - 1, 1, cl_retain_slab_run, &sc);
+
+	int failed = 0;
+	uint32_t slab_off[CL_MAX_SLABS];
+	size_t total_prov = 0;
+	for (int s = 0; s < nslabs; s++) {
+		if (sc.dsu[s].failed) failed = 1;
+		slab_off[s] = (uint32_t)total_prov;
+		total_prov += sc.dsu[s].count;
+	}
+	if (failed || total_prov > UINT32_MAX - 1u) {
+		for (int s = 0; s < nslabs; s++) cl_dsu_free(&sc.dsu[s]);
+		free(fg); free(map);
+		return 1;
+	}
+	if (total_prov == 0) {
+		for (int s = 0; s < nslabs; s++) cl_dsu_free(&sc.dsu[s]);
+		free(fg); free(map);
+		if (report) {
+			report->component_count = 0;
+			report->removed_voxels = 0;
 		}
-		/* Browser support cleanup retains the last component on size ties. */
-		if (tail-start>=best_end-best_start) {best_start=start; best_end=tail;}
+		return 0;
 	}
-	for (size_t k=0; k<tail; k++) if (k<best_start || k>=best_end)
-		gm[queue[k]]=wm[queue[k]]=csf[queue[k]]=0;
-	if (report) report->removed_voxels=(unsigned int)(tail-(best_end-best_start));
-	free(mask); free(queue); return 0;
+
+	uint32_t *gparent = malloc((total_prov + 1) * sizeof(*gparent));
+	uint32_t *gsize = malloc((total_prov + 1) * sizeof(*gsize));
+	uint32_t *gfirst = malloc((total_prov + 1) * sizeof(*gfirst));
+	uint8_t *keep = calloc(total_prov + 1, 1);
+	if (!gparent || !gsize || !gfirst || !keep) {
+		for (int s = 0; s < nslabs; s++) cl_dsu_free(&sc.dsu[s]);
+		free(gparent); free(gsize); free(gfirst); free(keep);
+		free(fg); free(map);
+		return 1;
+	}
+	gparent[0] = 0; gsize[0] = 0; gfirst[0] = UINT32_MAX;
+	for (int s = 0; s < nslabs; s++) {
+		uint32_t off = slab_off[s];
+		const cl_dsu *d = &sc.dsu[s];
+		for (uint32_t i = 1; i <= d->count; i++) {
+			gparent[off + i] = off + d->parent[i];
+			gsize[off + i] = d->size[i];
+			gfirst[off + i] = d->first[i];
+		}
+		cl_dsu_free(&sc.dsu[s]);
+	}
+	free(fg);
+	fg = NULL;
+
+	/* Merge touching foreground voxels across the nslabs - 1 z-seams. */
+	for (int s = 0; s + 1 < nslabs; s++) {
+		uint32_t off_a = slab_off[s], off_b = slab_off[s + 1];
+		const uint32_t *sl_a = map + (size_t)sc.slab_z1[s] * xy;
+		const uint32_t *sl_b = map + (size_t)sc.slab_z0[s + 1] * xy;
+		for (size_t i = 0; i < xy; i++) {
+			if (sl_a[i] && sl_b[i])
+				cl_dsu_union(gparent, gsize, gfirst, off_a + sl_a[i], off_b + sl_b[i]);
+		}
+	}
+
+	unsigned int comp_count = 0;
+	uint32_t best_root = 0, best_size = 0, best_first = 0;
+	size_t total_supported = 0;
+	for (uint32_t r = 1; r <= (uint32_t)total_prov; r++) {
+		if (gparent[r] != r) continue;
+		comp_count++;
+		total_supported += gsize[r];
+		if (gsize[r] > best_size || (gsize[r] == best_size && gfirst[r] > best_first)) {
+			best_size = gsize[r];
+			best_first = gfirst[r];
+			best_root = r;
+		}
+	}
+	for (uint32_t i = 1; i <= (uint32_t)total_prov; i++) {
+		if (cl_dsu_find(gparent, i) == best_root) keep[i] = 1;
+	}
+	if (report) {
+		report->component_count = comp_count;
+		report->removed_voxels = (unsigned int)(total_supported - best_size);
+	}
+
+	cl_retain_apply_ctx app;
+	app.gm = gm; app.wm = wm; app.csf = csf;
+	app.map = map; app.keep = keep; app.xy = xy;
+	for (int s = 0; s < nslabs; s++) {
+		app.slab_z0[s] = sc.slab_z0[s];
+		app.slab_z1[s] = sc.slab_z1[s];
+		app.slab_off[s] = slab_off[s];
+	}
+	bc_parallel_for(0, nslabs - 1, 1, cl_retain_apply_slab, &app);
+
+	free(gparent); free(gsize); free(gfirst); free(keep);
+	free(map);
+	return 0;
+}
+
+typedef struct {
+	float *out_gm, *out_wm, *out_csf;
+	float *gm, *wm, *csf;
+	size_t xy;
+} cl_buf_rows_ctx;
+
+static void cl_zero_out_rows(void *ctx, int z0, int z1) {
+	const cl_buf_rows_ctx *c = (const cl_buf_rows_ctx *)ctx;
+	size_t start = (size_t)z0 * c->xy;
+	size_t bytes = (size_t)(z1 - z0 + 1) * c->xy * sizeof(float);
+	memset(c->out_gm + start, 0, bytes);
+	memset(c->out_wm + start, 0, bytes);
+	memset(c->out_csf + start, 0, bytes);
+}
+
+static void cl_copy_back_rows(void *ctx, int z0, int z1) {
+	const cl_buf_rows_ctx *c = (const cl_buf_rows_ctx *)ctx;
+	size_t start = (size_t)z0 * c->xy;
+	size_t bytes = (size_t)(z1 - z0 + 1) * c->xy * sizeof(float);
+	memcpy(c->gm + start, c->out_gm + start, bytes);
+	memcpy(c->wm + start, c->out_wm + start, bytes);
+	memcpy(c->csf + start, c->out_csf + start, bytes);
 }
 
 static void cl_report(const cl_stats *stats, bc_cat_lite_report *report) {
@@ -630,17 +1104,19 @@ int bc_cat_lite_fit_report(float *planes, const float *intensity, const size_t d
 
 	/* The fit reads all three priors at neighbouring voxels, so it cannot write
 	   them in place; support doubles as the third output buffer. */
-	float *out_gm = calloc(count,sizeof(float)), *out_wm = support;
-	float *out_csf = (float *)calloc(count, sizeof(*out_csf));
+	float *out_gm = malloc(count * sizeof(float)), *out_wm = support;
+	float *out_csf = (float *)malloc(count * sizeof(*out_csf));
 	if (!out_csf || !out_gm) { free(out_csf); free(out_gm); cl_fit_free(&fit); return 1; }
-	memset(out_wm, 0, count * sizeof(*out_wm));
+	cl_buf_rows_ctx bctx = {
+		.out_gm = out_gm, .out_wm = out_wm, .out_csf = out_csf,
+		.gm = gm, .wm = wm, .csf = csf, .xy = dim[0] * dim[1]
+	};
+	bc_parallel_for(0, (int)dim[2] - 1, 8, cl_zero_out_rows, &bctx);
 	cl_fit_slab slab = { .gm = gm, .wm = wm, .csf = csf, .fit = &fit, .out_gm = out_gm, .out_wm = out_wm, .out_csf = out_csf,
 		.stats = &stats, .dim = dim };
 	bc_parallel_for(0, (int)fit.count - 1, 0, cl_fit_rows, &slab);
 
-	memcpy(gm, out_gm, count * sizeof(*gm));
-	memcpy(wm, out_wm, count * sizeof(*wm));
-	memcpy(csf, out_csf, count * sizeof(*csf));
+	bc_parallel_for(0, (int)dim[2] - 1, 8, cl_copy_back_rows, &bctx);
 	free(out_gm); free(out_csf); cl_fit_free(&fit);
 	return 0;
 }

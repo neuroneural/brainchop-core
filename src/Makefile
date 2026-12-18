@@ -797,7 +797,7 @@ LDFLAGS += -static -static-libgcc
 endif
 endif
 
-.PHONY: clean test test-cpu-turbo refresh-fixtures test-guards test-metal test-cuda test-opencl ubsan tsan-threads FORCE \
+.PHONY: clean test test-cpu-turbo refresh-fixtures test-guards test-metal test-cuda test-opencl ubsan tsan-threads tsan-pve FORCE \
 	metal-beam metal-regenerate metal-regenerate-mindgrab metal-regenerate-model16 metal-regenerate-mindsnap \
 	hip-artifacts-check hip-artifacts-build \
 	all \
@@ -2145,6 +2145,47 @@ tsan-threads: | $(BC_TMP)
 			cat $(BC_TMP)/bc-tsan-race.log; exit 1; }
 	@echo "tsan-threads: disjoint writes clean, planted race caught"
 
+tsan-pve: | $(BC_TMP)
+	@$(CC) -I. -DBC_PAYLOAD_PATH='"models/mindmap/model.bin"' \
+		-DBC_PAYLOAD_SYM=bc_model_payload -c payload.S -o $(BC_TMP)/bc-tsan-pve-payload.o || exit 1
+	@ld_objs=""; ld_defs=""; \
+	if [ "$(LIBDEFLATE)" = "1" ]; then \
+		mkdir -p $(BC_TMP)/bc-tsan-pve-ld; \
+		for src in $(BC_LIBDEFLATE_SRCS); do \
+			obj="$(BC_TMP)/bc-tsan-pve-ld/$$(printf '%s' "$$src" | tr '/.' '__').o"; \
+			$(CC) -O1 -g -std=c11 -DNDEBUG -Wall -Wno-unused-parameter \
+				-fsanitize=thread -pthread -I$(BC_LIBDEFLATE_DIR) $(BC_LIBDEFLATE_EXTRA_FLAGS) \
+				-c "$(BC_LIBDEFLATE_DIR)/$$src" -o "$$obj" || exit 1; \
+			ld_objs="$$ld_objs $$obj"; \
+		done; \
+		ld_defs="-DHAVE_LIBDEFLATE"; \
+	fi; \
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Wpedantic -fsanitize=thread -pthread \
+		-DBC_THREADS -DHAVE_ZLIB $$ld_defs -DBC_MODEL_IS_MINDMAP=1 -I. -Imodels/mindmap \
+		$(if $(BC_ZNG_INC),-I$(dir $(BC_ZNG_INC)),) \
+		../test/pve_tsan_check.c $(filter-out brainchopc.c,$(COMMON_SOURCES)) \
+		$$ld_objs $(BC_TMP)/bc-tsan-pve-payload.o \
+		$(if $(BC_ZNG_LIB),$(BC_ZNG_LIB),-lz) -lm \
+		-o $(BC_TMP)/bc-tsan-pve$(EXEEXT) || exit 1
+	@for n in 1 8 16; do \
+		echo "  tsan-pve: running BC_NUM_THREADS=$$n"; \
+		BC_NUM_THREADS=$$n \
+			TSAN_OPTIONS="abort_on_error=0 halt_on_error=0 exitcode=66" \
+			$(BC_TMP)/bc-tsan-pve$(EXEEXT) $(BC_TMP)/bc-tsan-pve-$$n.bin $(BC_TMP)/bc-tsan-pve-io-$$n \
+			>$(BC_TMP)/bc-tsan-pve-$$n.log 2>&1 || { \
+				echo "FAIL: tsan-pve failed at BC_NUM_THREADS=$$n"; \
+				cat $(BC_TMP)/bc-tsan-pve-$$n.log; exit 1; }; \
+		if grep -q "WARNING: ThreadSanitizer" $(BC_TMP)/bc-tsan-pve-$$n.log; then \
+			echo "FAIL: ThreadSanitizer warning at BC_NUM_THREADS=$$n"; \
+			cat $(BC_TMP)/bc-tsan-pve-$$n.log; exit 1; fi; \
+	done
+	@cmp -s $(BC_TMP)/bc-tsan-pve-1.bin $(BC_TMP)/bc-tsan-pve-8.bin || { \
+		echo "FAIL: pve_tsan_check output differs between 1 and 8 threads"; exit 1; }
+	@cmp -s $(BC_TMP)/bc-tsan-pve-1.bin $(BC_TMP)/bc-tsan-pve-16.bin || { \
+		echo "FAIL: pve_tsan_check output differs between 1 and 16 threads"; exit 1; }
+	@rm -f $(BC_TMP)/bc-tsan-pve-1.bin $(BC_TMP)/bc-tsan-pve-8.bin $(BC_TMP)/bc-tsan-pve-16.bin
+	@echo "tsan-pve: 4-file NIfTI I/O, reslice, and CAT-lite PVE clean and bit-identical across 1/8/16 threads"
+
 .PHONY: test-batch tsan-batch
 test-batch: models dispatcher
 	python3 ../test/test_batch_mode.py -v
@@ -2322,7 +2363,7 @@ test-cat-lite-run: | $(BC_TMP)
 	# The fit parallelises supported voxels and folds its reductions serially, the same
 	# shape MN_DEFINE_MOMENTS uses. Assert that, rather than assuming it.
 	./$(exe_mindmap) -cpu 5 --no-turbo --pve --save-conform -o $(BC_TMP)/bc-pve5.nii.gz $(TEST_IN)
-	@for tissue in gm wm csf; do \
+	@for tissue in gm wm csf brain; do \
 		cmp -s $(BC_TMP)/bc-pve_$$tissue.nii.gz $(BC_TMP)/bc-pve5_$$tissue.nii.gz || { \
 			echo "--pve $$tissue depends on the thread count" >&2; exit 1; }; \
 	done

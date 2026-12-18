@@ -25,4 +25,7 @@ enum { BC_RESAMPLE_NEAREST = 0, BC_RESAMPLE_LINEAR = 1, BC_RESAMPLE_LABELS = 2 }
 /* Onto a grid within 1e-3 voxel of the source's, this copies (see do_reslice):
    LINEAR then keeps the edge faces the gather would fill with the minimum. */
 int brainchopc_reslice(nifti_image *source, const nifti_image *target, int linear);
+int brainchopc_pve_reslice_u8(const nifti_image *conformed,
+	const nifti_image *original, const float *const planes[4],
+	int save_conform, nifti_image *out_header, uint8_t *out_qdata[4]);
 #endif

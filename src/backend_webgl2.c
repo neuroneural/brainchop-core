@@ -7,7 +7,7 @@
  *
  * The kernels are in webgl2_kernels.h. This file is the host: it packs weights,
  * builds programs and textures, walks the layers and reads the labels back. It
- * mirrors meshnet_cpu_infer(), which remains the specification, and is
+ * mirrors the CPU engine (meshnet_cpu.c), which remains the specification, and is
  * deliberately structured like backend_webgpu.c so the two read as siblings.
  *
  * WHAT IS DIFFERENT FROM THE WebGPU BACKEND, and why:

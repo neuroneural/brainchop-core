@@ -1368,7 +1368,7 @@ build/$(1)/backend_opencl.o: backend_opencl.c | build/$(1)
 # pool, the range run whole on the calling thread. That is not a compromise
 # forced by MSVC lacking pthreads; it is exactly what this configuration did
 # under OpenMP, where the DLL was compiled without /openmp and the copy
-# cuda_segment calls was already serial. The output is identical either way,
+# the CUDA backend calls was already serial. The output is identical either way,
 # which is what makes the duplicate safe -- see the note on bc_accel_narrow_input
 # in backend_accel.h. A Win32 threading backend would change this line, not the
 # reasoning.
@@ -1398,7 +1398,7 @@ ifeq ($$(CUDA)$$(BC_WINDOWS)$$($(1)_CUDA),111)
 # one f16 rounding rule while OpenCL, in the exe, uses another -- inside one
 # binary, with no error. That is the divergence f16.h exists to prevent.
 BC_CUDA_DLL_HEADERS := pve_constants.h cuda_geometry_mindmap.h backend_cuda_host.h backend.h backend_accel.h cuda_variants.h cuda_geometry.h model_specs.h f16.h \
-	accel_pack_padded.h bc_threads.h
+	accel_pack_padded.h bc_threads.h norm_range.h
 build/$(1)/msvc/%.obj: %.c .build-config $$(BC_CUDA_DLL_HEADERS) models/$(1)/model_def.h | build/$(1)/msvc
 	$$(BC_MSVC_CC) -nologo -c -TC -std:c11 -O2 -DHAVE_CUDA \
 		-D$$(sel_$(1))=1 -Imodels/$(1) -I. $$< -Fo$$@

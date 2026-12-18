@@ -769,8 +769,8 @@ into any given module.
   more than 1024 CPUs the affinity mask cannot be read and the machine-wide
   count is used, so a process pinned to a few cores of such a machine will
   over-subscribe unless you pass `-cpu N`.
-- `BRAINCHOPC_PROFILE=1` prints how long each host stage took -- read, conform,
-  inference, connected components, reslice, write -- to stderr. On a GPU run most
+- `BRAINCHOPC_PROFILE=1` prints how long each host stage took -- backend init, read,
+  conform, inference, connected components, reslice, write -- to stderr. On a GPU run most
   of the wall clock is these stages rather than the GPU, so this is where to look
   when a run is slower than the GPU time suggests. It does not account for all of
   the wall clock; two windows are deliberately unmarked.

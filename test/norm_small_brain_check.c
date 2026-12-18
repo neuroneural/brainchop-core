@@ -98,8 +98,8 @@ int main(void) {
 	int64_t cum[256] = {0};
 	mn_region full = { 0, MN_DIM - 1, 0, MN_DIM - 1, 0, MN_DIM - 1, MN_NVOX };
 	mn_histogram(vol, cum, &full);
-	float legacy_lo = (float)mn_quantile(cum, MN_NVOX, BC_MODEL_NORM_Q_LOW, 0);
-	float legacy_hi = (float)mn_quantile(cum, MN_NVOX, BC_MODEL_NORM_Q_HIGH, 1);
+	float legacy_lo = (float)bc_u8_quantile(cum, MN_NVOX, BC_MODEL_NORM_Q_LOW, 0);
+	float legacy_hi = (float)bc_u8_quantile(cum, MN_NVOX, BC_MODEL_NORM_Q_HIGH, 1);
 	assert(legacy_hi > legacy_lo);
 	float legacy_den = legacy_hi - legacy_lo + BC_MODEL_NORM_DENOM_EPS;
 	for (size_t i = 0; i < 4096; i++) {

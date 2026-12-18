@@ -1217,7 +1217,7 @@ typedef struct {
 	int allow_fallback;
 } bc_run;
 
-/* Stage 2. A NULL session uses the backend's single-scan entry point. */
+/* Stage 2. A NULL session means the backend has no session API. */
 static int bc_scan_infer(bc_scan_item *item, bc_run *run, const bc_cli_options *cli) {
 	const bc_backend *backend = run->backend;
 	bc_inference_options inference = inference_options(cli);
@@ -1253,10 +1253,10 @@ static int bc_scan_infer(bc_scan_item *item, bc_run *run, const bc_cli_options *
 		fprintf(stderr, "brainchop-core: %s backend failed; falling back to CPU\n", backend->name);
 		backend = &bc_cpu_backend;
 		class_context.backend_name = backend->name;
-		if (cli->batch && !run->cpu_fallback && backend->session_create)
+		if (!run->cpu_fallback)
 			run->cpu_fallback = backend->session_create(run->weights, &inference);
-		failed = segment_checked(backend, run->cpu_fallback, item->conformed,
-			item->result, run->weights, &inference);
+		failed = !run->cpu_fallback || segment_checked(backend, run->cpu_fallback,
+			item->conformed, item->result, run->weights, &inference);
 	}
 	item->effective_backend_name = backend->name;
 	bc_stage(item, "segment (incl GPU)");
@@ -1571,7 +1571,7 @@ static void run_batch_sequential(const bc_batch_job *jobs, int job_count,
 
 static int run_scans(const bc_batch_job *jobs, int count, bc_run *run, const bc_cli_options *cli) {
 	double init0 = bc_now_ms();
-	if (cli->batch && run->backend->session_create) {
+	if (run->backend->session_create) {
 		bc_inference_options opts = inference_options(cli);
 		run->session = run->backend->session_create(run->weights, &opts);
 		if (!run->session && run->allow_fallback && run->backend != &bc_cpu_backend) {
@@ -1581,7 +1581,14 @@ static int run_scans(const bc_batch_job *jobs, int count, bc_run *run, const bc_
 			if (run->backend->session_create)
 				run->session = run->backend->session_create(run->weights, &opts);
 		}
-		if (!run->session && run->backend->session_create) return 1;
+		if (!run->session && run->backend->session_create) {
+			fprintf(stderr, "brainchop-core: %s backend failed to initialize\n",
+				run->backend->name);
+			return 1;
+		}
+		if (!cli->batch && getenv("BRAINCHOPC_PROFILE"))
+			fprintf(stderr, "brainchop-core: host %-18s %8.1f ms\n", "backend init",
+				bc_now_ms() - init0);
 	}
 
 	double wall0 = bc_now_ms();
@@ -1647,32 +1654,18 @@ static int run_cli(bc_cli_options cli) {
 	int automatic_backend = !backend_name || !*backend_name || !strcmp(backend_name, "auto");
 	const bc_backend *backend = bc_backend_select(force_cpu, backend_name);
 #if BC_HAS_PVE
-	/* PVE requires a backend that fills all four tissue planes. Automatic
-	 * selection falls back to CPU when its preferred GPU has no such head;
-	 * an explicit unsupported GPU must fail, never consume uninitialized data. */
-	if (cli.pve && backend && backend != &bc_cpu_backend
-#ifdef HAVE_CUDA
-		&& backend != &bc_cuda_backend
-#endif
-#ifdef HAVE_HIP
-		&& backend != &bc_hip_backend
-#endif
-#ifdef HAVE_WEBGPU
-		&& backend != &bc_webgpu_backend
-#endif
-#ifdef HAVE_WEBGL2
-		&& backend != &bc_webgl2_backend
-#endif
-#ifdef HAVE_METAL
-		&& backend != &bc_metal_backend
-#endif
-		) {
+	/* OpenCL is the one backend without tissue priors. Automatic selection
+	 * falls back to CPU; an explicit request must fail, never consume
+	 * uninitialized planes. */
+#ifdef HAVE_OPENCL
+	if (cli.pve && backend == &bc_opencl_backend) {
 		if (explicit_gpu && !cli.cpu_requested) {
 			fprintf(stderr, "brainchop-core: --pve requires a backend with tissue priors (CPU, CUDA, HIP, Metal, WebGPU or WebGL2)\n");
 			return 2;
 		}
 		backend = &bc_cpu_backend;
 	}
+#endif
 #endif
 	if (!backend) {
 		/* A backend the Makefile left out of THIS executable is a different

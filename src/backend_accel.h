@@ -68,7 +68,7 @@ void bc_accel_narrow_into(const float *normalized, uint16_t *narrow);
  * One configuration does NOT get the parallelism: on Windows this file is
  * compiled a second time by MSVC for the CUDA DLL, without -DBC_THREADS (it was
  * without /openmp before the pool stopped being OpenMP), so the copy
- * cuda_segment actually calls runs the whole range on the calling thread. The
+ * the CUDA backend actually calls runs the whole range on the calling thread. The
  * OUTPUT is identical either way -- that is what makes compiling it twice safe
  * rather than a smell -- but the speed claim is Linux and macOS only.
  */

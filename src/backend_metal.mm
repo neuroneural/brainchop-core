@@ -583,7 +583,6 @@ static int metal_session_segment(bc_backend_session *session,
 		const unsigned char *conformed, float *result,
 		const bc_inference_options *options) {
 	if(!session||!conformed||!result)return 1;
-	if(metal_options_unsupported(options))return 2;
 	float *planes=options?options->tissue_planes:NULL;
 	int *priors_prepared=(planes&&options)?options->tissue_priors_prepared:NULL;
 	@autoreleasepool {
@@ -610,21 +609,10 @@ static void metal_session_destroy(bc_backend_session *session) {
 	}
 }
 
-static int metal_segment(const unsigned char *conformed, float *result,
-		const float *weights, const bc_inference_options *options) {
-	if(!conformed||!result||!weights)return 1;
-	if(metal_options_unsupported(options))return 2;
-	bc_backend_session *session=metal_session_create(weights,options);
-	if(!session)return 1;
-	int status=metal_session_segment(session,conformed,result,options);
-	metal_session_destroy(session);
-	return status;
-}
-
 const bc_backend bc_metal_backend={
 	"metal",
 	metal_available,
-	metal_segment,
+	NULL,
 	/* Not wired up. MTLCopyAllDevices could enumerate on an Intel Mac with a
 	   discrete GPU, but Apple Silicon has exactly one device, which is the only
 	   configuration this backend is built for today. */

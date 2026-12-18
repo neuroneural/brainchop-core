@@ -20,7 +20,23 @@ static int healthy(const unsigned char *input, float *out, const float *weights,
 	return 0;
 }
 
-const bc_backend bc_test_cpu_backend = {.name="test-cpu", .segment=healthy};
+static bc_backend_session *healthy_create(const float *weights,
+		const bc_inference_options *options) {
+	(void)weights; (void)options;
+	static int token;
+	return (bc_backend_session *)&token;
+}
+
+static int healthy_session(bc_backend_session *session, const unsigned char *input,
+		float *out, const bc_inference_options *options) {
+	(void)session;
+	return healthy(input, out, NULL, options);
+}
+
+static void healthy_destroy(bc_backend_session *session) { (void)session; }
+
+const bc_backend bc_test_cpu_backend = {.name="test-cpu", .session_create=healthy_create,
+	.session_segment=healthy_session, .session_destroy=healthy_destroy};
 
 static int broken(const unsigned char *input, float *out, const float *weights,
 		const bc_inference_options *options) {

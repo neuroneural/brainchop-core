@@ -2,6 +2,7 @@
 
 #include "cat_lite.h"
 #include "meshnet_cpu.h"
+#include "norm_range.h"
 #include "bc_threads.h"
 #include "print.h"
 #include <math.h>
@@ -101,37 +102,6 @@ static void mn_histogram(const unsigned char *source, int64_t *cum,
 	}
 }
 
-#if BC_MODEL_QUANTILE_MODE == 0
-/* numpy's default linear quantile, including its numerically stable lerp
-   branch. Selected by quantile_mode in model_meta.json. */
-static double mn_quantile(const int64_t *cum, size_t count, double q, int upper) {
-	(void)upper;
-	double rank = q * (double)(count - 1);
-	double base = floor(rank);
-	double t = rank - base;
-	size_t i = (size_t)base;
-	int a = 0;
-	while (a < 255 && cum[a] <= (int64_t)i) a++;
-	int b = a;
-	while (b < 255 && cum[b] <= (int64_t)(i + 1)) b++;
-	if (t < 0.5) return (double)a + (double)(b - a) * t;
-	return (double)b - (double)(b - a) * (1.0 - t);
-}
-#else
-/* Plain rank selection. `upper` says which end this is, rather than inferring
-   it from the value: the upper rank uses ceil()-1 and the lower a plain
-   truncation, and guessing from `q > 0.5` would silently pick the wrong form
-   for a model whose quantile pair sits entirely above or below the midpoint. */
-static double mn_quantile(const int64_t *cum, size_t count, double q, int upper) {
-	double raw = upper ? ceil((double)count * q) : (double)count * q;
-	size_t rank = upper ? (raw > 0.0 ? (size_t)raw - 1 : 0) : (size_t)raw;
-	if (rank >= count) rank = count - 1;
-	int bin = 0;
-	while (bin < 255 && cum[bin] <= (int64_t)rank) bin++;
-	return (double)bin;
-}
-#endif
-
 /*
  * One normalization for every model. The quantiles, the denominator guard and
  * whether the result is clamped all come from the descriptor, so a model that
@@ -170,19 +140,8 @@ static void mn_normalize(const unsigned char *source, float *destination,
 		const mn_region *region) {
 	int64_t cum[256];
 	mn_histogram(source, cum, region);
-	float low = (float)mn_quantile(cum, region->count, BC_MODEL_NORM_Q_LOW, 0);
-	float high = (float)mn_quantile(cum, region->count, BC_MODEL_NORM_Q_HIGH, 1);
-	if (high <= low && cum[0] < (int64_t)region->count) {
-		int64_t fg_cum[256];
-		fg_cum[0] = 0;
-		for (int i = 1; i < 256; i++) fg_cum[i] = cum[i] - cum[0];
-		size_t fg_n = region->count - (size_t)cum[0];
-		low = (float)mn_quantile(fg_cum, fg_n, BC_MODEL_NORM_Q_LOW, 0);
-		high = (float)mn_quantile(fg_cum, fg_n, BC_MODEL_NORM_Q_HIGH, 1);
-		if (high <= low && high > 0.0f) low = 0.0f;
-	}
-	float denominator = high - low + BC_MODEL_NORM_DENOM_EPS;
-	if (!(denominator > 0.0f)) denominator = 1.0f;
+	float low, denominator;
+	bc_u8_norm_range(cum, region->count, &low, &denominator);
 	mn_normalize_slab slab = { .source = source, .destination = destination,
 		.low = low, .denominator = denominator, .region = region };
 	bc_parallel_for(region->z_low, region->z_high, MN_GRAIN,
@@ -854,44 +813,6 @@ static int mn_exact_infer_scratch(const unsigned char *conformed, float *labels,
 	return mn_export_classes(last, plan, &region, options);
 }
 
-int meshnet_cpu_infer(const unsigned char *conformed, float *labels,
-		const meshnet_cpu_plan *plan, const bc_inference_options *options) {
-	/* Turbo is the default for whole-volume labels; ROI, class export and
-	   tissue planes stay exact. */
-	if (!(options && (options->no_turbo || options->roi_enabled || options->class_writer ||
-			options->tissue_planes))) {
-		mt_block_fn block2, block1;
-		int mode = MT_MODE_INT8;
-		const char *kernel = mt_select_ex(&block2, &block1, &mode);
-		if (kernel) {
-			return mt_infer(conformed, labels, plan, block2, block1, kernel, mode);
-		}
-#ifndef __EMSCRIPTEN__ /* wasm has no turbo kernels */
-		printfx("%s: this CPU lacks i8mm/DotProd/AVX2; turbo runs the exact engine\n", BC_MODEL_NAME);
-#endif
-	}
-	mn_region region;
-	if (mn_make_region(options, &region)) return 1;
-	float *first = (float *)malloc(MN_NVOX * MN_CS * sizeof(*first));
-	float *second = (float *)malloc(MN_NVOX * MN_CS * sizeof(*second));
-	double *partial = (double *)malloc(
-		(size_t)MN_DIM * 2 * MN_CS * sizeof(*partial));
-	if (!first || !second || !partial) {
-		printfx("%s: out of memory (activation buffers need about %.1f GB)\n",
-			BC_MODEL_NAME, 2.0 * (double)MN_NVOX * MN_CS * sizeof(float) / 1e9);
-		free(first);
-		free(second);
-		free(partial);
-		return 1;
-	}
-	int export_status = mn_exact_infer_scratch(conformed, labels, plan, options,
-		first, second, partial, 1);
-	free(first);
-	free(second);
-	free(partial);
-	return export_status;
-}
-
 /* ---------------------------------------------------------- plan and driver */
 
 /*
@@ -949,15 +870,6 @@ int meshnet_cpu_prepare(meshnet_cpu_plan *plan, const float *weights) {
 		return 1;
 	}
 	return 0;
-}
-
-int meshnet_cpu_segment(const unsigned char *conformed, float *result,
-		const float *weights, const bc_inference_options *options) {
-	meshnet_cpu_plan plan;
-	if (meshnet_cpu_prepare(&plan, weights)) return 1;
-	int status = meshnet_cpu_infer(conformed, result, &plan, options);
-	meshnet_cpu_destroy_plan(&plan);
-	return status;
 }
 
 struct bc_backend_session {

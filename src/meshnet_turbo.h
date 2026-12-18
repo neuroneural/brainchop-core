@@ -1359,17 +1359,4 @@ static int mt_infer_scratch(const unsigned char *conformed, float *labels,
 	return 0;
 }
 
-static int mt_infer(const unsigned char *conformed, float *labels, const meshnet_cpu_plan *plan,
-		mt_block_fn block2, mt_block_fn block1, const char *kernel, int mode) {
-	if (mt_sme_available()) mode = MT_MODE_SME;
-	const int is_fp16 = mode != MT_MODE_INT8;
-	printfx("%s: CPU turbo (%s, %s)\n", BC_MODEL_NAME,
-		is_fp16 ? "fp16" : "int8", mode == MT_MODE_SME ? "SME" : kernel);
-	mt_scratch sc;
-	if (mt_scratch_alloc(&sc)) return 1;
-	int status = mt_infer_scratch(conformed, labels, plan, block2, block1, mode, &sc);
-	mt_scratch_free(&sc);
-	return status;
-}
-
 #endif

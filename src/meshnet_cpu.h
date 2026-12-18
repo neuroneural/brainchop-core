@@ -40,16 +40,6 @@ int meshnet_cpu_prepare(meshnet_cpu_plan *plan, const float *weights);
 
 void meshnet_cpu_destroy_plan(meshnet_cpu_plan *plan);
 
-int meshnet_cpu_infer(const unsigned char *conformed, float *labels,
-		const meshnet_cpu_plan *plan, const bc_inference_options *options);
-
-/*
- * Run the whole thing: prepare, infer, destroy. This is what the CPU backend
- * calls, and it is the same call for every model.
- */
-int meshnet_cpu_segment(const unsigned char *conformed, float *result,
-		const float *weights, const bc_inference_options *options);
-
 /* Persistent CPU session: prepares weights and scratch buffers once across scans. */
 bc_backend_session *meshnet_cpu_session_create(const float *weights,
 		const bc_inference_options *options);

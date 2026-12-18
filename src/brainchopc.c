@@ -543,19 +543,39 @@ static int write_image(nifti_image *image, const char *path) {
 	return failed;
 }
 
+#define BC_RESLICE_ERROR "brainchop-core: cannot reslice to the input grid; its " \
+	"sform is not a usable spatial transform\n"
+
+/* "<output stem>_<name><output ext>", the naming every sibling map shares. */
+static int sibling_path(char *path, size_t capacity, const char *output, const char *name) {
+	size_t stem = nifti_stem_len(output);
+	const char *suffix = output[stem] ? output + stem : ".nii.gz";
+	return stem >= capacity || snprintf(path, capacity, "%.*s_%s%s",
+		(int)stem, output, name, suffix) >= (int)capacity;
+}
+
+/* Unscaled header for a map derived from reference; the caller sets data. */
+static nifti_image *derived_header(const nifti_image *reference, int datatype, int nbyper,
+		int intent, const char *backend_name, int no_turbo) {
+	nifti_image *image = copy_header(reference);
+	if (!image) return NULL;
+	image->datatype = datatype;
+	image->nbyper = nbyper;
+	image->scl_slope = 1.0;
+	image->scl_inter = 0.0;
+	image->intent_code = intent;
+	image->intent_p1 = image->intent_p2 = image->intent_p3 = 0.0;
+	memset(image->intent_name, 0, sizeof(image->intent_name));
+	format_provenance_descrip(image->descrip, backend_name, no_turbo, 0);
+	return image;
+}
+
 static int write_float_image(const nifti_image *reference, const float *values,
 		const char *path, const char *backend_name, int no_turbo) {
-	nifti_image *image=copy_header(reference);
-	if(!image)return 1;
-	image->data=(void *)values;
-	image->datatype=DT_FLOAT32;
-	image->nbyper=4;
-	image->scl_slope=1.0;
-	image->scl_inter=0.0;
-	image->intent_code=NIFTI_INTENT_NONE;
-	image->intent_p1=image->intent_p2=image->intent_p3=0.0;
-	memset(image->intent_name,0,sizeof(image->intent_name));
-	format_provenance_descrip(image->descrip,backend_name,no_turbo,0);
+	nifti_image *image = derived_header(reference, DT_FLOAT32, 4, NIFTI_INTENT_NONE,
+		backend_name, no_turbo);
+	if (!image) return 1;
+	image->data = (void *)values;
 	int failed = write_image(image, path);
 	image->data=NULL;
 	nifti_image_free(image);
@@ -573,34 +593,23 @@ static int write_class(int class_index, const float *values, size_t count,
 		void *opaque) {
 	class_output_context *context=(class_output_context *)opaque;
 	if(!context||!context->reference||count!=(size_t)context->reference->nvox)return 1;
-	char path[4096];
-	const char *output = context->output;
-	size_t stem = nifti_stem_len(output);
-	const char *suffix = output[stem] ? output + stem : ".nii.gz";
-	if (stem >= sizeof(path) || snprintf(path, sizeof(path), "%.*s_c%d%s",
-			(int)stem, output, class_index, suffix) >= (int)sizeof(path)) return 1;
+	char path[4096], name[16];
+	snprintf(name, sizeof(name), "c%d", class_index);
+	if (sibling_path(path, sizeof(path), context->output, name)) return 1;
 	return write_float_image(context->reference, values, path,
 		context->backend_name, context->no_turbo);
 }
 
 static int write_mask(const nifti_image *reference, const float *values,
 		const char *path, const char *backend_name, int no_turbo) {
-	nifti_image *mask=copy_header(reference);
-	if(!mask)return 1;
-	unsigned char *data=nii_malloc((size_t)reference->nvox,1);
-	if(!data){nifti_image_free(mask);return 1;}
-	for(size_t i=0;i<(size_t)reference->nvox;i++)data[i]=values[i]>0.0f?1:0;
-	mask->data=data;
-	mask->datatype=DT_UINT8;
-	mask->nbyper=1;
-	mask->scl_slope=1.0;
-	mask->scl_inter=0.0;
-	mask->cal_min=0.0;
-	mask->cal_max=0.0;
-	mask->intent_code=NIFTI_INTENT_LABEL;
-	mask->intent_p1=mask->intent_p2=mask->intent_p3=0.0;
-	memset(mask->intent_name,0,sizeof(mask->intent_name));
-	format_provenance_descrip(mask->descrip,backend_name,no_turbo,0);
+	nifti_image *mask = derived_header(reference, DT_UINT8, 1, NIFTI_INTENT_LABEL,
+		backend_name, no_turbo);
+	if (!mask) return 1;
+	unsigned char *data = nii_malloc((size_t)reference->nvox, 1);
+	if (!data) { nifti_image_free(mask); return 1; }
+	for (size_t i = 0; i < (size_t)reference->nvox; i++) data[i] = values[i] > 0.0f;
+	mask->data = data;
+	mask->cal_min = mask->cal_max = 0.0;
 	int failed = write_image(mask, path);
 	nifti_image_free(mask);
 	return failed;
@@ -647,11 +656,8 @@ typedef struct {
 
 static void pve_write_worker(void *context, int lo, int hi) {
 	pve_write_ctx *ctx = (pve_write_ctx *)context;
-	size_t stem = nifti_stem_len(ctx->output);
-	const char *suffix = ctx->output[stem] ? ctx->output + stem : ".nii.gz";
 	for (int i = lo; i <= hi; i++) {
-		if (stem >= sizeof(ctx->paths[i]) || snprintf(ctx->paths[i], sizeof(ctx->paths[i]),
-				"%.*s_%s%s", (int)stem, ctx->output, tissue_names[i], suffix) >= (int)sizeof(ctx->paths[i])) {
+		if (sibling_path(ctx->paths[i], sizeof(ctx->paths[i]), ctx->output, tissue_names[i])) {
 			ctx->paths[i][0] = '\0';
 			ctx->failed[i] = 1;
 			continue;
@@ -700,8 +706,7 @@ static int write_pve_fractions(const nifti_image *conformed,
 	if (!hdr_template || brainchopc_pve_reslice_u8(conformed, original,
 			plane_ptrs, save_conform, hdr_template, wctx.qdata)) {
 		if (hdr_template && !save_conform)
-			fprintf(stderr, "brainchop-core: cannot reslice to the input grid; its "
-				"sform is not a usable spatial transform\n");
+			fprintf(stderr, BC_RESLICE_ERROR);
 		pve_failed = 1;
 	}
 	free(planes);
@@ -726,6 +731,19 @@ static int write_pve_fractions(const nifti_image *conformed,
 	return pve_failed;
 }
 #endif
+
+/* Raw f32 debug capture (BRAINCHOPC_PVE_DUMP / BRAINCHOPC_LABEL_DUMP) for the
+   browser port's parity gates. b may be empty. */
+static int dump_f32(const char *path, const float *a, size_t na, const float *b, size_t nb) {
+	FILE *handle = fopen(path, "wb");
+	int error = !handle || fwrite(a, sizeof(float), na, handle) != na ||
+		(nb && fwrite(b, sizeof(float), nb, handle) != nb);
+	/* A write failing only at flush would leave a truncated dump that the
+	   parity gate blames on the port. */
+	if (handle && fclose(handle)) error = 1;
+	if (error) fprintf(stderr, "brainchop-core: unable to write %s\n", path);
+	return error;
+}
 
 /* Treat unusable categorical output as inference failure, so automatic backend
    fallback follows the same policy as allocation/dispatch failures. */
@@ -1275,21 +1293,8 @@ static int bc_scan_pve(bc_scan_item *item, const bc_cli_options *cli, const size
 	/* Capture the exact priors and intensity consumed by cat-lite.js. */
 	const char *dump = getenv("BRAINCHOPC_PVE_DUMP");
 	if (!pve_failed && dump && *dump) {
-		FILE *handle = fopen(dump, "wb");
-		if (!handle ||
-				fwrite(planes, sizeof(float), (size_t)conformed->nvox * BC_PVE_PLANES, handle) !=
-					(size_t)conformed->nvox * BC_PVE_PLANES ||
-				fwrite(intensity, sizeof(float), (size_t)conformed->nvox, handle) !=
-					(size_t)conformed->nvox) {
-			fprintf(stderr, "brainchop-core: unable to write %s\n", dump);
-			pve_failed = 1;
-		}
-		/* A write failing only at flush would leave a truncated dump that the
-		   parity gate blames on the port. */
-		if (handle && fclose(handle) && !pve_failed) {
-			fprintf(stderr, "brainchop-core: unable to flush %s\n", dump);
-			pve_failed = 1;
-		}
+		pve_failed = dump_f32(dump, planes, (size_t)conformed->nvox * BC_PVE_PLANES,
+			intensity, (size_t)conformed->nvox);
 		if (!pve_failed) fprintf(stderr, "brainchop :: Dumped priors to %s\n", dump);
 	}
 	if (!pve_failed) pve_failed = bc_cat_lite_fit(planes, intensity, dimensions);
@@ -1312,19 +1317,8 @@ static nifti_image *bc_scan_output(bc_scan_item *item, const bc_cli_options *cli
 	float *result = item->result;
 	/* Lets the browser port validate cleanup on identical network output. */
 	const char *label_dump = getenv("BRAINCHOPC_LABEL_DUMP");
-	if (label_dump && *label_dump) {
-		FILE *handle = fopen(label_dump, "wb");
-		int error = !handle;
-		if (handle) {
-			error = fwrite(result, sizeof(float), (size_t)conformed->nvox, handle) !=
-				(size_t)conformed->nvox;
-			if (fclose(handle)) error = 1;
-		}
-		if (error) {
-			fprintf(stderr, "brainchop-core: unable to write %s\n", label_dump);
-			return NULL;
-		}
-	}
+	if (label_dump && *label_dump &&
+			dump_f32(label_dump, result, (size_t)conformed->nvox, NULL, 0)) return NULL;
 	int cleanup_failed;
 #if defined(BC_MODEL_IS_MINDMAP) || defined(BC_MODEL_IS_MODEL16CHAN18CLS)
 	cleanup_failed = cli->legacy_cleanup ? bwlabel_largest(result, dimensions, 0, 26) :
@@ -1353,8 +1347,7 @@ static nifti_image *bc_scan_output(bc_scan_item *item, const bc_cli_options *cli
 	nifti_image *to_write = NULL;
 	if (BC_MODEL_OUTPUT_IS_MASK) {
 		if (brainchopc_reslice(conformed, original, 0)) {
-			fprintf(stderr, "brainchop-core: cannot reslice to the input grid; its "
-				"sform is not a usable spatial transform\n");
+			fprintf(stderr, BC_RESLICE_ERROR);
 			return NULL;
 		}
 		float *resliced = (float *)conformed->data;
@@ -1379,8 +1372,7 @@ static nifti_image *bc_scan_output(bc_scan_item *item, const bc_cli_options *cli
 		conformed->intent_p1 = conformed->intent_p2 = conformed->intent_p3 = 0.0;
 		memset(conformed->intent_name, 0, sizeof(conformed->intent_name));
 		if (!cli->save_conform && brainchopc_reslice(conformed, original, BC_RESAMPLE_LABELS)) {
-			fprintf(stderr, "brainchop-core: cannot reslice to the input grid; its "
-				"sform is not a usable spatial transform\n");
+			fprintf(stderr, BC_RESLICE_ERROR);
 			return NULL;
 		}
 		if (brainchopc_convert(conformed, DT_UINT8)) return NULL;
@@ -1578,8 +1570,7 @@ static int run_scans(const bc_batch_job *jobs, int count, bc_run *run, const bc_
 			fprintf(stderr, "brainchop-core: %s backend init failed; falling back to CPU\n",
 				run->backend->name);
 			run->backend = &bc_cpu_backend;
-			if (run->backend->session_create)
-				run->session = run->backend->session_create(run->weights, &opts);
+			run->session = run->backend->session_create(run->weights, &opts);
 		}
 		if (!run->session && run->backend->session_create) {
 			fprintf(stderr, "brainchop-core: %s backend failed to initialize\n",

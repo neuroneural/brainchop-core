@@ -285,7 +285,6 @@ static int rejected_option(const char *argument) {
 }
 
 int bc_cli_parse(int argc, char **argv, bc_cli_options *options) {
-	if (!options) return 2;
 	memset(options, 0, sizeof(*options));
 	options->backend = getenv("BRAINCHOPC_BACKEND");
 	options->crop_percent = 2.0;

@@ -387,11 +387,7 @@ def export(
 
 def export_classes(raw_output: Any, header: bytes, output_path: str | Path) -> list[str]:
     """Write per-class probability/logit maps as ``<base>_c{i}.nii``."""
-    base = str(output_path)
-    for ext in (".nii.gz", ".nii"):
-        if base.endswith(ext):
-            base = base[: -len(ext)]
-            break
+    base = native.nifti_split(str(output_path))[0]
 
     saved_paths: list[str] = []
     if isinstance(raw_output, RawClassMaps):
@@ -505,7 +501,8 @@ def segment(
                 in_path.write_bytes(vol._serialize_nii())
 
             out_path = tmp_dir / f"out_{idx}.nii"
-            mask_path = tmp_dir / f"mask_{idx}.nii"
+            # The native batch derives this name from out_path for bare --mask.
+            mask_path = tmp_dir / f"out_{idx}_mask.nii"
             use_ct = bool(vol._load_opts.get("ct", False) if ct is None else ct)
             use_comply = bool(vol._load_opts.get("comply", False) if comply is None else comply)
             use_crop = vol._load_opts.get("crop") if crop is None else crop
@@ -517,11 +514,8 @@ def segment(
         if batch:
             manifest_path = tmp_dir / "batch.tsv"
             with manifest_path.open("w", encoding="utf-8") as manifest:
-                for in_path, out_path, mask_path, *_ in prepared:
-                    line = f"{os.path.abspath(in_path)}\t{out_path}"
-                    if mask:
-                        line += f"\t{mask_path}"
-                    manifest.write(line + "\n")
+                for in_path, out_path, *_ in prepared:
+                    manifest.write(f"{os.path.abspath(in_path)}\t{out_path}\n")
 
         launches = prepared[:1] if batch else prepared
         for in_path, out_path, mask_path, use_ct, use_comply, use_crop in launches:
@@ -529,7 +523,7 @@ def segment(
             cmd.extend(native.flags(
                 save_conform=canonical != "mindgrab" and save_conform, ct=use_ct,
                 comply=use_comply, export_classes=return_raw, pve=pve, no_turbo=no_turbo,
-                crop=use_crop, mask=mask_path if mask and not batch else None,
+                crop=use_crop, mask=(True if batch else mask_path) if mask else None,
                 border=border, threads=threads, backend=backend,
             ))
             if not batch:

@@ -107,8 +107,8 @@ def flags(*, save_conform, ct, comply, export_classes, pve, no_turbo, crop, mask
     cmd = [flag for flag, enabled in switches if enabled]
     if crop is not None:
         cmd.extend(["--crop", str(crop)])
-    if mask is not None:
-        cmd.extend(["--mask", str(mask)])
+    if mask is not None:  # True: bare --mask, native derives <output stem>_mask<ext> per scan
+        cmd.extend(["--mask"] if mask is True else ["--mask", str(mask)])
     if border:
         cmd.extend(["--border", str(border)])
     if threads is not None:
@@ -134,8 +134,8 @@ def command(args, model_name, executable, input_path, output_path, mask_path=Non
 
 
 def batch_command(args, model_name, executable, manifest="-"):
-    # MindGrab masks travel in the manifest. Forward invalid masks for native rejection.
-    mask = None if model_name == "mindgrab" else args.mask
+    # Native derives masks and rejects destination clashes before writing anything.
+    mask = None if args.mask is None else True
     return [executable, "--batch", manifest, *_cli_flags(args, model_name, mask, batch=True)]
 
 
@@ -143,11 +143,19 @@ def manifest_safe(path):
     return "\t" not in path and "\n" not in path and "\r" not in path
 
 
+def nifti_split(path):
+    """(stem, ext) as C nifti_stem_len splits it."""
+    for ext in (".nii.gz", ".nii.zst", ".nii"):
+        if path.endswith(ext):
+            return path[:-len(ext)], ext
+    return path, ""
+
+
 def export_legacy_filenames(output_path, model_name):
     """The Python CLI always exports uncompressed <base>_cN.nii raw maps."""
-    if not output_path.endswith(".nii.gz"):
+    base, ext = nifti_split(output_path)
+    if ext != ".nii.gz":
         return
-    base = output_path[:-7]
     for index in range(CLASS_COUNTS[model_name]):
         source = Path(f"{base}_c{index}.nii.gz")
         destination = source.with_suffix("")
@@ -163,43 +171,17 @@ def run(args, model_name, output_path_for):
         (input_path, output_path_for(args, model_name, index, input_path))
         for index, input_path in enumerate(args.input)
     ]
-    # One shared --mask path would be overwritten by every scan; derive one per output.
-    masks = [out[:-7] + "_mask.nii.gz"
-             if args.mask is not None and _batched(args) and out.endswith(".nii.gz")
-             else args.mask for _, out in pairs]
-    if len(pairs) > 1:
-        sources = {os.path.abspath(inp) for inp, _ in pairs}
-        maps = ([f"c{i}" for i in range(CLASS_COUNTS[model_name])] if args.export_classes
-                else []) + (["gm", "wm", "csf", "brain"] if args.pve else [])
-        dests = [os.path.abspath(p) for (_, out), m in zip(pairs, masks)
-                 for p in [out, m] + [f"{out[:-7]}_{n}{ext}" for n in maps
-                                      for ext in (".nii.gz", ".nii")] if p]
-        if len(set(dests)) < len(dests) or sources.intersection(dests):
-            raise ValueError("an output or mask path would overwrite an input or another output.")
     # Per-file runs for --export-classes convert each success even when a later scan fails.
     can_batch = len(pairs) > 1 and not args.export_classes and all(
-        manifest_safe(os.path.abspath(inp)) and manifest_safe(out)
-        for inp, out in pairs
-    ) and (args.mask is None or all(map(manifest_safe, masks)))
-
+        manifest_safe(os.path.abspath(path)) for pair in pairs for path in pair)
     kind = "partial-volume maps for " if args.pve else ""
     if can_batch:
-        lines = []
-        for (input_path, output_path), mask_path in zip(pairs, masks):
-            abs_in = os.path.abspath(input_path)
-            if args.mask is not None and model_name == "mindgrab":
-                lines.append(f"{abs_in}\t{os.path.abspath(output_path)}\t"
-                             f"{os.path.abspath(mask_path)}\n")
-            else:
-                lines.append(f"{abs_in}\t{os.path.abspath(output_path)}\n")
-        manifest_text = "".join(lines)
+        # Absolute paths: native's clash check compares them literally.
+        manifest_text = "".join(f"{os.path.abspath(inp)}\t{os.path.abspath(out)}\n"
+                                for inp, out in pairs)
         try:
-            subprocess.run(
-                batch_command(args, model_name, executable, "-"),
-                input=manifest_text,
-                text=True,
-                check=True,
-            )
+            subprocess.run(batch_command(args, model_name, executable, "-"),
+                           input=manifest_text, text=True, check=True)
         except KeyboardInterrupt:
             raise SystemExit(130) from None
         except subprocess.CalledProcessError as exc:
@@ -210,6 +192,18 @@ def run(args, model_name, output_path_for):
         print("brainchop :: Done!", flush=True)
         return
 
+    # Per-file launches get no native batch checks: derive masks and reject clashes here.
+    masks = [nifti_split(out)[0] + "_mask.nii.gz" if args.mask is not None and _batched(args)
+             else args.mask for _, out in pairs]
+    if len(pairs) > 1:
+        sources = {os.path.abspath(inp) for inp, _ in pairs}
+        maps = ([f"c{i}" for i in range(CLASS_COUNTS[model_name])] if args.export_classes
+                else []) + (["gm", "wm", "csf", "brain"] if args.pve else [])
+        dests = [os.path.abspath(p) for (_, out), m in zip(pairs, masks)
+                 for p in [out, m] + [f"{nifti_split(out)[0]}_{n}{ext}" for n in maps
+                                      for ext in (".nii.gz", ".nii")] if p]
+        if len(set(dests)) < len(dests) or sources.intersection(dests):
+            raise ValueError("an output or mask path would overwrite an input or another output.")
     failed = False
     for index, ((input_path, output_path), mask_path) in enumerate(zip(pairs, masks)):
         print(f"brainchop :: [{index + 1}/{len(pairs)}] {input_path}", flush=True)

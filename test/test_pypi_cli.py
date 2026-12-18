@@ -162,10 +162,10 @@ class CompatibilityTests(unittest.TestCase):
         self.assertEqual(launch.call_count, 1)
         cmd = launch.call_args.args[0]
         self.assertEqual(cmd, ['binary', '--batch', '-', '--no-turbo', '--continue-on-error',
-                               '--border', '2'])
+                               '--mask', '--border', '2'])
         lines = launch.call_args.kwargs['input'].strip().splitlines()
-        self.assertEqual(lines[0], f'{os.path.abspath(self.source)}\t{out_dir / "scan with spaces_mindgrab_1.nii.gz"}\t{out_dir / "scan with spaces_mindgrab_1_mask.nii.gz"}')
-        self.assertEqual(lines[1], f'{os.path.abspath(second)}\t{out_dir / "second_mindgrab_2.nii.gz"}\t{out_dir / "second_mindgrab_2_mask.nii.gz"}')
+        self.assertEqual(lines[0], f'{os.path.abspath(self.source)}\t{out_dir / "scan with spaces_mindgrab_1.nii.gz"}')
+        self.assertEqual(lines[1], f'{os.path.abspath(second)}\t{out_dir / "second_mindgrab_2.nii.gz"}')
 
     def test_continue_on_error_skips_missing_input_and_exports_successes(self):
         out_dir = Path(self.directory.name) / 'out'

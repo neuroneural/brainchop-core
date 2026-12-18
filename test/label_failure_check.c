@@ -57,6 +57,12 @@ static int broken(const unsigned char *input, float *out, const float *weights,
 	return 0; /* A backend reporting success must not bypass output checks. */
 }
 
+static bc_backend_session *dead_create(const float *weights,
+		const bc_inference_options *options) {
+	(void)weights; (void)options;
+	return NULL;
+}
+
 int main(int argc, char **argv) {
 	assert(argc==2);
 	bc_batch_job job = { .input = argv[1] };
@@ -78,6 +84,15 @@ int main(int argc, char **argv) {
 			bc_scan_item_free(&item);
 		}
 	}
+	/* A backend that cannot open fails every scan; continuation must not keep
+	   reading and conforming the rest of the manifest. */
+	const bc_backend dead = { .name = "dead", .session_create = dead_create };
+	bc_batch_job jobs[2] = { { .input = argv[1] }, { .input = argv[1] } };
+	bc_batch_stats stats = {0};
+	bc_run run = { .backend = &dead };
+	cli.continue_on_error = 1;
+	run_batch_sequential(jobs, 2, &run, &cli, &stats);
+	assert(stats.failed == 1 && stats.succeeded == 0);
 	puts("injected categorical failures: explicit refusal and automatic CPU fallback PASS");
 	return 0;
 }

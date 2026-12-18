@@ -105,7 +105,8 @@ mode (use manifest column 3). A batch that would write one path twice, or over
 another scan's input (including `--pve`/`--export-classes` maps), is rejected
 before any scan runs; a scan may overwrite its own input. Failures stop immediately by default
 and exit non-zero; pass `--continue-on-error` to keep processing remaining scans
-and still exit non-zero if any scan failed.
+and still exit non-zero if any scan failed. A backend that fails to initialize
+stops the run either way.
 
 `--help` lists only the backends the executable was actually built with, so the
 line above is the union rather than what any one binary prints. The two browser
@@ -769,8 +770,8 @@ into any given module.
   more than 1024 CPUs the affinity mask cannot be read and the machine-wide
   count is used, so a process pinned to a few cores of such a machine will
   over-subscribe unless you pass `-cpu N`.
-- `BRAINCHOPC_PROFILE=1` prints how long each host stage took -- backend init, read,
-  conform, inference, connected components, reslice, write -- to stderr. On a GPU run most
+- `BRAINCHOPC_PROFILE=1` prints how long each host stage took -- read, conform,
+  backend init, inference, connected components, reslice, write -- to stderr. On a GPU run most
   of the wall clock is these stages rather than the GPU, so this is where to look
   when a run is slower than the GPU time suggests. It does not account for all of
   the wall clock; two windows are deliberately unmarked.

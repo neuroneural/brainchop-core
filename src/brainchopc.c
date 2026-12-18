@@ -1185,6 +1185,7 @@ static int bc_scan_conform(bc_scan_item *item, const bc_cli_options *cli) {
 			return 1;
 		}
 	}
+	bc_stage(item, "to uint8 + crop");
 	return 0;
 }
 
@@ -1299,7 +1300,7 @@ static int bc_scan_infer(bc_scan_item *item, bc_run *run, const bc_cli_options *
 		inference.tissue_priors_prepared = &item->priors_prepared;
 	}
 #endif
-	bc_stage(item, "to uint8 + setup");
+	bc_stage(item, "setup");
 	int failed = segment_checked(backend, run->session, item->conformed,
 		item->result, run->weights, &inference);
 	if (failed && run->allow_fallback && backend != &bc_cpu_backend) {
@@ -1546,7 +1547,8 @@ static int run_batch_pipelined(const bc_batch_job *jobs, int job_count,
 			pthread_mutex_lock(&pipe.mu);
 			stats->failed++;
 			pthread_mutex_unlock(&pipe.mu);
-			if (!cli->continue_on_error) break;
+			/* A backend that failed to open fails every scan: stop reading. */
+			if (!cli->continue_on_error || run->opened < 0) break;
 			continue;
 		}
 
@@ -1594,7 +1596,7 @@ static void run_batch_sequential(const bc_batch_job *jobs, int job_count,
 		stats->post_ms += bc_now_ms() - inferred;
 		if (err) {
 			stats->failed++;
-			if (!cli->continue_on_error) break;
+			if (!cli->continue_on_error || run->opened < 0) break;
 		} else {
 			stats->succeeded++;
 		}
@@ -1619,7 +1621,7 @@ static int run_scans(const bc_batch_job *jobs, int count, bc_run *run, const bc_
 			"wall %.1f ms (%.1f ms/scan), init %.1f ms, prep %.1f ms, infer %.1f ms, post %.1f ms\n",
 			stats.succeeded, count, pipelined ? "pipelined" : "sequential", wall_ms,
 			stats.succeeded ? wall_ms / stats.succeeded : 0.0,
-			run->init_ms, stats.prep_ms, stats.infer_ms, stats.post_ms);
+			run->init_ms, stats.prep_ms, stats.infer_ms - run->init_ms, stats.post_ms);
 	}
 	bc_run_release(run);
 	if (stats.failed) {

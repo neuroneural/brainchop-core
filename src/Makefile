@@ -1615,7 +1615,7 @@ test-cpu-sme: models | $(BC_TMP)
 
 # CPU turbo (default): integer kernels match the scalar reference; SME uses an
 # fp32 oracle. Both spaces share a quality gate, skipped loudly without
-# i8mm/VNNI (mt_select gates SME behind i8mm too). Every bit-exact CPU case
+# i8mm/VNNI (mt_select_ex gates SME behind i8mm too). Every bit-exact CPU case
 # elsewhere passes --no-turbo.
 CPU_TURBO_GATE = 0.995 99.5
 test-cpu-turbo: models | $(BC_TMP)

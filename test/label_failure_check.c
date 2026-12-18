@@ -69,7 +69,7 @@ int main(int argc, char **argv) {
 			bc_scan_item item = { .job = &job };
 			cpu_calls = 0;
 			assert(!bc_scan_prepare(&item, &cli));
-			int err = bc_scan_infer(&item, &run, &cli);
+			int err = bc_scan_infer(&item, &run, &cli, 1);
 			assert(!!err == !fallback && cpu_calls == fallback);
 			if (fallback) {
 				nifti_image *output = bc_scan_output(&item, &cli, dim);

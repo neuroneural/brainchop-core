@@ -541,10 +541,6 @@ static const char *mt_select_ex(mt_block_fn *block2, mt_block_fn *block1, int *m
 	return NULL;
 }
 
-static inline const char *mt_select(mt_block_fn *block2, mt_block_fn *block1) {
-	return mt_select_ex(block2, block1, NULL);
-}
-
 #if MN_SME
 /* 512-bit SME: 32 voxels, fp16 operands, fp32 sums. Channel pairs are
    contiguous across x so each matrix operand loads without a gather.

@@ -246,7 +246,7 @@ static void run_mindgrab(nifti_image *nim) {
 	bc_run run = { .backend = &bc_test_cpu_backend };
 	const size_t dim[3] = {256, 256, 256};
 	assert(!bc_scan_conform(&item, &cli));
-	assert(!bc_scan_infer(&item, &run, &cli));
+	assert(!bc_scan_infer(&item, &run, &cli, 1));
 	assert(bc_scan_output(&item, &cli, dim) == nim);
 }
 

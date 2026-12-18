@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Integration tests for native --batch mode, dispatcher forwarding, error handling
 (fail-fast vs --continue-on-error), and session reuse across scans: single and
-batch runs share one engine path, so parity here guards against state leaking
-from one scan into the next (e.g. the small-brain normalization fallback).
+batch runs share one engine path, so parity here guards against session state
+(scratch buffers, PVE priors) leaking from one scan into the next.
 
 Uses only the Python standard library. Skips binary execution tests if native
 executables have not been built in src/.
@@ -195,7 +195,7 @@ class NativeBatchTests(unittest.TestCase):
         dispatch = _exe("brainchop")
 
         # 1. Single-scan reference outputs (auto backend, e.g. Metal/CUDA/CPU)
-        # 2mm after small_brain catches fallback state leaking between scans.
+        # 2mm after small_brain catches session state leaking between scans.
         order = ["2mm", "small_brain", "2mm"]
         refs = {}
         for key in ("2mm", "small_brain"):
@@ -292,17 +292,19 @@ class NativeBatchTests(unittest.TestCase):
             self.skipTest("mindgrab/mindmap binaries not built")
         vols = _make_variant_inputs(self.root)
 
-        # MindGrab with 3-column mask manifest (one scan: exercises the mask column)
+        # MindGrab 3-column mask manifest, pipelined so masks go through writeback
         ref_mg = self.root / "ref_mg.nii.gz"
         ref_mask = self.root / "ref_mask.nii.gz"
         r = self._run([mg, "-o", ref_mg, "--mask", ref_mask, vols["2mm"]])
         self.assertEqual(r.returncode, 0, r.stderr)
-        b_mg = self.root / "b_mg.nii.gz"
-        b_mask = self.root / "b_mask.nii.gz"
-        r = self._run([mg, "--batch", "-"], stdin_text=f"{vols['2mm']}\t{b_mg}\t{b_mask}\n")
+        rows = [(self.root / f"b_mg_{i}.nii.gz", self.root / f"b_mask_{i}.nii.gz") for i in range(2)]
+        r = self._run([mg, "--batch", "-"],
+                      stdin_text="".join(f"{vols['2mm']}\t{o}\t{m}\n" for o, m in rows),
+                      env_extra={"BRAINCHOPC_PIPELINE": "1"})
         self.assertEqual(r.returncode, 0, r.stderr)
-        _assert_bit_exact_nifti(self, ref_mg, b_mg, "mindgrab batch")
-        _assert_bit_exact_nifti(self, ref_mask, b_mask, "mindgrab mask")
+        for i, (out, mask) in enumerate(rows):
+            _assert_bit_exact_nifti(self, ref_mg, out, f"mindgrab batch[{i}]")
+            _assert_bit_exact_nifti(self, ref_mask, mask, f"mindgrab mask[{i}]")
 
         # MindMap --pve batch parity across mixed geometry (2mm + small_brain)
         ref_pve_0 = self.root / "ref_pve_0.nii.gz"
@@ -314,7 +316,7 @@ class NativeBatchTests(unittest.TestCase):
         b_pve_1 = self.root / "b_pve_1.nii.gz"
         r = self._run(
             [mm, "--pve", "--batch", "-"],
-            stdin_text=f"{vols['2mm']}\t{b_pve_0}\n{vols['small_brain']}\t{b_pve_1}\n",
+            stdin_text=f"{vols['small_brain']}\t{b_pve_1}\n{vols['2mm']}\t{b_pve_0}\n",
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         for tissue in ("gm", "wm", "csf", "brain"):
@@ -343,7 +345,7 @@ class NativeBatchTests(unittest.TestCase):
         b1 = self.root / "cpu_b1.nii.gz"
         r = self._run(
             [mm_fast, "-cpu", "0", "--batch", "-"],
-            stdin_text=f"{vols['2mm']}\t{b0}\n{vols['small_brain']}\t{b1}\n",
+            stdin_text=f"{vols['small_brain']}\t{b1}\n{vols['2mm']}\t{b0}\n",
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         _assert_bit_exact_nifti(self, ref_0, b0, "cpu batch[0]")

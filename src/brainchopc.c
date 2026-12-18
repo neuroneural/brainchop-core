@@ -1233,10 +1233,45 @@ typedef struct {
 	bc_backend_session *session;
 	bc_backend_session *cpu_fallback;
 	int allow_fallback;
+	int opened; /* 0 not yet, 1 ready, -1 failed */
+	double init_ms;
 } bc_run;
 
+static int bc_run_open(bc_run *run, const bc_cli_options *cli) {
+	if (!run->backend->session_create) return 0;
+	bc_inference_options opts = inference_options(cli);
+	run->session = run->backend->session_create(run->weights, &opts);
+	if (!run->session && run->allow_fallback && run->backend != &bc_cpu_backend) {
+		fprintf(stderr, "brainchop-core: %s backend init failed; falling back to CPU\n",
+			run->backend->name);
+		run->backend = &bc_cpu_backend;
+		run->session = run->backend->session_create(run->weights, &opts);
+	}
+	if (run->session) return 0;
+	fprintf(stderr, "brainchop-core: %s backend failed to initialize\n", run->backend->name);
+	return 1;
+}
+
+static void bc_run_release(bc_run *run) {
+	if (run->cpu_fallback) bc_cpu_backend.session_destroy(run->cpu_fallback);
+	if (run->session) run->backend->session_destroy(run->session);
+	run->cpu_fallback = run->session = NULL;
+}
+
+/* `last`: no scan follows, so free device and activation workspaces before
+   CPU retry and post-processing (up to ~400 MB on large inputs). */
 /* Stage 2. A NULL session means the backend has no session API. */
-static int bc_scan_infer(bc_scan_item *item, bc_run *run, const bc_cli_options *cli) {
+static int bc_scan_infer(bc_scan_item *item, bc_run *run, const bc_cli_options *cli, int last) {
+	if (!run->opened) {
+		/* Opened after the first read and conform, not before: their large freed
+		   blocks are then reused by the workspace instead of adding to the peak
+		   (~380 MB on a 480x640x640 input with macOS malloc). */
+		double start = bc_now_ms();
+		run->opened = bc_run_open(run, cli) ? -1 : 1;
+		run->init_ms = bc_now_ms() - start;
+		bc_stage(item, "backend init");
+	}
+	if (run->opened < 0) return 1;
 	const bc_backend *backend = run->backend;
 	bc_inference_options inference = inference_options(cli);
 	if (cli->crop) {
@@ -1271,11 +1306,16 @@ static int bc_scan_infer(bc_scan_item *item, bc_run *run, const bc_cli_options *
 		fprintf(stderr, "brainchop-core: %s backend failed; falling back to CPU\n", backend->name);
 		backend = &bc_cpu_backend;
 		class_context.backend_name = backend->name;
+		if (last && run->session) {
+			run->backend->session_destroy(run->session);
+			run->session = NULL;
+		}
 		if (!run->cpu_fallback)
 			run->cpu_fallback = backend->session_create(run->weights, &inference);
 		failed = !run->cpu_fallback || segment_checked(backend, run->cpu_fallback,
 			item->conformed, item->result, run->weights, &inference);
 	}
+	if (last) bc_run_release(run);
 	item->effective_backend_name = backend->name;
 	bc_stage(item, "segment (incl GPU)");
 	return failed;
@@ -1498,7 +1538,7 @@ static int run_batch_pipelined(const bc_batch_job *jobs, int job_count,
 			item.job->index + 1, job_count, item.job->input);
 		if (!item.failed) {
 			double start = bc_now_ms();
-			item.failed = bc_scan_infer(&item, run, cli);
+			item.failed = bc_scan_infer(&item, run, cli, item.job->index + 1 == job_count);
 			stats->infer_ms += bc_now_ms() - start;
 		}
 		if (item.failed) {
@@ -1545,7 +1585,7 @@ static void run_batch_sequential(const bc_batch_job *jobs, int job_count,
 		if (!cli->batch && getenv("BRAINCHOPC_PROFILE")) item.stage_start = start;
 		int err = bc_scan_prepare(&item, cli);
 		double prepared = bc_now_ms();
-		if (!err) err = bc_scan_infer(&item, run, cli);
+		if (!err) err = bc_scan_infer(&item, run, cli, i == job_count - 1);
 		double inferred = bc_now_ms();
 		if (!err) err = bc_scan_finish(&item, cli);
 		bc_scan_item_free(&item);
@@ -1562,26 +1602,6 @@ static void run_batch_sequential(const bc_batch_job *jobs, int job_count,
 }
 
 static int run_scans(const bc_batch_job *jobs, int count, bc_run *run, const bc_cli_options *cli) {
-	double init0 = bc_now_ms();
-	if (run->backend->session_create) {
-		bc_inference_options opts = inference_options(cli);
-		run->session = run->backend->session_create(run->weights, &opts);
-		if (!run->session && run->allow_fallback && run->backend != &bc_cpu_backend) {
-			fprintf(stderr, "brainchop-core: %s backend init failed; falling back to CPU\n",
-				run->backend->name);
-			run->backend = &bc_cpu_backend;
-			run->session = run->backend->session_create(run->weights, &opts);
-		}
-		if (!run->session && run->backend->session_create) {
-			fprintf(stderr, "brainchop-core: %s backend failed to initialize\n",
-				run->backend->name);
-			return 1;
-		}
-		if (!cli->batch && getenv("BRAINCHOPC_PROFILE"))
-			fprintf(stderr, "brainchop-core: host %-18s %8.1f ms\n", "backend init",
-				bc_now_ms() - init0);
-	}
-
 	double wall0 = bc_now_ms();
 	bc_batch_stats stats = {0};
 	int pipelined = 0;
@@ -1599,10 +1619,9 @@ static int run_scans(const bc_batch_job *jobs, int count, bc_run *run, const bc_
 			"wall %.1f ms (%.1f ms/scan), init %.1f ms, prep %.1f ms, infer %.1f ms, post %.1f ms\n",
 			stats.succeeded, count, pipelined ? "pipelined" : "sequential", wall_ms,
 			stats.succeeded ? wall_ms / stats.succeeded : 0.0,
-			wall0 - init0, stats.prep_ms, stats.infer_ms, stats.post_ms);
+			run->init_ms, stats.prep_ms, stats.infer_ms, stats.post_ms);
 	}
-	if (run->cpu_fallback) bc_cpu_backend.session_destroy(run->cpu_fallback);
-	if (run->session) run->backend->session_destroy(run->session);
+	bc_run_release(run);
 	if (stats.failed) {
 		if (cli->batch)
 			fprintf(stderr, "brainchop :: Batch finished with %d failure(s) (%d/%d succeeded)\n",

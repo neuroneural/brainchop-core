@@ -51,7 +51,7 @@ int bc_accel_tune_store(const char *key, const int *values, int count);
 void bc_accel_normalization_range(const unsigned char *source, float *offset, float *scale);
 /* Returned buffers are owned by the caller. */
 float *bc_accel_normalize_input(const unsigned char *source);
-/* In-place buffer-reusing variants for persistent batch sessions. */
+/* In-place buffer-reusing variants for persistent sessions. */
 int bc_accel_normalize_into(const unsigned char *source, float *normalized);
 float *bc_accel_copy_weights(const float *weights);
 void bc_accel_narrow_into(const float *normalized, uint16_t *narrow);

@@ -953,13 +953,10 @@ int meshnet_cpu_session_segment(bc_backend_session *session,
 		const unsigned char *conformed, float *result,
 		const bc_inference_options *options) {
 	if (!session || !conformed || !result) return 1;
-	int need_exact = options && (options->no_turbo || options->roi_enabled ||
-		options->class_writer || options->tissue_planes || options->pve_mode);
-	if (session->use_turbo && !need_exact) {
+	/* Options are fixed per session: create chose turbo or allocated exact buffers. */
+	if (session->use_turbo)
 		return mt_infer_scratch(conformed, result, &session->plan,
 			session->block2, session->block1, session->turbo_mode, &session->turbo_sc);
-	}
-	if (cpu_exact_alloc(session)) return 1;
 	int announce = !session->announced_exact_sme;
 	session->announced_exact_sme = 1;
 	return mn_exact_infer_scratch(conformed, result, &session->plan, options,

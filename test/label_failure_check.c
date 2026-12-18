@@ -20,7 +20,23 @@ static int healthy(const unsigned char *input, float *out, const float *weights,
 	return 0;
 }
 
-const bc_backend bc_test_cpu_backend = {.name="test-cpu", .segment=healthy};
+static bc_backend_session *healthy_create(const float *weights,
+		const bc_inference_options *options) {
+	(void)weights; (void)options;
+	static int token;
+	return (bc_backend_session *)&token;
+}
+
+static int healthy_session(bc_backend_session *session, const unsigned char *input,
+		float *out, const bc_inference_options *options) {
+	(void)session;
+	return healthy(input, out, NULL, options);
+}
+
+static void healthy_destroy(bc_backend_session *session) { (void)session; }
+
+const bc_backend bc_test_cpu_backend = {.name="test-cpu", .session_create=healthy_create,
+	.session_segment=healthy_session, .session_destroy=healthy_destroy};
 
 static int broken(const unsigned char *input, float *out, const float *weights,
 		const bc_inference_options *options) {
@@ -41,24 +57,42 @@ static int broken(const unsigned char *input, float *out, const float *weights,
 	return 0; /* A backend reporting success must not bypass output checks. */
 }
 
+static bc_backend_session *dead_create(const float *weights,
+		const bc_inference_options *options) {
+	(void)weights; (void)options;
+	return NULL;
+}
+
 int main(int argc, char **argv) {
 	assert(argc==2);
-	nifti_image *input=nifti_image_read(argv[1],1);
-	assert(input && !brainchopc_convert(input,DT_FLOAT32));
-	bc_cli_options cli={0}; cli.save_conform=1; cli.adapter=-1;
-	const bc_backend bad={.name="injected-failure", .segment=broken};
-	float weights=0;
-	for(failure_mode=0;failure_mode<7;failure_mode++) {
-		nifti_image *output=(nifti_image *)(uintptr_t)1;
-		cpu_calls=0;
-		assert(run_model(input,DT_FLOAT32,0,&weights,&bad,0,&cli,&output));
-		assert(!output && !cpu_calls);
-		assert(!run_model(input,DT_FLOAT32,0,&weights,&bad,1,&cli,&output));
-		assert(output && cpu_calls==1);
-		assert(strstr(output->descrip, "test-cpu") != NULL);
-		nifti_image_free(output);
+	bc_batch_job job = { .input = argv[1] };
+	bc_cli_options cli = { .save_conform = 1, .adapter = -1 };
+	const bc_backend bad = { .name = "injected-failure", .segment = broken };
+	const size_t dim[3] = {256, 256, 256};
+	for (failure_mode = 0; failure_mode < 7; failure_mode++) {
+		for (int fallback = 0; fallback <= 1; fallback++) {
+			bc_run run = { .backend = &bad, .allow_fallback = fallback };
+			bc_scan_item item = { .job = &job };
+			cpu_calls = 0;
+			assert(!bc_scan_prepare(&item, &cli));
+			int err = bc_scan_infer(&item, &run, &cli, 1);
+			assert(!!err == !fallback && cpu_calls == fallback);
+			if (fallback) {
+				nifti_image *output = bc_scan_output(&item, &cli, dim);
+				assert(output && strstr(output->descrip, "test-cpu"));
+			}
+			bc_scan_item_free(&item);
+		}
 	}
-	nifti_image_free(input);
+	/* A backend that cannot open fails every scan; continuation must not keep
+	   reading and conforming the rest of the manifest. */
+	const bc_backend dead = { .name = "dead", .session_create = dead_create };
+	bc_batch_job jobs[2] = { { .input = argv[1] }, { .input = argv[1] } };
+	bc_batch_stats stats = {0};
+	bc_run run = { .backend = &dead };
+	cli.continue_on_error = 1;
+	run_batch_sequential(jobs, 2, &run, &cli, &stats);
+	assert(stats.failed == 1 && stats.succeeded == 0);
 	puts("injected categorical failures: explicit refusal and automatic CPU fallback PASS");
 	return 0;
 }

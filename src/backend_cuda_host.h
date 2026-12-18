@@ -713,7 +713,8 @@ static int cuda_session_segment(bc_backend_session *s,
 		const bc_inference_options *options) {
 	if (!s || !conformed || !result) return 1;
 	const bc_accel_model_spec *spec = s->spec;
-	if (cuda_options_unsupported(spec, options)) return 2;
+	/* Options were checked at session_create; labels need its non-PVE buffer. */
+	if ((options && options->tissue_planes ? 1 : 0) != s->pve_mode) return 1;
 	memset(g_stage_ms, 0, sizeof(g_stage_ms));
 	g_timing_error = 0;
 
@@ -875,10 +876,7 @@ static int cuda_session_segment(bc_backend_session *s,
 				failed = cuda_error(gpu_last_error(), "classifier kernel");
 			}
 			if (!failed) {
-				if (!s->host_labels_u8)
-					s->host_labels_u8 = (unsigned char *)malloc(CUDA_NVOX);
-				if (!s->host_labels_u8) failed = 1;
-				else failed = cuda_error(gpu_copy(s->host_labels_u8, label_buffer,
+				failed = cuda_error(gpu_copy(s->host_labels_u8, label_buffer,
 					CUDA_NVOX, GPU_DTOH), "copying u8 labels");
 			}
 			if (!failed) {
@@ -896,22 +894,10 @@ static int cuda_session_segment(bc_backend_session *s,
 	return failed ? 1 : 0;
 }
 
-static int cuda_segment(const unsigned char *conformed,
-		float *result, const float *weights, const bc_inference_options *options) {
-	const bc_accel_model_spec *spec = bc_accel_spec();
-	if (!conformed || !result || !weights || !spec) return 1;
-	if (cuda_options_unsupported(spec, options)) return 2;
-	bc_backend_session *session = cuda_session_create(weights, options);
-	if (!session) return 1;
-	int status = cuda_session_segment(session, conformed, result, options);
-	cuda_session_destroy(session);
-	return status;
-}
-
 const bc_backend bc_cuda_backend = {
 	"cuda",
 	cuda_available,
-	cuda_segment,
+	NULL,
 	cuda_adapter_count,
 	cuda_adapter_name,
 	cuda_session_create,

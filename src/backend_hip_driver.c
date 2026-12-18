@@ -519,7 +519,6 @@ static int hip_session_segment(bc_backend_session *s, const unsigned char *confo
 		float *result, const bc_inference_options *options) {
 	if (!s || !conformed || !result) return 1;
 	const bc_hip_profile *profile = s->profile;
-	if (hip_options_unsupported(profile, options)) return 2;
 	const int pve = (options && options->tissue_planes) ? 1 : 0;
 	if (pve != s->pve) return 1;
 	const uint64_t voxels = (uint64_t)BRAINCHOP_MODEL_DIM *
@@ -585,19 +584,7 @@ static int hip_session_segment(bc_backend_session *s, const unsigned char *confo
 	return failed ? 1 : 0;
 }
 
-static int hip_segment(const unsigned char *conformed, float *result,
-		const float *weights, const bc_inference_options *options) {
-	const bc_hip_profile *profile = &bc_hip_artifact_profile;
-	if (!conformed || !result || !weights || !profile_valid()) return 1;
-	if (hip_options_unsupported(profile, options)) return 2;
-	bc_backend_session *session = hip_session_create(weights, options);
-	if (!session) return 1;
-	int status = hip_session_segment(session, conformed, result, options);
-	hip_session_destroy(session);
-	return status;
-}
-
 const bc_backend bc_hip_backend = {
-	"hip", hip_available, hip_segment, hip_adapter_count, hip_adapter_name,
+	"hip", hip_available, NULL, hip_adapter_count, hip_adapter_name,
 	hip_session_create, hip_session_segment, hip_session_destroy
 };

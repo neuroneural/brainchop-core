@@ -42,13 +42,6 @@ static int mock_segment_session(bc_backend_session *s, const unsigned char *conf
 	return 0;
 }
 
-static int mock_segment(const unsigned char *conformed, float *result,
-		const float *weights, const bc_inference_options *options) {
-	(void)weights;
-	bc_backend_session s = {0};
-	return mock_segment_session(&s, conformed, result, options);
-}
-
 static void mock_destroy(bc_backend_session *s) {
 	free(s);
 }
@@ -56,7 +49,7 @@ static void mock_destroy(bc_backend_session *s) {
 const bc_backend bc_cpu_backend = {
 	"mock-gpu",
 	mock_available,
-	mock_segment,
+	NULL,
 	NULL,
 	NULL,
 	mock_create,

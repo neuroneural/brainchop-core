@@ -239,11 +239,18 @@ static void test_mask_all_integer_types(void) {
 	}
 }
 
-static void test_run_model_mindgrab_paths(void) {
-	bc_cli_options cli = {0};
-	cli.adapter = -1;
-	float weights = 0.0f;
+static void run_mindgrab(nifti_image *nim) {
+	bc_cli_options cli = { .adapter = -1 };
+	bc_batch_job job = {0};
+	bc_scan_item item = { .job = &job, .original = nim };
+	bc_run run = { .backend = &bc_test_cpu_backend };
+	const size_t dim[3] = {256, 256, 256};
+	assert(!bc_scan_conform(&item, &cli));
+	assert(!bc_scan_infer(&item, &run, &cli, 1));
+	assert(bc_scan_output(&item, &cli, dim) == nim);
+}
 
+static void test_mindgrab_paths(void) {
 	/* 1. Negative-slope int16: decoded center is bright, corner is dark. */
 	{
 		nifti_image *nim = make_test_image(8, 8, 8, DT_INT16, -512.0, 512.0 * 32767.0);
@@ -254,16 +261,14 @@ static void test_run_model_mindgrab_paths(void) {
 					int in_center = x >= 2 && x <= 5 && y >= 2 && y <= 5 && z >= 2 && z <= 5;
 					v[x + y * 8 + z * 64] = (int16_t)(in_center ? 32767 - 1000 : 32767);
 				}
-		nifti_image *out = NULL;
 		check_bright_center = 1;
-		assert(!run_model(nim, DT_INT16, 1, &weights, &bc_test_cpu_backend, 0, &cli, &out));
+		run_mindgrab(nim);
 		check_bright_center = 0;
-		assert(out == nim);
-		assert(out->datatype == DT_INT16 && out->scl_slope == -512.0 && out->scl_inter == 512.0 * 32767.0);
+		assert(nim->datatype == DT_INT16 && nim->scl_slope == -512.0 && nim->scl_inter == 512.0 * 32767.0);
 		/* Corner must be masked to max stored value (32767); center kept intact (31767). */
 		assert(v[0] == 32767);
 		assert(v[4 + 4 * 8 + 4 * 64] == 31767);
-		nifti_image_free(out);
+		nifti_image_free(nim);
 	}
 
 	/* 2. Unscaled int32 > 2^24: exact low bits must survive MindGrab without float32 rounding. */
@@ -276,12 +281,11 @@ static void test_run_model_mindgrab_paths(void) {
 					int in_center = x >= 2 && x <= 5 && y >= 2 && y <= 5 && z >= 2 && z <= 5;
 					v[x + y * 8 + z * 64] = in_center ? 100000001 : 0;
 				}
-		nifti_image *out = NULL;
-		assert(!run_model(nim, DT_INT32, 1, &weights, &bc_test_cpu_backend, 0, &cli, &out));
-		assert(out == nim && out->datatype == DT_INT32);
+		run_mindgrab(nim);
+		assert(nim->datatype == DT_INT32);
 		assert(v[0] == 0);
 		assert(v[4 + 4 * 8 + 4 * 64] == 100000001);
-		nifti_image_free(out);
+		nifti_image_free(nim);
 	}
 
 	/* 3. Float32 with NaN: still takes the sanitized float path (preserve_encoding == 0). */
@@ -291,16 +295,13 @@ static void test_run_model_mindgrab_paths(void) {
 		for (size_t i = 0; i < (size_t)nim->nvox; i++) v[i] = 1.0f;
 		v[0] = NAN;
 		v[4 + 4 * 8 + 4 * 64] = 100.0f;
-		assert(!brainchopc_convert(nim, DT_FLOAT32));
-		assert(!sanitize_input(nim, DT_FLOAT32));
-		nifti_image *out = NULL;
-		assert(!run_model(nim, DT_FLOAT32, 1, &weights, &bc_test_cpu_backend, 0, &cli, &out));
-		assert(out == nim && out->datatype == DT_FLOAT32);
-		assert(out->scl_slope == 1.0 && out->scl_inter == 0.0);
-		float *ov = out->data;
+		run_mindgrab(nim);
+		assert(nim->datatype == DT_FLOAT32);
+		assert(nim->scl_slope == 1.0 && nim->scl_inter == 0.0);
+		float *ov = nim->data;
 		assert(isfinite(ov[0]) && ov[0] == 0.0f);
 		assert(ov[4 + 4 * 8 + 4 * 64] == 210.0f);
-		nifti_image_free(out);
+		nifti_image_free(nim);
 	}
 }
 
@@ -308,7 +309,7 @@ int main(void) {
 	test_datatype_classification();
 	test_zero_slope_ignores_intercept();
 	test_mask_all_integer_types();
-	test_run_model_mindgrab_paths();
+	test_mindgrab_paths();
 	puts("mindgrab encoding: all integer types, scaling, 64-bit extremes and zero-slope rules PASS");
 	return 0;
 }

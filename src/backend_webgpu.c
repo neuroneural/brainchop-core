@@ -17,7 +17,7 @@
  *
  * The kernels are in webgpu_kernels.h. This file is the host: it packs weights,
  * builds pipelines and buffers, walks the layers, and reads the labels back.
- * It mirrors meshnet_cpu_infer(), which remains the specification.
+ * It mirrors the CPU engine (meshnet_cpu.c), which remains the specification.
  */
 
 #include "backend.h"
@@ -571,7 +571,7 @@ static int webgpu_segment(const unsigned char *conformed, float *result,
 
 	/*
 	 * One bind group per (src, dst) orientation. The activation buffers
-	 * ping-pong exactly as `first`/`second` do in meshnet_cpu_infer, so only
+	 * ping-pong exactly as the CPU engine's `first`/`second` do, so only
 	 * two layouts are ever needed rather than one per layer.
 	 */
 	struct { WGPUBuffer src, dst; } orientation[3] = {

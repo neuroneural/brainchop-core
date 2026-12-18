@@ -10,6 +10,7 @@
 #endif
 #include "backend_accel.h"
 #include "model_specs.h"
+#include "norm_range.h"
 #include "bc_threads.h"
 #include "f16.h"
 #include <limits.h>
@@ -57,36 +58,6 @@ static const bc_accel_model_spec model_spec = {
 const bc_accel_model_spec *bc_accel_spec(void) {
 	return &model_spec;
 }
-
-#if BC_MODEL_QUANTILE_MODE == 0
-static double accel_quantile(const int64_t *cumulative, size_t count, double quantile, int upper) {
-	(void)upper;
-	double rank = quantile * (double)(count - 1);
-	double base = floor(rank);
-	double fraction = rank - base;
-	size_t index = (size_t)base;
-	int low = 0;
-	while (low < 255 && cumulative[low] <= (int64_t)index) low++;
-	int high = low;
-	while (high < 255 && cumulative[high] <= (int64_t)(index + 1)) high++;
-	if (fraction < 0.5)
-		return (double)low + (double)(high - low) * fraction;
-	return (double)high - (double)(high - low) * (1.0 - fraction);
-}
-#else
-/* Plain rank selection. `upper` says which end this is, rather than inferring
-   it from the value: the upper rank uses ceil()-1 and the lower a plain
-   truncation, and guessing from `q > 0.5` would silently pick the wrong form
-   for a model whose quantile pair sits entirely above or below the midpoint. */
-static double accel_quantile(const int64_t *cumulative, size_t count, double quantile, int upper) {
-	double raw = upper ? ceil((double)count * quantile) : (double)count * quantile;
-	size_t rank = upper ? (raw > 0.0 ? (size_t)raw - 1 : 0) : (size_t)raw;
-	if (rank >= count) rank = count - 1;
-	int bin = 0;
-	while (bin < 255 && cumulative[bin] <= (int64_t)rank) bin++;
-	return (double)bin;
-}
-#endif
 
 /*
  * The GPU backends' input normalization, parameterized exactly as the CPU
@@ -167,34 +138,22 @@ static void accel_hist_chunk(void *context, int lo, int hi) {
 	}
 }
 
-int bc_accel_normalize_into(const unsigned char *source, float *normalized) {
-	if (!source || !normalized) return 1;
+void bc_accel_normalization_range(const unsigned char *source, float *offset, float *scale) {
 	accel_hist_args hargs;
 	hargs.source = source;
 	bc_parallel_for(0, ACCEL_HIST_CHUNKS - 1, 1, accel_hist_chunk, &hargs);
-	int64_t histogram[256] = {0}, cumulative[256], run = 0;
-	for (int ch = 0; ch < ACCEL_HIST_CHUNKS; ch++)
-		for (int b = 0; b < 256; b++)
-			histogram[b] += hargs.bins[ch][b];
-	for (int i = 0; i < 256; i++) {
-		run += histogram[i];
-		cumulative[i] = run;
+	int64_t cumulative[256], run = 0;
+	for (int b = 0; b < 256; b++) {
+		for (int ch = 0; ch < ACCEL_HIST_CHUNKS; ch++) run += hargs.bins[ch][b];
+		cumulative[b] = run;
 	}
-	float low = (float)accel_quantile(cumulative, ACCEL_NVOX, BC_MODEL_NORM_Q_LOW, 0);
-	float high = (float)accel_quantile(cumulative, ACCEL_NVOX, BC_MODEL_NORM_Q_HIGH, 1);
-	if (high <= low && histogram[0] < (int64_t)ACCEL_NVOX) {
-		int64_t fg_cum[256];
-		fg_cum[0] = 0;
-		for (int i = 1; i < 256; i++) fg_cum[i] = cumulative[i] - histogram[0];
-		size_t fg_n = ACCEL_NVOX - (size_t)histogram[0];
-		low = (float)accel_quantile(fg_cum, fg_n, BC_MODEL_NORM_Q_LOW, 0);
-		high = (float)accel_quantile(fg_cum, fg_n, BC_MODEL_NORM_Q_HIGH, 1);
-		if (high <= low && high > 0.0f) low = 0.0f;
-	}
-	float denominator = high - low + BC_MODEL_NORM_DENOM_EPS;
-	if (!(denominator > 0.0f)) denominator = 1.0f;
-	accel_normalize_args args = { .source = source, .normalized = normalized,
-		.low = low, .denominator = denominator };
+	bc_u8_norm_range(cumulative, ACCEL_NVOX, offset, scale);
+}
+
+int bc_accel_normalize_into(const unsigned char *source, float *normalized) {
+	if (!source || !normalized) return 1;
+	accel_normalize_args args = { .source = source, .normalized = normalized };
+	bc_accel_normalization_range(source, &args.low, &args.denominator);
 	bc_parallel_for(0, (int)ACCEL_NVOX - 1, 0, accel_normalize_range, &args);
 	return 0;
 }

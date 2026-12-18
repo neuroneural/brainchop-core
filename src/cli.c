@@ -284,30 +284,8 @@ static int rejected_option(const char *argument) {
 	return 0;
 }
 
-void bc_cli_free(bc_cli_options *options) {
-	if (!options) return;
-	free(options->inputs);
-	options->inputs = NULL;
-	options->input_count = 0;
-}
-
-static int append_input(bc_cli_options *options, const char *path) {
-	const char **next = (const char **)realloc(options->inputs,
-		(size_t)(options->input_count + 1) * sizeof(*next));
-	if (!next) {
-		fprintf(stderr, "brainchop: out of memory\n");
-		return 1;
-	}
-	options->inputs = next;
-	options->inputs[options->input_count++] = path;
-	if (!options->input) options->input = path;
-	return 0;
-}
-
 int bc_cli_parse(int argc, char **argv, bc_cli_options *options) {
-	if (!options) return 2;
 	memset(options, 0, sizeof(*options));
-	options->output = "output.nii.gz";
 	options->backend = getenv("BRAINCHOPC_BACKEND");
 	options->crop_percent = 2.0;
 	/* Not 0, which memset above would leave and which is a real adapter index.
@@ -319,6 +297,13 @@ int bc_cli_parse(int argc, char **argv, bc_cli_options *options) {
 	const char *slash = strrchr(program, '/');
 	if (slash) program = slash + 1;
 	int stop_opts = 0;
+	if (argc > 1) {
+		options->inputs = calloc((size_t)(argc - 1), sizeof(*options->inputs));
+		if (!options->inputs) {
+			fprintf(stderr, "brainchop: out of memory\n");
+			return 2;
+		}
+	}
 
 	for (int index = 1; index < argc; index++) {
 		const char *argument = argv[index];
@@ -326,27 +311,24 @@ int bc_cli_parse(int argc, char **argv, bc_cli_options *options) {
 			stop_opts = 1;
 			continue;
 		}
-		if (stop_opts) {
-			if (append_input(options, argument)) { bc_cli_free(options); return 2; }
+		if (stop_opts || argument[0] != '-') {
+			options->inputs[options->input_count++] = argument;
 			continue;
 		}
 		if (!strcmp(argument, "-h") || !strcmp(argument, "--help")) {
 			bc_cli_help(stdout, program);
-			bc_cli_free(options);
 			return 1;
 		} else if (!strcmp(argument, "-v") || !strcmp(argument, "--version")) {
 			printf("%s %s\n", program, BC_VERSION);
-			bc_cli_free(options);
 			return 1;
 		} else if (!strcmp(argument, "-o") || !strcmp(argument, "--output")) {
-			if (needs_value(index, argc, argument)) { bc_cli_free(options); return 2; }
+			if (needs_value(index, argc, argument)) return 2;
 			options->output = argv[++index];
-			options->output_explicit = 1;
 		} else if (!strcmp(argument, "--batch")) {
-			if (needs_value(index, argc, argument)) { bc_cli_free(options); return 2; }
+			if (needs_value(index, argc, argument)) return 2;
 			options->batch_manifest = argv[++index];
 		} else if (!strcmp(argument, "--output-dir")) {
-			if (needs_value(index, argc, argument)) { bc_cli_free(options); return 2; }
+			if (needs_value(index, argc, argument)) return 2;
 			options->output_dir = argv[++index];
 		} else if (!strcmp(argument, "--continue-on-error")) {
 			options->continue_on_error = 1;
@@ -367,13 +349,12 @@ int bc_cli_parse(int argc, char **argv, bc_cli_options *options) {
 			 * branch. parse_long is what rejects `-a input.nii.gz`, and it does
 			 * so before the file is opened.
 			 */
-			if (needs_value(index, argc, argument)) { bc_cli_free(options); return 2; }
+			if (needs_value(index, argc, argument)) return 2;
 			long adapter;
 			if (parse_long(argv[++index], &adapter) ||
 					adapter < -1 || adapter > 1024) {
 				fprintf(stderr, "brainchop: %s expects an adapter index, "
 					"or -1 to list the available adapters\n", argument);
-				bc_cli_free(options);
 				return 2;
 			}
 			/*
@@ -386,7 +367,6 @@ int bc_cli_parse(int argc, char **argv, bc_cli_options *options) {
 			 */
 			if (adapter < 0) {
 				bc_backend_list_adapters(stdout);
-				bc_cli_free(options);
 				return 1;
 			}
 			options->adapter = (int)adapter;
@@ -434,33 +414,28 @@ int bc_cli_parse(int argc, char **argv, bc_cli_options *options) {
 #endif
 #if BC_SUPPORTS_BORDER
 		} else if (!strcmp(argument, "--border")) {
-			if (needs_value(index, argc, argument)) { bc_cli_free(options); return 2; }
+			if (needs_value(index, argc, argument)) return 2;
 			long border;
 			if (parse_long(argv[++index], &border) || border < 0 || border > INT_MAX) {
 				fprintf(stderr, "brainchop: --border expects a nonnegative integer\n");
-				bc_cli_free(options);
 				return 2;
 			}
 			options->border_mm = (int)border;
 #endif
 		} else if (!strcmp(argument, "-cpu")) {
-			if (needs_value(index, argc, argument)) { bc_cli_free(options); return 2; }
+			if (needs_value(index, argc, argument)) return 2;
 			options->cpu_requested = 1;
 			if (parse_long(argv[++index], &options->cpu_threads)) {
 				fprintf(stderr, "brainchop: -cpu expects an integer\n");
-				bc_cli_free(options);
 				return 2;
 			}
 		} else if (!strcmp(argument, "-backend") || !strcmp(argument, "--backend")) {
-			if (needs_value(index, argc, argument)) { bc_cli_free(options); return 2; }
+			if (needs_value(index, argc, argument)) return 2;
 			options->backend = argv[++index];
-		} else if (argument[0] == '-') {
-			if (rejected_option(argument)) { bc_cli_free(options); return 2; }
-			fprintf(stderr, "brainchop: unrecognized argument '%s'\n", argument);
-			bc_cli_free(options);
-			return 2;
 		} else {
-			if (append_input(options, argument)) { bc_cli_free(options); return 2; }
+			if (rejected_option(argument)) return 2;
+			fprintf(stderr, "brainchop: unrecognized argument '%s'\n", argument);
+			return 2;
 		}
 	}
 	/*
@@ -471,38 +446,32 @@ int bc_cli_parse(int argc, char **argv, bc_cli_options *options) {
 	if (!options->batch_manifest && options->input_count == 0) {
 		if (argc <= 1) {
 			bc_cli_help(stdout, program);
-			bc_cli_free(options);
 			return 1;
 		}
 		fprintf(stderr, "brainchop: no input image given\n");
-		bc_cli_free(options);
 		return 2;
 	}
 	if (options->batch_manifest && options->input_count > 0) {
 		fprintf(stderr, "brainchop: --batch cannot be combined with positional input files\n");
-		bc_cli_free(options);
 		return 2;
 	}
-	if (options->output_explicit &&
-			(options->batch_manifest || options->output_dir || options->input_count > 1)) {
+	options->batch = options->batch_manifest || options->output_dir || options->input_count > 1;
+	if (options->output && options->batch) {
 		fprintf(stderr, "brainchop: -o/--output applies to a single input; use a "
 			"tab-separated --batch manifest or --output-dir for multiple inputs\n");
-		bc_cli_free(options);
 		return 2;
 	}
+	if (!options->output) options->output = "output.nii.gz";
 	/* `--output-dir out --mask a.nii b.nii` would take scan a as the mask path. */
-	if (options->mask_explicit &&
-			(options->batch_manifest || options->output_dir || options->input_count > 1)) {
+	if (options->mask_explicit && options->batch) {
 		fprintf(stderr, "brainchop: --mask PATH applies to a single -o run; in batch mode "
 			"put a bare --mask after the inputs (writes <output>_mask beside each output) "
 			"or use manifest column 3\n");
-		bc_cli_free(options);
 		return 2;
 	}
 	if (options->crop &&
 			(!(options->crop_percent >= 0.0) || !(options->crop_percent <= 100.0))) {
 		fprintf(stderr, "brainchop: --crop percentile must be between 0 and 100\n");
-		bc_cli_free(options);
 		return 2;
 	}
 #if BC_HAS_LEGACY_CLEANUP
@@ -512,7 +481,6 @@ int bc_cli_parse(int argc, char **argv, bc_cli_options *options) {
 #endif
 			)) {
 		fprintf(stderr, "brainchop: --legacy-cleanup applies only to label output\n");
-		bc_cli_free(options);
 		return 2;
 	}
 #endif

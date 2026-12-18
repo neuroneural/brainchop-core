@@ -66,8 +66,7 @@ typedef struct bc_backend {
 	/*
 	 * Adapter enumeration, for --adapter and its listing form. Both are
 	 * optional: a backend that leaves them NULL simply does not appear in the
-	 * listing and ignores a requested index. Every existing initializer is
-	 * positional with three members, so those backends get NULL here for free.
+	 * listing and ignores a requested index.
 	 *
 	 * They are FUNCTION POINTERS IN THIS STRUCT rather than separately exported
 	 * symbols, and on Windows that is load-bearing rather than stylistic: the
@@ -84,10 +83,11 @@ typedef struct bc_backend {
 	int (*adapter_count)(void);
 	int (*adapter_name)(int index, char *description, size_t capacity);
 	/*
-	 * Optional persistent session lifecycle for multi-scan batch execution.
+	 * Optional persistent session lifecycle, reused across batch scans.
 	 * Keeping these inside bc_backend preserves the single-symbol Windows DLL
-	 * boundary (cuda_exports.def). Backends leaving them NULL fall back
-	 * transparently to per-scan segment().
+	 * boundary (cuda_exports.def). Every scan, single or batch, runs through
+	 * a session when the backend has one (segment may then be NULL); the
+	 * others use per-scan segment().
 	 *
 	 * session_create initializes device context, compiled kernels/pipelines,
 	 * packed/uploaded weights, tuning, and reusable workspaces for the fixed

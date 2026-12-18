@@ -1,7 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "backend.h"
+#include "backend_accel.h"
 #include "bc_threads.h"
 #include "cat_lite.h"
 #include "model_specs.h"
@@ -60,29 +60,6 @@ static int metal_available(void) {
 	}
 }
 
-#if BC_MODEL_QUANTILE_MODE == 0
-static double quantile_u8(const int64_t *cum, size_t n, double q, int upper) {
-	(void)upper;
-	double rank=q*(double)(n-1), base=floor(rank), t=rank-base;
-	size_t i=(size_t)base;
-	int a=0,b=0;
-	while(a<255&&cum[a]<=(int64_t)i)a++;
-	b=a;
-	while(b<255&&cum[b]<=(int64_t)(i+1))b++;
-	if(t<0.5) return (double)a+(double)(b-a)*t;
-	return (double)b-(double)(b-a)*(1.0-t);
-}
-#else
-static double quantile_u8(const int64_t *cum, size_t n, double q, int upper) {
-	double raw=upper?ceil((double)n*q):(double)n*q;
-	size_t rank=upper?(raw>0.0?(size_t)raw-1:0):(size_t)raw;
-	if(rank>=n)rank=n-1;
-	int bin=0;
-	while(bin<255&&cum[bin]<=(int64_t)rank)bin++;
-	return (double)bin;
-}
-#endif
-
 typedef struct {
 	const unsigned char *src;
 	__fp16 *out;
@@ -104,47 +81,9 @@ static void metal_normalize_range(void *context, int lo_idx, int hi_idx) {
 	}
 }
 
-#define BC_METAL_HIST_CHUNKS 16
-
-typedef struct {
-	const unsigned char *src;
-	int64_t bins[BC_METAL_HIST_CHUNKS][256];
-} bc_metal_hist_args;
-
-static void metal_hist_chunk(void *context, int lo, int hi) {
-	bc_metal_hist_args *a = (bc_metal_hist_args *)context;
-	const unsigned char *src = a->src;
-	for (int ch = lo; ch <= hi; ch++) {
-		size_t i0 = (size_t)ch * BC_NVOX / BC_METAL_HIST_CHUNKS;
-		size_t i1 = (size_t)(ch + 1) * BC_NVOX / BC_METAL_HIST_CHUNKS;
-		int64_t *h = a->bins[ch];
-		memset(h, 0, 256 * sizeof(*h));
-		for (size_t i = i0; i < i1; i++) h[src[i]]++;
-	}
-}
-
 static void normalize_input_into(const unsigned char *src, __fp16 *out) {
-	bc_metal_hist_args hargs;
-	hargs.src = src;
-	bc_parallel_for(0, BC_METAL_HIST_CHUNKS - 1, 1, metal_hist_chunk, &hargs);
-	int64_t hist[256]={0},cum[256],run=0;
-	for(int ch=0;ch<BC_METAL_HIST_CHUNKS;ch++)
-		for(int b=0;b<256;b++) hist[b]+=hargs.bins[ch][b];
-	for(int i=0;i<256;i++){run+=hist[i];cum[i]=run;}
-	float lo=(float)quantile_u8(cum,BC_NVOX,BC_MODEL_NORM_Q_LOW,0);
-	float hi=(float)quantile_u8(cum,BC_NVOX,BC_MODEL_NORM_Q_HIGH,1);
-	if(hi<=lo&&hist[0]<(int64_t)BC_NVOX) {
-		int64_t fg_cum[256];
-		fg_cum[0]=0;
-		for(int i=1;i<256;i++)fg_cum[i]=cum[i]-hist[0];
-		size_t fg_n=BC_NVOX-(size_t)hist[0];
-		lo=(float)quantile_u8(fg_cum,fg_n,BC_MODEL_NORM_Q_LOW,0);
-		hi=(float)quantile_u8(fg_cum,fg_n,BC_MODEL_NORM_Q_HIGH,1);
-		if(hi<=lo&&hi>0.0f)lo=0.0f;
-	}
-	float den=hi-lo+BC_MODEL_NORM_DENOM_EPS;
-	if(!(den>0))den=1;
-	bc_metal_norm_args args = { src, out, lo, den };
+	bc_metal_norm_args args = { src, out, 0, 0 };
+	bc_accel_normalization_range(src, &args.lo, &args.den);
 	bc_parallel_for(0, (int)BC_NVOX - 1, 0, metal_normalize_range, &args);
 }
 
@@ -644,7 +583,6 @@ static int metal_session_segment(bc_backend_session *session,
 		const unsigned char *conformed, float *result,
 		const bc_inference_options *options) {
 	if(!session||!conformed||!result)return 1;
-	if(metal_options_unsupported(options))return 2;
 	float *planes=options?options->tissue_planes:NULL;
 	int *priors_prepared=(planes&&options)?options->tissue_priors_prepared:NULL;
 	@autoreleasepool {
@@ -671,21 +609,10 @@ static void metal_session_destroy(bc_backend_session *session) {
 	}
 }
 
-static int metal_segment(const unsigned char *conformed, float *result,
-		const float *weights, const bc_inference_options *options) {
-	if(!conformed||!result||!weights)return 1;
-	if(metal_options_unsupported(options))return 2;
-	bc_backend_session *session=metal_session_create(weights,options);
-	if(!session)return 1;
-	int status=metal_session_segment(session,conformed,result,options);
-	metal_session_destroy(session);
-	return status;
-}
-
 const bc_backend bc_metal_backend={
 	"metal",
 	metal_available,
-	metal_segment,
+	NULL,
 	/* Not wired up. MTLCopyAllDevices could enumerate on an Intel Mac with a
 	   discrete GPU, but Apple Silicon has exactly one device, which is the only
 	   configuration this backend is built for today. */

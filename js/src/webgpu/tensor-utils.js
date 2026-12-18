@@ -13,7 +13,7 @@ const sharedGuardScratch = { il: null, runs: null, runLen: 0, dirty: false };
  *
  * For Uint8 volumes (all conformed 256³ inputs), runs an exact single-pass
  * 256-bin histogram over every voxel (zero sampling jitter, exact rank parity
- * with brainchopC's mn_quantile).
+ * with brainchopC's bc_u8_quantile in src/norm_range.h).
  * For non-Uint8 volumes larger than 100,000 voxels, uses a deterministic
  * golden-ratio low-discrepancy sequence (no Math.random()) to avoid both
  * run-to-run jitter and 3D grid stride aliasing.
@@ -94,7 +94,7 @@ export function computeQuantiles(data, lowerQuantile = 0.05, upperQuantile = 0.9
 
 /**
  * Exact numpy linear-interpolation quantiles on a Uint8 volume histogram,
- * matching `BC_MODEL_QUANTILE_MODE == 0` in `src/meshnet_cpu.c` (MindGrab).
+ * matching `BC_MODEL_QUANTILE_MODE == 0` in `src/norm_range.h` (MindGrab).
  *
  * @param {Uint8Array|Uint8ClampedArray} data
  * @param {number} [lowerQuantile=0.02]

@@ -541,10 +541,6 @@ static const char *mt_select_ex(mt_block_fn *block2, mt_block_fn *block1, int *m
 	return NULL;
 }
 
-static inline const char *mt_select(mt_block_fn *block2, mt_block_fn *block1) {
-	return mt_select_ex(block2, block1, NULL);
-}
-
 #if MN_SME
 /* 512-bit SME: 32 voxels, fp16 operands, fp32 sums. Channel pairs are
    contiguous across x so each matrix operand loads without a gather.
@@ -1357,19 +1353,6 @@ static int mt_infer_scratch(const unsigned char *conformed, float *labels,
 		bc_parallel_for(0, (int)tc.layer[last].npure - 1, 0, mt_fill_rows, &fill);
 	}
 	return 0;
-}
-
-static int mt_infer(const unsigned char *conformed, float *labels, const meshnet_cpu_plan *plan,
-		mt_block_fn block2, mt_block_fn block1, const char *kernel, int mode) {
-	if (mt_sme_available()) mode = MT_MODE_SME;
-	const int is_fp16 = mode != MT_MODE_INT8;
-	printfx("%s: CPU turbo (%s, %s)\n", BC_MODEL_NAME,
-		is_fp16 ? "fp16" : "int8", mode == MT_MODE_SME ? "SME" : kernel);
-	mt_scratch sc;
-	if (mt_scratch_alloc(&sc)) return 1;
-	int status = mt_infer_scratch(conformed, labels, plan, block2, block1, mode, &sc);
-	mt_scratch_free(&sc);
-	return status;
 }
 
 #endif

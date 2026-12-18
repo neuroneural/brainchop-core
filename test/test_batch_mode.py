@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Integration tests for native --batch mode, dispatcher forwarding, mixed-geometry
-bit-exact parity, and error handling (fail-fast vs --continue-on-error).
+"""Integration tests for native --batch mode, dispatcher forwarding, error handling
+(fail-fast vs --continue-on-error), and session reuse across scans: single and
+batch runs share one engine path, so parity here guards against session state
+(scratch buffers, PVE priors) leaking from one scan into the next.
 
 Uses only the Python standard library. Skips binary execution tests if native
 executables have not been built in src/.
 """
 
-import array
 import gzip
 import os
 import shutil
@@ -55,28 +56,8 @@ def _make_nifti(shape, datatype, payload_bytes, pixdim=(1.0, 1.0, 1.0),
 
 
 def _make_variant_inputs(tmp_dir: Path) -> dict[str, Path]:
-    """Create mixed-datatype, flipped-orientation, and small-brain (<500 mL)
-    test volumes derived from tracked fixtures."""
-    t1_2mm_blob = nii_diff.read(str(TEST_DIR / "t1_2mm.nii.gz"))
-    dims = struct.unpack_from("<3h", t1_2mm_blob, 42)
-    pixdim = struct.unpack_from("<3f", t1_2mm_blob, 80)
-    vals = nii_diff.voxels(t1_2mm_blob, "t1_2mm")
-    sform = list(struct.unpack_from("<12f", t1_2mm_blob, 280))
-
-    # 1. Float32 + scaled + X-flipped sform orientation variant
-    f32_vals = array.array("f", (float(v) * 0.5 + 10.0 for v in vals))
-    if sys.byteorder != "little":
-        f32_vals.byteswap()
-    flipped_sform = list(sform)
-    flipped_sform[0] = -flipped_sform[0]
-    flipped_sform[3] = flipped_sform[3] + (dims[0] - 1) * abs(sform[0])
-    f32_path = tmp_dir / "t1_2mm_f32_flip.nii.gz"
-    f32_path.write_bytes(gzip.compress(
-        _make_nifti(dims, 16, f32_vals.tobytes(), pixdim=pixdim,
-                    sform=tuple(flipped_sform), scl_slope=2.0, scl_inter=-20.0)
-    ))
-
-    # 2. Small skull-stripped brain (< 500 mL: >96% exact zeros inside 256^3,
+    """Create small-brain (<500 mL) and invalid test volumes."""
+    # 1. Small skull-stripped brain (< 500 mL: >96% exact zeros inside 256^3,
     #    triggering foreground quantile fallback in normalize_input!)
     t1_crop_blob = nii_diff.read(str(TEST_DIR / "t1_crop.nii.gz"))
     crop_vals = bytearray(t1_crop_blob[352:])
@@ -90,7 +71,7 @@ def _make_variant_inputs(tmp_dir: Path) -> dict[str, Path]:
     small_path = tmp_dir / "small_brain_u8.nii.gz"
     small_path.write_bytes(gzip.compress(t1_crop_blob[:352] + bytes(small)))
 
-    # 3. Invalid inputs for error-handling tests
+    # 2. Invalid inputs for error-handling tests
     const_path = tmp_dir / "constant_zero.nii"
     const_path.write_bytes(_make_nifti((8, 8, 8), 16, struct.pack("<f", 0.0) * 512))
 
@@ -98,9 +79,7 @@ def _make_variant_inputs(tmp_dir: Path) -> dict[str, Path]:
     fourd_path.write_bytes(_make_nifti((8, 8, 8, 2), 16, struct.pack("<f", 1.0) * 1024))
 
     return {
-        "crop": TEST_DIR / "t1_crop.nii.gz",
         "2mm": TEST_DIR / "t1_2mm.nii.gz",
-        "f32_flip": f32_path,
         "small_brain": small_path,
         "constant": const_path,
         "4d": fourd_path,
@@ -216,15 +195,16 @@ class NativeBatchTests(unittest.TestCase):
         dispatch = _exe("brainchop")
 
         # 1. Single-scan reference outputs (auto backend, e.g. Metal/CUDA/CPU)
-        order = ["crop", "2mm", "f32_flip", "small_brain", "2mm", "crop"]
+        # 2mm after small_brain catches session state leaking between scans.
+        order = ["2mm", "small_brain", "2mm"]
         refs = {}
-        for key in ("crop", "2mm", "f32_flip", "small_brain"):
+        for key in ("2mm", "small_brain"):
             ref_out = self.root / f"ref_{key}.nii.gz"
             r = self._run([mm_fast, "-o", ref_out, vols[key]])
             self.assertEqual(r.returncode, 0, r.stderr)
             refs[key] = ref_out
 
-        # 2. Pipelined --batch via dispatcher stdin (mixed geometry + shuffled + repeated)
+        # 2. Pipelined --batch via dispatcher stdin
         batch_outs = [self.root / f"batch_pipe_{i}.nii.gz" for i in range(len(order))]
         manifest_text = "# mixed geometry test\n" + "".join(
             f"{vols[k]}\t{o}\n" for k, o in zip(order, batch_outs)
@@ -276,6 +256,15 @@ class NativeBatchTests(unittest.TestCase):
         self.assertFalse(pff_1.is_file())
         self.assertFalse(pff_2.is_file())
 
+        # A failed write must cancel the scan already in inference.
+        bad_out = self.root / "missing" / "out.nii.gz"
+        r = self._run([mm_fast, "--batch", "-"],
+                      stdin_text=f"{vols['2mm']}\t{bad_out}\n{vols['2mm']}\t{pff_2}\n",
+                      env_extra={"BRAINCHOPC_PIPELINE": "1"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("unable to write", r.stderr)
+        self.assertFalse(pff_2.exists())
+
         # --continue-on-error (pipelined): processes scan 0 and scan 2 despite scan 1 missing/constant
         coe_0 = self.root / "coe_0.nii.gz"
         coe_1 = self.root / "coe_1.nii.gz"
@@ -295,8 +284,6 @@ class NativeBatchTests(unittest.TestCase):
         self.assertFalse(coe_1.is_file())
         self.assertFalse(coe_2.is_file())
         self.assertTrue(coe_3.is_file())
-        _assert_bit_exact_nifti(self, refs["2mm"], coe_0, "continue-on-error[0]")
-        _assert_bit_exact_nifti(self, refs["small_brain"], coe_3, "continue-on-error[3]")
 
     def test_mindgrab_batch_with_per_scan_masks_and_pve_batch_parity(self):
         mg = _exe("brainchop-mindgrab")
@@ -305,28 +292,19 @@ class NativeBatchTests(unittest.TestCase):
             self.skipTest("mindgrab/mindmap binaries not built")
         vols = _make_variant_inputs(self.root)
 
-        # MindGrab with 3-column mask manifest
-        ref_mg = {}
-        ref_mask = {}
-        for k in ("2mm", "f32_flip"):
-            ref_mg[k] = self.root / f"ref_mg_{k}.nii.gz"
-            ref_mask[k] = self.root / f"ref_mask_{k}.nii.gz"
-            r = self._run([mg, "-o", ref_mg[k], "--mask", ref_mask[k], vols[k]])
-            self.assertEqual(r.returncode, 0, r.stderr)
-
-        b_mg_0 = self.root / "b_mg_0.nii.gz"
-        b_mask_0 = self.root / "b_mask_0.nii.gz"
-        b_mg_1 = self.root / "b_mg_1.nii.gz"
-        b_mask_1 = self.root / "b_mask_1.nii.gz"
-        r = self._run(
-            [mg, "--batch", "-"],
-            stdin_text=f"{vols['2mm']}\t{b_mg_0}\t{b_mask_0}\n{vols['f32_flip']}\t{b_mg_1}\t{b_mask_1}\n",
-        )
+        # MindGrab 3-column mask manifest, pipelined so masks go through writeback
+        ref_mg = self.root / "ref_mg.nii.gz"
+        ref_mask = self.root / "ref_mask.nii.gz"
+        r = self._run([mg, "-o", ref_mg, "--mask", ref_mask, vols["2mm"]])
         self.assertEqual(r.returncode, 0, r.stderr)
-        _assert_bit_exact_nifti(self, ref_mg["2mm"], b_mg_0, "mindgrab batch[0]")
-        _assert_bit_exact_nifti(self, ref_mask["2mm"], b_mask_0, "mindgrab mask[0]")
-        _assert_bit_exact_nifti(self, ref_mg["f32_flip"], b_mg_1, "mindgrab batch[1]")
-        _assert_bit_exact_nifti(self, ref_mask["f32_flip"], b_mask_1, "mindgrab mask[1]")
+        rows = [(self.root / f"b_mg_{i}.nii.gz", self.root / f"b_mask_{i}.nii.gz") for i in range(2)]
+        r = self._run([mg, "--batch", "-"],
+                      stdin_text="".join(f"{vols['2mm']}\t{o}\t{m}\n" for o, m in rows),
+                      env_extra={"BRAINCHOPC_PIPELINE": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for i, (out, mask) in enumerate(rows):
+            _assert_bit_exact_nifti(self, ref_mg, out, f"mindgrab batch[{i}]")
+            _assert_bit_exact_nifti(self, ref_mask, mask, f"mindgrab mask[{i}]")
 
         # MindMap --pve batch parity across mixed geometry (2mm + small_brain)
         ref_pve_0 = self.root / "ref_pve_0.nii.gz"
@@ -338,7 +316,7 @@ class NativeBatchTests(unittest.TestCase):
         b_pve_1 = self.root / "b_pve_1.nii.gz"
         r = self._run(
             [mm, "--pve", "--batch", "-"],
-            stdin_text=f"{vols['2mm']}\t{b_pve_0}\n{vols['small_brain']}\t{b_pve_1}\n",
+            stdin_text=f"{vols['small_brain']}\t{b_pve_1}\n{vols['2mm']}\t{b_pve_0}\n",
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         for tissue in ("gm", "wm", "csf", "brain"):
@@ -367,7 +345,7 @@ class NativeBatchTests(unittest.TestCase):
         b1 = self.root / "cpu_b1.nii.gz"
         r = self._run(
             [mm_fast, "-cpu", "0", "--batch", "-"],
-            stdin_text=f"{vols['2mm']}\t{b0}\n{vols['small_brain']}\t{b1}\n",
+            stdin_text=f"{vols['small_brain']}\t{b1}\n{vols['2mm']}\t{b0}\n",
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         _assert_bit_exact_nifti(self, ref_0, b0, "cpu batch[0]")

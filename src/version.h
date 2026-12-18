@@ -3,7 +3,7 @@
 
 /*
  * THE version string. Everything that reports one derives it from here:
- * `bc_cli_help` prints it, `run_model` prints it once per run (so a browser
+ * `bc_cli_help` prints it, `run_cli` prints it once per run (so a browser
  * console shows it too), `js/scripts/copy-wasm.mjs` refuses to build if
  * `js/package.json` has drifted from it, and `scripts/package_macos.sh` takes
  * its default installer version from it.

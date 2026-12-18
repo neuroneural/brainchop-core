@@ -118,8 +118,8 @@ class BrainchopApiTests(unittest.TestCase):
                     cols = line.split("\t")
                     out_p = cols[1]
                     Path(out_p).write_bytes(label_nii)
-                    if len(cols) >= 3:
-                        Path(cols[2]).write_bytes(make_tiny_nifti((4, 5, 6), datatype=2, fill=1))
+                    if "--mask" in cmd:
+                        Path(out_p[:-4] + "_mask.nii").write_bytes(make_tiny_nifti((4, 5, 6), datatype=2, fill=1))
                     if "--export-classes" in cmd:
                         base = out_p[:-4]
                         for c in range(2):

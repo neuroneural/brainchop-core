@@ -672,16 +672,56 @@ export function maskMindGrabVolume(
       return { data: out, sclSlope: outSlope, sclInter: outInter }
     }
 
-    const out = data.slice()
-    if (out.length > 0) {
-      let bg = out[0]
+    const n = data.length
+    const Ctor = data.constructor as {
+      new (length: number): Exclude<NiftiTypedArray, BigInt64Array | BigUint64Array>
+    }
+    const out = new Ctor(n)
+    if (n > 0) {
+      const numData = data as Exclude<NiftiTypedArray, BigInt64Array | BigUint64Array>
+      let bg = numData[0]
       if (descending) {
-        for (let i = 1; i < out.length; i++) if (out[i] > bg) bg = out[i]
+        for (let i = 1; i < n; i++) if (numData[i] > bg) bg = numData[i]
+      } else if (
+        numData instanceof Uint8Array ||
+        numData instanceof Uint16Array ||
+        numData instanceof Uint32Array
+      ) {
+        if (bg !== 0) {
+          for (let i = 1; i < n; i++) {
+            const v = numData[i]
+            if (v < bg) {
+              bg = v
+              if (bg === 0) break
+            }
+          }
+        }
       } else {
-        for (let i = 1; i < out.length; i++) if (out[i] < bg) bg = out[i]
+        for (let i = 1; i < n; i++) if (numData[i] < bg) bg = numData[i]
       }
-      for (let i = 0; i < out.length; i++) {
-        if (mask[i] === 0) out[i] = bg
+
+      if (bg !== 0) {
+        out.fill(bg)
+      }
+
+      if ((mask.byteOffset & 3) === 0 && n >= 4) {
+        const qLen = n >>> 2
+        const m32 = new Uint32Array(mask.buffer, mask.byteOffset, qLen)
+        for (let q = 0; q < qLen; q++) {
+          if (m32[q] === 0) continue
+          const base = q << 2
+          if (mask[base] !== 0) out[base] = numData[base]
+          if (mask[base + 1] !== 0) out[base + 1] = numData[base + 1]
+          if (mask[base + 2] !== 0) out[base + 2] = numData[base + 2]
+          if (mask[base + 3] !== 0) out[base + 3] = numData[base + 3]
+        }
+        for (let i = qLen << 2; i < n; i++) {
+          if (mask[i] !== 0) out[i] = numData[i]
+        }
+      } else {
+        for (let i = 0; i < n; i++) {
+          if (mask[i] !== 0) out[i] = numData[i]
+        }
       }
     }
     return { data: out, sclSlope: outSlope, sclInter: outInter }

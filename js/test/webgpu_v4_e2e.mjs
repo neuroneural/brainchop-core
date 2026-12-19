@@ -55,6 +55,7 @@ for (const f of [
 for (const f of ['t1_crop.nii.gz', 't1_2mm.nii.gz']) {
   copyFileSync(join(repo, 'test', f), join(stage, f))
 }
+copyFileSync(join(here, '..', 'src', 'webgpu', 'conform-volume.js'), join(stage, 'conform-volume.js'))
 writeFileSync(join(stage, 'index.html'), '<!doctype html><title>brainchop WebGPU V4 E2E</title>')
 
 const mime = {
@@ -238,7 +239,7 @@ try {
     )
   }
 
-  // 3. MindGrab mask + borderMm
+  // 3. MindGrab mask + borderMm (conformed t1_crop + non-conformed int16 t1_2mm)
   {
     const info = await page.evaluate(async ({ origin }) => {
       const { segment } = await import(`${origin}/index.js`)
@@ -254,6 +255,165 @@ try {
     check(
       info.hasMask && intent === 1002 && ones > 500_000,
       `mindgrab mask + borderMm=2: valid binary NIFTI_INTENT_LABEL (${ones} voxels, ${info.elapsedMs} ms)`,
+    )
+
+    const info2mm = await page.evaluate(async ({ origin }) => {
+      const { segment } = await import(`${origin}/index.js`)
+      const buf = await (await fetch(`${origin}/t1_2mm.nii.gz`)).arrayBuffer()
+      const res = await segment(buf, { model: 'mindgrab', backend: 'webgpu', mask: true })
+      await fetch(`${origin}/mg-2mm-img`, { method: 'POST', body: res.image })
+      await fetch(`${origin}/mg-2mm-mask`, { method: 'POST', body: res.mask })
+      return { elapsedMs: Math.round(res.elapsedMs), hasMask: !!res.mask }
+    }, { origin })
+    const img2mm = gunzipSync(received.get('mg-2mm-img'))
+    const mask2mm = gunzipSync(received.get('mg-2mm-mask'))
+    const imgDv = new DataView(img2mm.buffer, img2mm.byteOffset, 352)
+    const maskDv = new DataView(mask2mm.buffer, mask2mm.byteOffset, 352)
+    const nvox2mm = 96 * 128 * 128
+    let maskOnes2mm = 0, invalidMaskBytes = 0
+    for (let i = 352; i < mask2mm.length; i++) {
+      if (mask2mm[i] === 1) maskOnes2mm++
+      else if (mask2mm[i] !== 0) invalidMaskBytes++
+    }
+    check(
+      info2mm.hasMask &&
+      imgDv.getInt16(70, true) === 4 && // DT_INT16 preserved
+      img2mm.byteLength === 352 + nvox2mm * 2 &&
+      maskDv.getInt16(68, true) === 1002 &&
+      maskDv.getInt16(70, true) === 2 &&
+      mask2mm.byteLength === 352 + nvox2mm &&
+      invalidMaskBytes === 0 &&
+      maskOnes2mm > 100_000 && maskOnes2mm < 400_000,
+      `mindgrab native 2mm (t1_2mm): preserved DT_INT16 + binary mask (${maskOnes2mm} brain voxels, ${info2mm.elapsedMs} ms)`,
+    )
+  }
+
+  // 3b. Direct hardware WebGPU compute conform parity (conformVolumeWebGpu vs JS conformVolumeData)
+  {
+    const t1_2mmUncompressed = gunzipSync(readFileSync(join(repo, 'test', 't1_2mm.nii.gz')))
+    writeFileSync(join(stage, 't1_2mm_raw.nii'), t1_2mmUncompressed)
+
+    const gpuConf = await page.evaluate(async ({ origin }) => {
+      const { acquireDevice } = await import(`${origin}/index.js`)
+      const {
+        conformVolumeData,
+        conformVolumeWebGpu,
+        INFERENCE_CONFORM_FHIGH,
+      } = await import(`${origin}/conform-volume.js`)
+
+      const dev = await acquireDevice('mindmap-fast')
+      let liveBytes = 0
+      const origCreateBuffer = dev.createBuffer.bind(dev)
+      dev.createBuffer = (desc) => {
+        const b = origCreateBuffer(desc)
+        const origDestroy = b.destroy.bind(b)
+        liveBytes += b.size
+        let freed = false
+        b.destroy = () => {
+          if (!freed) { liveBytes -= b.size; freed = true }
+          origDestroy()
+        }
+        return b
+      }
+
+      try {
+        const niiBuf = await (await fetch(`${origin}/t1_2mm_raw.nii`)).arrayBuffer()
+        const dv = new DataView(niiBuf, 0, 352)
+        const dims = Array.from({ length: 8 }, (_, i) => dv.getInt16(40 + i * 2, true))
+        const dt = dv.getInt16(70, true)
+        const slope = dv.getFloat32(112, true)
+        const inter = dv.getFloat32(116, true)
+        const affine = [
+          dv.getFloat32(280, true), dv.getFloat32(284, true), dv.getFloat32(288, true), dv.getFloat32(292, true),
+          dv.getFloat32(296, true), dv.getFloat32(300, true), dv.getFloat32(304, true), dv.getFloat32(308, true),
+          dv.getFloat32(312, true), dv.getFloat32(316, true), dv.getFloat32(320, true), dv.getFloat32(324, true),
+          0, 0, 0, 1,
+        ]
+        const mm2Data = new Int16Array(niiBuf, 352, dims[1] * dims[2] * dims[3])
+
+        const ang = (15 * Math.PI) / 180, c = Math.cos(ang), s = Math.sin(ang)
+        const oblAff = [
+          7.0 * c, -7.5 * s, 0.9, -60,
+          7.0 * s,  7.5 * c, -0.7, -55,
+          -0.5,     1.1,     8.5, -58,
+          0, 0, 0, 1,
+        ]
+        let seed = 314159
+        const rnd = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296)
+        const oddDims = [3, 17, 19, 23, 1, 1, 1, 1] // 7429 voxels (odd byte length!)
+        const nOdd = 17 * 19 * 23
+
+        const suite = [
+          {
+            name: 't1_2mm int16',
+            params: { img: mm2Data, datatypeCode: dt, dims, affine, sclSlope: slope, sclInter: inter, fHigh: INFERENCE_CONFORM_FHIGH, rejectConstant: true },
+          },
+          {
+            name: 'odd uint8 oblique',
+            params: { img: Uint8Array.from({ length: nOdd }, () => Math.floor(rnd() * 256)), datatypeCode: 2, dims: oddDims, affine: oblAff, fHigh: INFERENCE_CONFORM_FHIGH },
+          },
+          {
+            name: 'int16 scaled + negative ringing',
+            params: { img: Int16Array.from({ length: nOdd }, (_, i) => (i % 90 === 0 ? -40 : Math.floor(rnd() * 3000))), datatypeCode: 4, dims: oddDims, affine: oblAff, sclSlope: 0.5, sclInter: -5, fHigh: INFERENCE_CONFORM_FHIGH },
+          },
+          {
+            name: 'uint16 --ct Cormack',
+            params: { img: Uint16Array.from({ length: nOdd }, () => Math.floor(rnd() * 2200)), datatypeCode: 512, dims: oddDims, affine: oblAff, sclSlope: 1, sclInter: -1024, ct: true, fHigh: INFERENCE_CONFORM_FHIGH },
+          },
+          {
+            name: 'float32 oblique + NaN',
+            params: { img: Float32Array.from({ length: nOdd }, (_, i) => (i === 11 ? Number.NaN : Math.fround(rnd() * 800 - 15))), datatypeCode: 16, dims: oddDims, affine: oblAff, fHigh: INFERENCE_CONFORM_FHIGH },
+          },
+          {
+            name: 'int16 --comply fallback',
+            params: { img: Int16Array.from({ length: nOdd }, () => Math.floor(rnd() * 500)), datatypeCode: 4, dims: oddDims, affine: oblAff, comply: true, fHigh: INFERENCE_CONFORM_FHIGH },
+          },
+        ]
+
+        const reports = []
+        for (const tc of suite) {
+          const got = await conformVolumeWebGpu(dev, tc.params)
+          const ref = conformVolumeData(tc.params)
+          let maxDiff = 0, diffCount = 0
+          const manualHist = new Uint32Array(256)
+          for (let i = 0; i < ref.img.length; i++) {
+            manualHist[got.img[i]]++
+            const d = Math.abs(got.img[i] - ref.img[i])
+            if (d > 0) {
+              diffCount++
+              if (d > maxDiff) maxDiff = d
+            }
+          }
+          let histExact = true
+          for (let b = 0; b < 256; b++) {
+            if (got.hist[b] !== manualHist[b]) { histExact = false; break }
+          }
+          reports.push({ name: tc.name, maxDiff, diffCount, histExact })
+        }
+
+        let constRejected = false, nanRejected = false
+        try {
+          await conformVolumeWebGpu(dev, { img: new Float32Array(nOdd).fill(9), datatypeCode: 16, dims: oddDims, affine: oblAff, rejectConstant: true })
+        } catch (e) { constRejected = /constant/.test(e.message) }
+        try {
+          await conformVolumeWebGpu(dev, { img: new Float32Array(nOdd).fill(Number.NaN), datatypeCode: 16, dims: oddDims, affine: oblAff, rejectConstant: true })
+        } catch (e) { nanRejected = /no finite/.test(e.message) }
+
+        return { reports, liveBytes, constRejected, nanRejected }
+      } finally {
+        dev.destroy()
+      }
+    }, { origin })
+
+    const allOk =
+      gpuConf.liveBytes === 0 &&
+      gpuConf.constRejected &&
+      gpuConf.nanRejected &&
+      gpuConf.reports.every((r) => r.maxDiff <= 1 && r.histExact)
+    check(
+      allOk,
+      `conformVolumeWebGpu parity across uint8/int16/uint16/float32/oblique/ct/comply (liveBytes=${gpuConf.liveBytes})`,
+      gpuConf.reports.map((r) => `${r.name}:max=${r.maxDiff}(n=${r.diffCount})`).join(', '),
     )
   }
 
@@ -381,6 +541,42 @@ try {
       maxBrainDiff <= 2 / 255 &&
       isMonotonicProgress(info.events),
       `segmentTissues (mindmap, worker=${useWorker}): gm=${gmNz} wm=${wmNz} csf=${csfNz} brain=${brainNz} max|brain-(gm+wm)|=${maxBrainDiff.toFixed(4)} (${info.elapsedMs} ms)`,
+    )
+  }
+
+  // 6b. segmentTissues on non-conformed t1_2mm.nii.gz (native 96x128x128 grid)
+  {
+    const info2mm = await page.evaluate(async ({ origin }) => {
+      const { segmentTissues } = await import(`${origin}/index.js`)
+      const buf = await (await fetch(`${origin}/t1_2mm.nii.gz`)).arrayBuffer()
+      const events = []
+      const res = await segmentTissues(buf, {
+        model: 'mindmap',
+        backend: 'webgpu',
+        onProgress: (ev) => events.push(ev),
+      })
+      for (const k of ['gm', 'wm', 'csf', 'brain']) {
+        await fetch(`${origin}/tissues-2mm-${k}`, { method: 'POST', body: res.tissues[k] })
+      }
+      return { elapsedMs: Math.round(res.elapsedMs), events }
+    }, { origin })
+    const nvox2mm = 96 * 128 * 128
+    const maps2mm = {}
+    for (const k of ['gm', 'wm', 'csf', 'brain']) {
+      const raw = gunzipSync(received.get(`tissues-2mm-${k}`))
+      assert.equal(raw.byteLength, 352 + nvox2mm, `tissues 2mm ${k} byteLength`)
+      maps2mm[k] = raw.subarray(352)
+    }
+    let brainNz2mm = 0, maxDiff2mm = 0
+    for (let i = 0; i < nvox2mm; i++) {
+      const g = maps2mm.gm[i] / 255, w = maps2mm.wm[i] / 255, b = maps2mm.brain[i] / 255
+      if (b > 0) brainNz2mm++
+      const d = Math.abs(b - Math.min(1, g + w))
+      if (d > maxDiff2mm) maxDiff2mm = d
+    }
+    check(
+      brainNz2mm > 100_000 && maxDiff2mm <= 3 / 255 && isMonotonicProgress(info2mm.events),
+      `segmentTissues native 2mm (t1_2mm): brain=${brainNz2mm} max|brain-(gm+wm)|=${maxDiff2mm.toFixed(4)} (${info2mm.elapsedMs} ms)`,
     )
   }
 

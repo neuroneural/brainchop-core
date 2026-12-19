@@ -55,13 +55,18 @@ import {
 } from '../src/webgpu/nifti.ts'
 import {
   conformVolumeData,
+  conformVolumeWebGpu,
+  DISPLAY_CONFORM_FHIGH,
   INFERENCE_CONFORM_FHIGH,
   hounsfieldToCormackInPlace,
+  scaleIntensityFullRangeInPlace,
+  computeConformAffine,
 } from '../src/webgpu/conform-volume.js'
 import {
   BWLabeler,
   largestBinaryComponent26,
   growMaskBorderMm,
+  releaseBwLabelScratch,
 } from '../src/webgpu/bwlabels.js'
 import { resliceVolumeData, invertAffine4x4, mulAffine4x4 } from '../src/webgpu/reslice-volume.js'
 import { computeQuantiles, computeLinearQuantiles } from '../src/webgpu/tensor-utils.js'
@@ -2118,4 +2123,926 @@ test('checkSupport/acquireDevice timeouts, auto failover on device-lost (null/re
     else delete globalThis.crossOriginIsolated
     try { rmSync(tmpDir, { recursive: true, force: true }) } catch {}
   }
+})
+
+// ---------------------------------------------------------------------------
+// 9. Conform, fused 256-bin quantile histogram, scanline Union-Find CCL, and
+//    reslice foreground bbox clipping bit-exact parity vs unoptimized references
+// ---------------------------------------------------------------------------
+test('conformVolumeData + fused 256-bin histogram match 5-pass reference bit-for-bit across all datatypes, affines, --ct, and --comply', async () => {
+  // Verbatim unoptimized 5-pass reference implementation (origin/main @ 4d26d3b)
+  function conformVolumeDataRef({
+    img,
+    datatypeCode,
+    dims,
+    affine,
+    sclSlope = 1,
+    sclInter = 0,
+    toRAS = false,
+    isLinear = true,
+    asFloat32 = false,
+    fHigh = DISPLAY_CONFORM_FHIGH,
+    inferenceFHigh = null,
+    ct = false,
+    comply = false,
+    rejectConstant = false,
+  }) {
+    let nx = dims[1] | 0, ny = dims[2] | 0, nz = dims[3] | 0
+    let flatAffine = Array.isArray(affine[0]) ? affine.flat() : Array.from(affine)
+    const raw = img
+    const nvox = nx * ny * nz
+    const hasScaling = Number.isFinite(sclSlope) && sclSlope !== 0
+    const slope = hasScaling ? sclSlope : 1
+    const inter = hasScaling && Number.isFinite(sclInter) ? sclInter : 0
+    let vol = new Float32Array(nvox)
+    const isBigInt = raw instanceof BigInt64Array || raw instanceof BigUint64Array
+    let finiteCount = 0, rawMin = Infinity, rawMax = -Infinity
+    for (let i = 0; i < nvox; i++) {
+      const rv = isBigInt ? Number(raw[i]) : raw[i]
+      const v = slope === 1 && inter === 0 && !isBigInt ? rv : rv * slope + inter
+      if (Number.isFinite(v)) {
+        vol[i] = v
+        finiteCount++
+        if (rv < rawMin) rawMin = rv
+        if (rv > rawMax) rawMax = rv
+      } else {
+        vol[i] = 0
+      }
+    }
+    if (finiteCount === 0) throw new Error(rejectConstant ? 'brainchop-core: input has no finite voxels' : 'Input volume contains no finite voxel values.')
+    if (rejectConstant && rawMin === rawMax) throw new Error(`brainchop-core: input image is constant (all ${finiteCount} finite voxels equal ${rawMin}; zero contrast)`)
+    if (ct) hounsfieldToCormackInPlace(vol)
+    if (comply) {
+      scaleIntensityFullRangeInPlace(vol)
+      const rasAffine = computeConformAffine(nx, ny, nz, flatAffine, true)
+      const rasOutToIn = mulAffine4x4(invertAffine4x4(flatAffine), rasAffine)
+      let rasSameGrid = nx === 256 && ny === 256 && nz === 256
+      for (let r = 0; r < 3 && rasSameGrid; r++) {
+        const r4 = r * 4
+        let shift = Math.abs(rasOutToIn[r4 + 3])
+        for (let c = 0; c < 3; c++) shift += Math.abs(rasOutToIn[r4 + c] - (r === c ? 1 : 0)) * 255
+        rasSameGrid = shift < 1e-3
+      }
+      if (!rasSameGrid) {
+        const rasVol = new Float32Array(256 * 256 * 256)
+        let fillVal = vol[0]
+        for (let i = 1; i < vol.length; i++) if (vol[i] < fillVal) fillVal = vol[i]
+        if (fillVal !== 0) rasVol.fill(fillVal)
+        const nxy = nx * ny, nxM1 = nx - 1, nyM1 = ny - 1, nzM1 = nz - 1
+        let outIdx = 0
+        for (let z = 0; z < 256; z++) {
+          const zx = z * rasOutToIn[2] + rasOutToIn[3], zy = z * rasOutToIn[6] + rasOutToIn[7], zz = z * rasOutToIn[10] + rasOutToIn[11]
+          for (let y = 0; y < 256; y++) {
+            const bx = y * rasOutToIn[1] + zx, by = y * rasOutToIn[5] + zy, bz = y * rasOutToIn[9] + zz
+            for (let x = 0; x < 256; x++, outIdx++) {
+              const fxp = x * rasOutToIn[0] + bx, fyp = x * rasOutToIn[4] + by, fzp = x * rasOutToIn[8] + bz
+              const ix = Math.floor(fxp), iy = Math.floor(fyp), iz = Math.floor(fzp)
+              if (ix < 0 || iy < 0 || iz < 0 || ix >= nxM1 || iy >= nyM1 || iz >= nzM1) continue
+              const dx = fxp - ix, dy = fyp - iy, dz = fzp - iz
+              const wx0 = 1 - dx, wy0 = 1 - dy, wz0 = 1 - dz
+              const p = ix + iy * nx + iz * nxy
+              const v00 = vol[p] * wx0 + vol[p + 1] * dx
+              const v10 = vol[p + nx] * wx0 + vol[p + nx + 1] * dx
+              const v01 = vol[p + nxy] * wx0 + vol[p + nxy + 1] * dx
+              const v11 = vol[p + nx + nxy] * wx0 + vol[p + nx + nxy + 1] * dx
+              rasVol[outIdx] = (v00 * wy0 + v10 * dy) * wz0 + (v01 * wy0 + v11 * dy) * dz
+            }
+          }
+        }
+        vol = rasVol
+      }
+      nx = 256; ny = 256; nz = 256; flatAffine = rasAffine
+    }
+
+    let vMin = Infinity, vMax = -Infinity, nzCount = 0, nltz = 0
+    for (let i = 0; i < vol.length; i++) {
+      let v = vol[i]
+      if (!Number.isFinite(v)) { v = 0; vol[i] = 0 }
+      if (v < vMin) vMin = v
+      if (v > vMax) vMax = v
+      if (v >= 1e-15 || v <= -1e-15) nzCount++
+      if (v < 0) nltz++
+    }
+    let srcMin = vMin
+    if (srcMin < 0 && (100 * nltz) / vol.length < 2.0) srcMin = 0
+    const binSize = Math.fround((vMax - srcMin) / 1000)
+    let hist = null
+    if (binSize > 0) {
+      hist = new Uint32Array(1000)
+      for (let i = 0; i < vol.length; i++) {
+        const r = Math.fround((vol[i] - srcMin) / binSize)
+        hist[r <= 0 ? 0 : r >= 999 ? 999 : Math.trunc(r)]++
+      }
+    }
+    const resolveScale = (fh) => {
+      if (!hist || !(binSize > 0)) return { srcMin, scale: 1, degenerate: true }
+      const tailFrac = Math.max(0, Math.min(1, 1 - fh))
+      const nth = vol.length - Math.floor(tailFrac * nzCount)
+      let cum = 0, idx = 0
+      for (; idx < 999; idx++) {
+        cum += hist[idx]
+        if (cum + hist[idx + 1] >= nth) break
+      }
+      const srcMax = Math.fround(idx * binSize + srcMin)
+      return { srcMin, scale: srcMin !== srcMax ? Math.fround(255 / (srcMax - srcMin)) : 1, degenerate: false }
+    }
+    const displayInfo = resolveScale(fHigh)
+    const inferInfo = inferenceFHigh != null && !asFloat32 ? resolveScale(inferenceFHigh) : null
+    const needDual = Boolean(inferInfo && !displayInfo.degenerate && inferInfo.scale !== displayInfo.scale)
+    const outAffine = computeConformAffine(nx, ny, nz, flatAffine, toRAS)
+    const outToIn = mulAffine4x4(invertAffine4x4(flatAffine), outAffine)
+    let sameGrid = nx === 256 && ny === 256 && nz === 256
+    for (let r = 0; r < 3 && sameGrid; r++) {
+      const r4 = r * 4
+      let shift = Math.abs(outToIn[r4 + 3])
+      for (let c = 0; c < 3; c++) shift += Math.abs(outToIn[r4 + c] - (r === c ? 1 : 0)) * 255
+      sameGrid = shift < 1e-3
+    }
+    const outImg = asFloat32 ? new Float32Array(256 * 256 * 256) : new Uint8Array(256 * 256 * 256)
+    let inferenceImg = null
+    const clampS = (v, sm, sc) => { const s = sc * (v - sm); return s <= 0 ? 0 : s >= 255 ? 255 : Math.fround(s) }
+    if (needDual) {
+      inferenceImg = new Uint8Array(256 * 256 * 256)
+      const sm = displayInfo.srcMin, ds = displayInfo.scale, is = inferInfo.scale
+      if (sameGrid) {
+        for (let i = 0; i < outImg.length; i++) {
+          const vd = clampS(vol[i], sm, ds); outImg[i] = vd <= 0 ? 0 : vd >= 255 ? 255 : Math.round(vd)
+          const vi = clampS(vol[i], sm, is); inferenceImg[i] = vi <= 0 ? 0 : vi >= 255 ? 255 : Math.round(vi)
+        }
+      } else {
+        const fd = clampS(vMin, sm, ds); if (fd !== 0) outImg.fill(Math.min(255, Math.max(0, Math.round(fd))))
+        const fi = clampS(vMin, sm, is); if (fi !== 0) inferenceImg.fill(Math.min(255, Math.max(0, Math.round(fi))))
+        const nxy = nx * ny, nxM1 = nx - 1, nyM1 = ny - 1, nzM1 = nz - 1
+        let outIdx = 0
+        for (let z = 0; z < 256; z++) {
+          const zx = z * outToIn[2] + outToIn[3], zy = z * outToIn[6] + outToIn[7], zz = z * outToIn[10] + outToIn[11]
+          for (let y = 0; y < 256; y++) {
+            const bx = y * outToIn[1] + zx, by = y * outToIn[5] + zy, bz = y * outToIn[9] + zz
+            for (let x = 0; x < 256; x++, outIdx++) {
+              if (isLinear) {
+                const fxp = x * outToIn[0] + bx, fyp = x * outToIn[4] + by, fzp = x * outToIn[8] + bz
+                const ix = Math.floor(fxp), iy = Math.floor(fyp), iz = Math.floor(fzp)
+                if (ix < 0 || iy < 0 || iz < 0 || ix >= nxM1 || iy >= nyM1 || iz >= nzM1) continue
+                const p = ix + iy * nx + iz * nxy
+                const r000 = vol[p], r100 = vol[p + 1], r010 = vol[p + nx], r110 = vol[p + nx + 1]
+                const r001 = vol[p + nxy], r101 = vol[p + nxy + 1], r011 = vol[p + nx + nxy], r111 = vol[p + nx + nxy + 1]
+                if (r000 <= sm && r100 <= sm && r010 <= sm && r110 <= sm && r001 <= sm && r101 <= sm && r011 <= sm && r111 <= sm) {
+                  outImg[outIdx] = 0; inferenceImg[outIdx] = 0; continue
+                }
+                const dx = fxp - ix, dy = fyp - iy, dz = fzp - iz, wx0 = 1 - dx, wy0 = 1 - dy, wz0 = 1 - dz
+                const d00 = clampS(r000, sm, ds) * wx0 + clampS(r100, sm, ds) * dx
+                const d10 = clampS(r010, sm, ds) * wx0 + clampS(r110, sm, ds) * dx
+                const d01 = clampS(r001, sm, ds) * wx0 + clampS(r101, sm, ds) * dx
+                const d11 = clampS(r011, sm, ds) * wx0 + clampS(r111, sm, ds) * dx
+                const vd = Math.fround((d00 * wy0 + d10 * dy) * wz0 + (d01 * wy0 + d11 * dy) * dz)
+                outImg[outIdx] = vd <= 0 ? 0 : vd >= 255 ? 255 : Math.floor(vd + 0.5)
+                const i00 = clampS(r000, sm, is) * wx0 + clampS(r100, sm, is) * dx
+                const i10 = clampS(r010, sm, is) * wx0 + clampS(r110, sm, is) * dx
+                const i01 = clampS(r001, sm, is) * wx0 + clampS(r101, sm, is) * dx
+                const i11 = clampS(r011, sm, is) * wx0 + clampS(r111, sm, is) * dx
+                const vi = Math.fround((i00 * wy0 + i10 * dy) * wz0 + (i01 * wy0 + i11 * dy) * dz)
+                inferenceImg[outIdx] = vi <= 0 ? 0 : vi >= 255 ? 255 : Math.floor(vi + 0.5)
+              } else {
+                const ix = Math.round(x * outToIn[0] + bx), iy = Math.round(x * outToIn[4] + by), iz = Math.round(x * outToIn[8] + bz)
+                if (ix < 0 || iy < 0 || iz < 0 || ix >= nx || iy >= ny || iz >= nz) continue
+                const rv = vol[ix + iy * nx + iz * nxy]
+                const vd = clampS(rv, sm, ds); outImg[outIdx] = vd <= 0 ? 0 : vd >= 255 ? 255 : Math.floor(vd + 0.5)
+                const vi = clampS(rv, sm, is); inferenceImg[outIdx] = vi <= 0 ? 0 : vi >= 255 ? 255 : Math.floor(vi + 0.5)
+              }
+            }
+          }
+        }
+      }
+    } else {
+      if (displayInfo.degenerate) {
+        for (let i = 0; i < vol.length; i++) { const v = vol[i]; vol[i] = v <= 0 ? 0 : v >= 255 ? 255 : v }
+      } else {
+        for (let i = 0; i < vol.length; i++) { const s = displayInfo.scale * (vol[i] - displayInfo.srcMin); vol[i] = s <= 0 ? 0 : s >= 255 ? 255 : s }
+      }
+      if (sameGrid) {
+        if (asFloat32) for (let i = 0; i < outImg.length; i++) outImg[i] = vol[i] * (1 / 255)
+        else for (let i = 0; i < outImg.length; i++) { const v = vol[i]; outImg[i] = v <= 0 ? 0 : v >= 255 ? 255 : Math.round(v) }
+      } else {
+        let fillVal = vol[0]
+        for (let i = 1; i < vol.length; i++) if (vol[i] < fillVal) fillVal = vol[i]
+        if (fillVal !== 0) outImg.fill(asFloat32 ? fillVal * (1 / 255) : Math.min(255, Math.max(0, Math.round(fillVal))))
+        const nxy = nx * ny, nxM1 = nx - 1, nyM1 = ny - 1, nzM1 = nz - 1, inv255 = 1 / 255
+        let outIdx = 0
+        for (let z = 0; z < 256; z++) {
+          const zx = z * outToIn[2] + outToIn[3], zy = z * outToIn[6] + outToIn[7], zz = z * outToIn[10] + outToIn[11]
+          for (let y = 0; y < 256; y++) {
+            const bx = y * outToIn[1] + zx, by = y * outToIn[5] + zy, bz = y * outToIn[9] + zz
+            for (let x = 0; x < 256; x++, outIdx++) {
+              if (isLinear) {
+                const fxp = x * outToIn[0] + bx, fyp = x * outToIn[4] + by, fzp = x * outToIn[8] + bz
+                const ix = Math.floor(fxp), iy = Math.floor(fyp), iz = Math.floor(fzp)
+                if (ix < 0 || iy < 0 || iz < 0 || ix >= nxM1 || iy >= nyM1 || iz >= nzM1) continue
+                const dx = fxp - ix, dy = fyp - iy, dz = fzp - iz, wx0 = 1 - dx, wy0 = 1 - dy, wz0 = 1 - dz
+                const p = ix + iy * nx + iz * nxy
+                const v00 = vol[p] * wx0 + vol[p + 1] * dx, v10 = vol[p + nx] * wx0 + vol[p + nx + 1] * dx
+                const v01 = vol[p + nxy] * wx0 + vol[p + nxy + 1] * dx, v11 = vol[p + nx + nxy] * wx0 + vol[p + nx + nxy + 1] * dx
+                const v = (v00 * wy0 + v10 * dy) * wz0 + (v01 * wy0 + v11 * dy) * dz
+                if (asFloat32) outImg[outIdx] = v <= 0 ? 0 : v >= 255 ? 1 : v * inv255
+                else { const vf = Math.fround(v); outImg[outIdx] = vf <= 0 ? 0 : vf >= 255 ? 255 : Math.floor(vf + 0.5) }
+              } else {
+                const ix = Math.round(x * outToIn[0] + bx), iy = Math.round(x * outToIn[4] + by), iz = Math.round(x * outToIn[8] + bz)
+                if (ix < 0 || iy < 0 || iz < 0 || ix >= nx || iy >= ny || iz >= nz) continue
+                const v = vol[ix + iy * nx + iz * nxy]
+                if (asFloat32) outImg[outIdx] = v <= 0 ? 0 : v >= 255 ? 1 : v * inv255
+                else outImg[outIdx] = v <= 0 ? 0 : v >= 255 ? 255 : Math.floor(v + 0.5)
+              }
+            }
+          }
+        }
+      }
+    }
+    return { img: outImg, inferenceImg, affine: outAffine }
+  }
+
+  const assertExactConform = (label, params) => {
+    const got = conformVolumeData(params)
+    const ref = conformVolumeDataRef(params)
+    assert.deepEqual(got.affine, ref.affine, `${label}: affine mismatch`)
+    assert.equal(got.img.length, ref.img.length, `${label}: length mismatch`)
+    let diffs = 0
+    for (let i = 0; i < ref.img.length; i++) {
+      if (got.img[i] !== ref.img[i]) diffs++
+    }
+    assert.equal(diffs, 0, `${label}: expected 0 voxel diffs vs 5-pass reference, got ${diffs}`)
+
+    if (!params.asFloat32) {
+      assert.ok(got.hist instanceof Uint32Array && got.hist.length === 256, `${label}: missing fused 256-bin hist`)
+      const manualHist = new Uint32Array(256)
+      for (let i = 0; i < got.img.length; i++) manualHist[got.img[i]]++
+      assert.deepEqual(Array.from(got.hist), Array.from(manualHist), `${label}: fused hist mismatch`)
+      assert.deepEqual(
+        computeQuantiles(got.img, 0.05, 0.95, got.hist),
+        computeQuantiles(got.img, 0.05, 0.95),
+        `${label}: computeQuantiles fused hist mismatch`,
+      )
+      assert.deepEqual(
+        computeLinearQuantiles(got.img, 0.02, 0.98, got.hist),
+        computeLinearQuantiles(got.img, 0.02, 0.98),
+        `${label}: computeLinearQuantiles fused hist mismatch`,
+      )
+    } else {
+      assert.equal(got.hist, null)
+    }
+
+    if (params.inferenceFHigh != null) {
+      assert.equal(Boolean(got.inferenceImg), Boolean(ref.inferenceImg), `${label}: inferenceImg presence`)
+      if (ref.inferenceImg) {
+        let infDiffs = 0
+        for (let i = 0; i < ref.inferenceImg.length; i++) {
+          if (got.inferenceImg[i] !== ref.inferenceImg[i]) infDiffs++
+        }
+        assert.equal(infDiffs, 0, `${label}: inferenceImg voxel diffs=${infDiffs}`)
+      }
+    }
+  }
+
+  // 1. Real NIfTI test fixtures: t1_crop (256^3 uint8 sameGrid) and t1_2mm (96x128x128 int16)
+  const crop = readNifti1(gunzipSync(readFileSync(join(repoRoot, 'test', 't1_crop.nii.gz'))))
+  assertExactConform('t1_crop (256^3 uint8 sameGrid)', {
+    img: crop.data, datatypeCode: crop.header.datatypeCode, dims: crop.header.dims,
+    affine: crop.header.affine, sclSlope: crop.header.sclSlope, sclInter: crop.header.sclInter,
+    fHigh: INFERENCE_CONFORM_FHIGH, rejectConstant: true,
+  })
+
+  const mm2 = readNifti1(gunzipSync(readFileSync(join(repoRoot, 'test', 't1_2mm.nii.gz'))))
+  assertExactConform('t1_2mm (96x128x128 int16 X-orthogonal)', {
+    img: mm2.data, datatypeCode: mm2.header.datatypeCode, dims: mm2.header.dims,
+    affine: mm2.header.affine, sclSlope: mm2.header.sclSlope, sclInter: mm2.header.sclInter,
+    fHigh: INFERENCE_CONFORM_FHIGH, rejectConstant: true,
+  })
+
+  // 2. All datatypes + all 3 orthogonal inner-axis specializations + oblique anisotropic + flags
+  const affX = [8, 0, 0, -60, 0, 8, 0, -60, 0, 0, 8, -60, 0, 0, 0, 1]      // Conform X -> source X
+  const affY = [0, 0, 8, -60, -8, 0, 0, 60, 0, -8, 0, 60, 0, 0, 0, 1]      // Conform X -> source Y (sagittal)
+  const affZ = [0, 8, 0, -60, 0, 0, 8, -60, -8, 0, 0, 60, 0, 0, 0, 1]      // Conform X -> source Z
+  const ang = (14 * Math.PI) / 180, ca = Math.cos(ang), sa = Math.sin(ang)
+  const affObl = [
+    6.5 * ca, -7.2 * sa, 1.1, -55,
+    6.5 * sa,  7.2 * ca, -0.8, -50,
+    -0.6,      1.3,      9.4, -62,
+    0, 0, 0, 1,
+  ]
+
+  let seed = 7712345
+  const nextRand = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296)
+
+  const smallDims = [3, 13, 15, 11, 1, 1, 1, 1]
+  const nSmall = 13 * 15 * 11
+  assertExactConform('uint8 Y-orthogonal sagittal', {
+    img: Uint8Array.from({ length: nSmall }, () => Math.floor(nextRand() * 256)),
+    datatypeCode: NIFTI_DT.UINT8, dims: smallDims, affine: affY, fHigh: INFERENCE_CONFORM_FHIGH,
+  })
+  assertExactConform('int8 Z-orthogonal signed', {
+    img: Int8Array.from({ length: nSmall }, (_, i) => (i % 60 === 0 ? -12 : Math.floor(nextRand() * 120))),
+    datatypeCode: NIFTI_DT.INT8, dims: smallDims, affine: affZ, sclSlope: 1.5, sclInter: -4, fHigh: INFERENCE_CONFORM_FHIGH,
+  })
+  // Large (>= 16384 voxels) int16 & uint16 exercise the 65536-bin LUT path!
+  const lut16Dims = [3, 28, 26, 24, 1, 1, 1, 1] // 17,472 voxels >= 16384
+  const nLut16 = 28 * 26 * 24
+  assertExactConform('int16 65536-bin LUT (<2% negative ringing floored)', {
+    img: Int16Array.from({ length: nLut16 }, (_, i) => (i % 100 === 0 ? -35 : Math.floor(nextRand() * 2500))),
+    datatypeCode: NIFTI_DT.INT16, dims: lut16Dims, affine: affObl, sclSlope: 0.75, sclInter: -2, fHigh: INFERENCE_CONFORM_FHIGH,
+  })
+  assertExactConform('int16 65536-bin LUT (>=2% negative + negative sclSlope)', {
+    img: Int16Array.from({ length: nLut16 }, () => Math.floor(nextRand() * 4000 - 1500)),
+    datatypeCode: NIFTI_DT.INT16, dims: lut16Dims, affine: affX, sclSlope: -0.5, sclInter: 200, fHigh: INFERENCE_CONFORM_FHIGH,
+  })
+  assertExactConform('uint16 65536-bin LUT + --ct Cormack', {
+    img: Uint16Array.from({ length: nLut16 }, () => Math.floor(nextRand() * 2400)),
+    datatypeCode: NIFTI_DT.UINT16, dims: lut16Dims, affine: affObl, sclSlope: 1, sclInter: -1024, ct: true, fHigh: INFERENCE_CONFORM_FHIGH,
+  })
+  const f32Data = Float32Array.from({ length: nSmall }, (_, i) =>
+    i === 5 ? Number.NaN : i === 9 ? Number.POSITIVE_INFINITY : Math.fround(nextRand() * 500 - 8),
+  )
+  assertExactConform('float32 oblique with NaN/Inf sanitization', {
+    img: f32Data.slice(), datatypeCode: NIFTI_DT.FLOAT32, dims: smallDims, affine: affObl, fHigh: INFERENCE_CONFORM_FHIGH,
+  })
+  assertExactConform('float32 --ct + --comply', {
+    img: Float32Array.from({ length: nSmall }, () => Math.fround(nextRand() * 1400 - 1050)),
+    datatypeCode: NIFTI_DT.FLOAT32, dims: smallDims, affine: affObl, ct: true, comply: true, fHigh: INFERENCE_CONFORM_FHIGH,
+  })
+  assertExactConform('int32 + dual output (fHigh=0.999, inferenceFHigh=0.98)', {
+    img: Int32Array.from({ length: nSmall }, (_, i) => (i % 40 === 0 ? 9000 : Math.floor(nextRand() * 1000))),
+    datatypeCode: NIFTI_DT.INT32, dims: smallDims, affine: affObl, fHigh: 0.999, inferenceFHigh: 0.98,
+  })
+  assertExactConform('int64 BigInt64Array + nearest-neighbor + toRAS', {
+    img: BigInt64Array.from({ length: nSmall }, (_, i) => BigInt(i * 3 - 50)),
+    datatypeCode: NIFTI_DT.INT64, dims: smallDims, affine: affObl, toRAS: true, isLinear: false, fHigh: INFERENCE_CONFORM_FHIGH,
+  })
+  assertExactConform('float64 + asFloat32', {
+    img: Float64Array.from({ length: nSmall }, () => nextRand() * 300),
+    datatypeCode: NIFTI_DT.FLOAT64, dims: smallDims, affine: affObl, asFloat32: true, fHigh: INFERENCE_CONFORM_FHIGH,
+  })
+
+  // 3. conformVolumeWebGpu fallback & zero-leak temporary buffer destruction when queue.submit is a no-op
+  const origBufUsage = globalThis.GPUBufferUsage
+  const origMapMode = globalThis.GPUMapMode
+  const origStage = globalThis.GPUShaderStage
+  globalThis.GPUBufferUsage = { MAP_READ: 1, COPY_SRC: 4, COPY_DST: 8, UNIFORM: 64, STORAGE: 128 }
+  globalThis.GPUMapMode = { READ: 1 }
+  globalThis.GPUShaderStage = { COMPUTE: 4 }
+  try {
+    let liveBytes = 0
+    const mockDevice = {
+      limits: { maxStorageBufferBindingSize: 256 * 1048576, maxBufferSize: 256 * 1048576 },
+      pushErrorScope: () => {},
+      popErrorScope: async () => null,
+      createShaderModule: () => ({}),
+      createBindGroupLayout: () => ({}),
+      createPipelineLayout: () => ({}),
+      createComputePipelineAsync: async () => ({}),
+      createBindGroup: () => ({}),
+      createBuffer: ({ size }) => {
+        liveBytes += size
+        const ab = new ArrayBuffer(size)
+        let destroyed = false
+        return {
+          size,
+          mapAsync: async () => {},
+          getMappedRange: () => ab,
+          unmap: () => {},
+          destroy: () => { if (!destroyed) { liveBytes -= size; destroyed = true } },
+        }
+      },
+      createCommandEncoder: () => ({
+        clearBuffer: () => {},
+        beginComputePass: () => ({ setPipeline: () => {}, setBindGroup: () => {}, dispatchWorkgroups: () => {}, end: () => {} }),
+        copyBufferToBuffer: () => {},
+        finish: () => ({}),
+      }),
+      queue: { writeBuffer: () => {}, submit: () => {} },
+    }
+
+    const gpuFallbackRes = await conformVolumeWebGpu(mockDevice, {
+      img: mm2.data, datatypeCode: mm2.header.datatypeCode, dims: mm2.header.dims,
+      affine: mm2.header.affine, sclSlope: mm2.header.sclSlope, sclInter: mm2.header.sclInter,
+      fHigh: INFERENCE_CONFORM_FHIGH, rejectConstant: true,
+    })
+    const cpuRefRes = conformVolumeData({
+      img: mm2.data, datatypeCode: mm2.header.datatypeCode, dims: mm2.header.dims,
+      affine: mm2.header.affine, sclSlope: mm2.header.sclSlope, sclInter: mm2.header.sclInter,
+      fHigh: INFERENCE_CONFORM_FHIGH, rejectConstant: true,
+    })
+    assert.equal(liveBytes, 0, 'conformVolumeWebGpu must destroy all temporary GPUBuffers')
+    assert.deepEqual(gpuFallbackRes.img, cpuRefRes.img)
+    assert.deepEqual(Array.from(gpuFallbackRes.hist), Array.from(cpuRefRes.hist))
+
+    // Constant / all-NaN rejection still throws synchronously/cleanly before touching GPU
+    await assert.rejects(
+      () => conformVolumeWebGpu(mockDevice, {
+        img: new Int16Array(nLut16).fill(42),
+        datatypeCode: NIFTI_DT.INT16, dims: lut16Dims, affine: affX, rejectConstant: true,
+      }),
+      /input image is constant/,
+    )
+    assert.equal(liveBytes, 0)
+  } finally {
+    globalThis.GPUBufferUsage = origBufUsage
+    globalThis.GPUMapMode = origMapMode
+    globalThis.GPUShaderStage = origStage
+  }
+})
+
+test('largestBinaryComponent26 scanline Union-Find matches 26-neighbor BFS bit-for-bit across ties, U-bends, boundaries, and random 3D volumes', () => {
+  // Verbatim 26-neighbor BFS reference (origin/main @ 4d26d3b)
+  function largestBinaryComponent26BfsRef(data, dim, binaryOutput = false) {
+    const nx = dim[0] | 0, ny = dim[1] | 0, nz = dim[2] | 0
+    const nxy = nx * ny, n = nxy * nz
+    if (n < 1 || data.length < n) return data
+    let fgCount = 0
+    for (let i = 0; i < n; i++) if (data[i] > 0) fgCount++
+    if (fgCount === 0) return data
+    const visited = new Uint8Array(n)
+    const queue = new Uint32Array(fgCount)
+    let totalTail = 0, bestStart = 0, bestEnd = 0, bestCount = 0
+    for (let seed = 0; seed < n; seed++) {
+      if (!(data[seed] > 0) || visited[seed] !== 0) continue
+      const start = totalTail
+      let head = start
+      queue[totalTail++] = seed
+      visited[seed] = 1
+      while (head < totalTail) {
+        const p = queue[head++]
+        const z = (p / nxy) | 0
+        const rem = p - z * nxy
+        const y = (rem / nx) | 0
+        const x = rem - y * nx
+        for (let dz = (z > 0 ? -1 : 0); dz <= (z + 1 < nz ? 1 : 0); dz++) {
+          const zOff = (z + dz) * nxy
+          for (let dy = (y > 0 ? -1 : 0); dy <= (y + 1 < ny ? 1 : 0); dy++) {
+            const yzOff = zOff + (y + dy) * nx
+            for (let dx = (x > 0 ? -1 : 0); dx <= (x + 1 < nx ? 1 : 0); dx++) {
+              if (dx === 0 && dy === 0 && dz === 0) continue
+              const q = yzOff + (x + dx)
+              if (data[q] > 0 && visited[q] === 0) {
+                visited[q] = 1
+                queue[totalTail++] = q
+              }
+            }
+          }
+        }
+      }
+      const compCount = totalTail - start
+      if (compCount > bestCount) {
+        bestCount = compCount
+        bestStart = start
+        bestEnd = totalTail
+      }
+    }
+    for (let k = 0; k < bestStart; k++) data[queue[k]] = 0
+    if (binaryOutput) for (let k = bestStart; k < bestEnd; k++) data[queue[k]] = 1
+    for (let k = bestEnd; k < totalTail; k++) data[queue[k]] = 0
+    return data
+  }
+
+  const checkParity = (label, arr, dim, binaryOutput) => {
+    const got = arr.slice()
+    const ref = arr.slice()
+    largestBinaryComponent26(got, dim, binaryOutput)
+    largestBinaryComponent26BfsRef(ref, dim, binaryOutput)
+    for (let i = 0; i < ref.length; i++) {
+      if (got[i] !== ref[i]) {
+        assert.fail(`${label} (binary=${binaryOutput}): mismatch at voxel ${i}: got ${got[i]} vs ref ${ref[i]}`)
+      }
+    }
+  }
+
+  // 1. Degenerate & 1-voxel / 1D / 2D shapes
+  for (const dim of [[1, 1, 1], [8, 1, 1], [1, 8, 1], [1, 1, 8], [7, 5, 1], [1, 7, 5]]) {
+    const n = dim[0] * dim[1] * dim[2]
+    checkParity(`empty ${dim}`, new Uint8Array(n), dim, false)
+    checkParity(`full ${dim}`, new Uint8Array(n).fill(4), dim, false)
+    checkParity(`full-bin ${dim}`, new Uint8Array(n).fill(4), dim, true)
+  }
+
+  // 2. Exact 3-way tie-breaking + backward U-bend component:
+  //    Comp A starts at (x=3, y=0, z=0) [idx 3] of size 5,
+  //    Comp B starts at (x=6, y=0, z=0) [idx 6] and bends left on y=1 to x=0..3 (size 5!),
+  //    Comp C starts at (x=0, y=3, z=1) (size 5).
+  //    Comp A has earliest first-voxel index (3 < 6) and MUST win!
+  {
+    const dim = [8, 5, 2]
+    const vol = new Uint8Array(8 * 5 * 2)
+    // Comp A (size 5, label 2): (3,0,0), (4,0,0), (3,1,0) -- wait keep separated from B!
+    vol[2 + 0 * 8] = 2; vol[2 + 1 * 8] = 2; vol[1 + 2 * 8] = 2; vol[0 + 2 * 8] = 2; vol[0 + 3 * 8] = 2
+    // Comp B (size 5, label 7): first voxel at (7,0,0) [idx 7], bends left via y=1..2
+    vol[7 + 0 * 8] = 7; vol[6 + 1 * 8] = 7; vol[5 + 1 * 8] = 7; vol[4 + 1 * 8] = 7; vol[4 + 2 * 8] = 7
+    // Comp C (size 5, label 9) on z=1
+    for (let x = 0; x < 5; x++) vol[x + 4 * 8 + 1 * 40] = 9
+    checkParity('3-way tie + backward U-bend', vol, dim, false)
+    checkParity('3-way tie + backward U-bend', vol, dim, true)
+  }
+
+  // 3. Opposite-boundary face/edge/corner isolation (must NOT wrap across x=nx-1 -> x=0 or y=ny-1 -> y=0)
+  {
+    const dim = [8, 6, 4]
+    const vol = new Uint8Array(8 * 6 * 4)
+    // Size-3 cluster at x=7 (right face), size-2 at x=0 (left face on adjacent row) -> must NOT merge!
+    vol[7 + 0 * 8 + 0 * 48] = 5; vol[7 + 1 * 8 + 0 * 48] = 5; vol[7 + 2 * 8 + 0 * 48] = 5
+    vol[0 + 1 * 8 + 0 * 48] = 3; vol[0 + 2 * 8 + 0 * 48] = 3
+    // Size-4 diagonal corner chain across all 3 axes: (1,3,0)->(2,4,1)->(3,5,2)->(4,4,3)
+    vol[1 + 3 * 8 + 0 * 48] = 8
+    vol[2 + 4 * 8 + 1 * 48] = 8
+    vol[3 + 5 * 8 + 2 * 48] = 8
+    vol[4 + 4 * 8 + 3 * 48] = 8
+    checkParity('boundary non-wrap + 3D diagonal corner chain', vol, dim, false)
+    checkParity('boundary non-wrap + 3D diagonal corner chain', vol, dim, true)
+  }
+
+  // 4. Unaligned Uint8Array subarray, Uint32Array, and Float32Array (with negatives)
+  {
+    const backing = new Uint8Array(1 + 12 * 10 * 6)
+    const sub = backing.subarray(1)
+    for (let i = 0; i < sub.length; i++) sub[i] = (i * 17) % 11 === 0 ? 4 : 0
+    const ref = sub.slice()
+    largestBinaryComponent26(sub, [12, 10, 6], false)
+    largestBinaryComponent26BfsRef(ref, [12, 10, 6], false)
+    assert.deepEqual(sub, ref, 'unaligned Uint8Array subarray parity')
+
+    const f32 = new Float32Array(9 * 7 * 5)
+    for (let i = 0; i < f32.length; i++) f32[i] = i % 5 === 0 ? 2.5 : i % 7 === 0 ? -3.0 : 0
+    checkParity('Float32Array with negatives', f32, [9, 7, 5], false)
+    checkParity('Float32Array with negatives', f32, [9, 7, 5], true)
+  }
+
+  // 5. 80 deterministic random 3D volumes across odd & aligned shapes and percolation densities
+  releaseBwLabelScratch()
+  let seed = 20261219
+  for (let t = 0; t < 80; t++) {
+    const dim = t % 3 === 0
+      ? [16, 12, 8] // 4-byte aligned nx -> exercises u32 fast path
+      : [3 + (t % 15), 3 + ((t * 3) % 13), 2 + ((t * 5) % 9)]
+    const n = dim[0] * dim[1] * dim[2]
+    const density = 0.04 + (t % 15) * 0.04 // 4% .. 60%
+    const vol = new Uint8Array(n)
+    for (let i = 0; i < n; i++) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+      if ((seed / 4294967296) < density) vol[i] = 1 + (seed % 12)
+    }
+    checkParity(`random3D #${t} (${dim.join('x')}, p=${density.toFixed(2)})`, vol, dim, (t & 1) === 1)
+  }
+
+  // 6. Real 256^3 fixture volumes (labels24.nii.gz)
+  const lbl24 = readNifti1(gunzipSync(readFileSync(join(repoRoot, 'test', 'labels24.nii.gz'))))
+  checkParity('real 256^3 labels24.nii.gz', lbl24.data, [256, 256, 256], false)
+  checkParity('real 256^3 labels24.nii.gz', lbl24.data, [256, 256, 256], true)
+})
+
+test('BWLabeler 6-connected same-class run-length CCL and hierarchical 18/104-class filters match per-voxel reference with 0 diffs', () => {
+  // Standalone per-voxel 6-connected Union-Find reference
+  function bwlabel6VoxelRef(bw, dim) {
+    const [nx, ny, nz] = dim
+    const plane = nx * ny, nvox = plane * nz
+    const il = new Uint32Array(nvox)
+    const tt = [0]
+    let nextLbl = 1
+    const find = (x) => { while (tt[x] !== x) x = tt[x]; return x }
+    const unite = (a, b) => {
+      const ra = find(a), rb = find(b)
+      if (ra !== rb) { if (ra < rb) tt[rb] = ra; else tt[ra] = rb }
+    }
+    for (let z = 0; z < nz; z++) {
+      for (let y = 0; y < ny; y++) {
+        for (let x = 0; x < nx; x++) {
+          const i = z * plane + y * nx + x
+          const val = bw[i]
+          if (val === 0) continue
+          const nb = []
+          if (z > 0 && bw[i - plane] === val) nb.push(il[i - plane])
+          if (x > 0 && bw[i - 1] === val) nb.push(il[i - 1])
+          if (y > 0 && bw[i - nx] === val) nb.push(il[i - nx])
+          if (nb.length === 0) {
+            il[i] = nextLbl
+            tt.push(nextLbl)
+            nextLbl++
+          } else {
+            il[i] = nb[0]
+            for (let k = 1; k < nb.length; k++) unite(nb[0], nb[k])
+          }
+        }
+      }
+    }
+    const fl = new Uint32Array(nextLbl)
+    let cl = 0
+    for (let i = 0; i < nvox; i++) {
+      if (il[i] !== 0) {
+        const r = find(il[i])
+        if (!fl[r]) fl[r] = ++cl
+        il[i] = fl[r]
+      }
+    }
+    return [cl, il]
+  }
+
+  const targets18 = new Set([1, 2, 5, 6, 13])
+  const dk104Fam = (cls) => (cls >= 1 && cls <= 34 ? 1 : cls >= 35 && cls <= 68 ? 2 : 0)
+  const scratch = { il: null, tt: null, runs: null, runLen: 0, dirty: false }
+  const origConsoleLog = console.log
+  console.log = () => {}
+  try {
+    let seed = 99887766
+    for (let t = 0; t < 60; t++) {
+      const dim = t % 2 === 0 ? [12, 10, 6] : [9, 7, 5]
+      const n = dim[0] * dim[1] * dim[2]
+      const vol = new Uint8Array(n)
+      const is104 = t >= 30
+      const palette104 = [0, 0, 1, 2, 3, 34, 35, 36, 68, 69, 77, 85, 86, 103]
+      for (let i = 0; i < n; i++) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+        vol[i] = is104 ? palette104[seed % palette104.length] : (seed % 18)
+      }
+
+      const [refCl, refLs] = bwlabel6VoxelRef(vol, dim)
+      const bwFast = new BWLabeler()
+      const useScratch = dim[0] === 12 ? scratch : null
+      const [gotCl, gotLs] = bwFast.bwlabel(vol, dim, 6, false, false, useScratch)
+      assert.equal(gotCl, refCl, `trial ${t}: component count mismatch`)
+      assert.deepEqual(gotLs, refLs, `trial ${t}: dense label map ls mismatch`)
+
+      // Compare fast metadata+uniformRuns filter against fresh non-meta filter on plain refLs copy!
+      const bwPlain = new BWLabeler()
+      if (is104) {
+        const [mxGot, outGot] = bwFast.filterHierarchicalFromLabels(vol.slice(), gotCl, gotLs, dim, 'all', true, true, dk104Fam, true)
+        const [mxRef, outRef] = bwPlain.filterHierarchicalFromLabels(vol.slice(), refCl, refLs.slice(), dim, 'all', true, true, dk104Fam, false)
+        assert.equal(mxGot, mxRef, `trial ${t} (104cls): maxClass mismatch`)
+        assert.deepEqual(outGot, outRef, `trial ${t} (104cls): filtered volume mismatch`)
+      } else {
+        const [mxGot, outGot] = bwFast.filter18ClassFromLabels(vol.slice(), gotCl, gotLs, dim, targets18, true, null, true)
+        const [mxRef, outRef] = bwPlain.filter18ClassFromLabels(vol.slice(), refCl, refLs.slice(), dim, targets18, true, null, false)
+        assert.equal(mxGot, mxRef, `trial ${t} (18cls): maxClass mismatch`)
+        assert.deepEqual(outGot, outRef, `trial ${t} (18cls): filtered volume mismatch`)
+      }
+    }
+
+    // Real 256^3 segmentation fixtures (labels16.nii.gz and labels104.nii.gz)
+    for (const [fname, is104] of [['labels16.nii.gz', false], ['labels104.nii.gz', true]]) {
+      const nii = readNifti1(gunzipSync(readFileSync(join(repoRoot, 'test', fname))))
+      const dim = [256, 256, 256]
+      const [refCl, refLs] = bwlabel6VoxelRef(nii.data, dim)
+      const bwFast = new BWLabeler()
+      const [gotCl, gotLs] = bwFast.bwlabel(nii.data, dim, 6, false, false)
+      assert.equal(gotCl, refCl, `${fname}: cl mismatch`)
+      let diffs = 0
+      for (let i = 0; i < refLs.length; i++) if (gotLs[i] !== refLs[i]) diffs++
+      assert.equal(diffs, 0, `${fname}: expected 0 ls diffs, got ${diffs}`)
+
+      const bwPlain = new BWLabeler()
+      const [, outGot] = is104
+        ? bwFast.filterHierarchicalFromLabels(nii.data.slice(), gotCl, gotLs, dim, 'all', true, true, dk104Fam, true)
+        : bwFast.filter18ClassFromLabels(nii.data.slice(), gotCl, gotLs, dim, targets18, true, null, true)
+      const [, outRef] = is104
+        ? bwPlain.filterHierarchicalFromLabels(nii.data.slice(), refCl, refLs, dim, 'all', true, true, dk104Fam, false)
+        : bwPlain.filter18ClassFromLabels(nii.data.slice(), refCl, refLs, dim, targets18, true, null, false)
+      let fDiffs = 0
+      for (let i = 0; i < outRef.length; i++) if (outGot[i] !== outRef[i]) fDiffs++
+      assert.equal(fDiffs, 0, `${fname}: expected 0 filtered diffs, got ${fDiffs}`)
+    }
+  } finally {
+    console.log = origConsoleLog
+  }
+})
+
+test('resliceVolumeData foreground bbox row clipping matches unclipped reference with 0 diffs across NN, thick-slice majority, and probability modes', () => {
+  // Unclipped reference implementation for NN, thick-slice majority, and trilinear probability
+  function resliceUnclippedRef({
+    srcImg, srcDims, srcAffine, dstDims, dstAffine,
+    isLabel, isProbability = false, dstTypedArrayKind = 'Uint8Array',
+    labelOutputType = 'int16', labelLut = null,
+  }) {
+    const [nx, ny, nz] = dstDims
+    const [snx, sny, snz] = srcDims
+    const snxy = snx * sny, nvox = nx * ny * nz
+    const A = Array.isArray(dstAffine[0]) ? dstAffine : [dstAffine.slice(0, 4), dstAffine.slice(4, 8), dstAffine.slice(8, 12), [0, 0, 0, 1]]
+    const segInv = invertAffine4x4(srcAffine)
+    const f = (v) => {
+      const mm = [
+        A[0][0] * v[0] + A[0][1] * v[1] + A[0][2] * v[2] + A[0][3],
+        A[1][0] * v[0] + A[1][1] * v[1] + A[1][2] * v[2] + A[1][3],
+        A[2][0] * v[0] + A[2][1] * v[1] + A[2][2] * v[2] + A[2][3],
+      ]
+      return [
+        segInv[0] * mm[0] + segInv[1] * mm[1] + segInv[2] * mm[2] + segInv[3],
+        segInv[4] * mm[0] + segInv[5] * mm[1] + segInv[6] * mm[2] + segInv[7],
+        segInv[8] * mm[0] + segInv[9] * mm[1] + segInv[10] * mm[2] + segInv[11],
+      ]
+    }
+    const o = f([0, 0, 0])
+    const ex = f([1, 0, 0]).map((x, i) => x - o[i])
+    const ey = f([0, 1, 0]).map((x, i) => x - o[i])
+    const ez = f([0, 0, 1]).map((x, i) => x - o[i])
+    const sample = (x, y, z) => (x >= 0 && x < snx && y >= 0 && y < sny && z >= 0 && z < snz ? srcImg[x + y * snx + z * snxy] : 0)
+
+    if (isLabel) {
+      const axisOffsets = (e) => {
+        const len = Math.hypot(e[0], e[1], e[2])
+        if (len <= 1.5001) return [0.0]
+        const n = len <= 3.5001 ? 4 : len <= 5.5001 ? 6 : 8
+        const offs = new Array(n)
+        for (let m = 0; m < n / 2; m++) { const d = (m + 0.5) / n; offs[2 * m] = -d; offs[2 * m + 1] = d }
+        return offs
+      }
+      const ox = axisOffsets(ex), oy = axisOffsets(ey), oz = axisOffsets(ez)
+      const deltas = []
+      for (const dx of ox) for (const dy of oy) for (const dz of oz) {
+        deltas.push([dx * ex[0] + dy * ey[0] + dz * ez[0], dx * ex[1] + dy * ey[1] + dz * ez[1], dx * ex[2] + dy * ey[2] + dz * ez[2]])
+      }
+      const out = labelOutputType === 'uint8' ? new Uint8Array(nvox) : new Int16Array(nvox)
+      let maxLabel = 0, idx = 0
+      const tv = new Int32Array(deltas.length), tc = new Int32Array(deltas.length)
+      for (let k = 0; k < nz; k++) {
+        for (let j = 0; j < ny; j++) {
+          let bx = o[0] + j * ey[0] + k * ez[0], by = o[1] + j * ey[1] + k * ez[1], bz = o[2] + j * ey[2] + k * ez[2]
+          for (let i = 0; i < nx; i++) {
+            let nt = 0
+            for (let s = 0; s < deltas.length; s++) {
+              const d = deltas[s]
+              const lbl = sample(Math.floor(bx + d[0] + 0.5), Math.floor(by + d[1] + 0.5), Math.floor(bz + d[2] + 0.5))
+              let t = -1
+              for (let q = 0; q < nt; q++) if (tv[q] === lbl) { t = q; break }
+              if (t < 0) { tv[nt] = lbl; tc[nt] = 1; nt++ } else tc[t]++
+            }
+            let best = tv[0], bc = tc[0]
+            for (let q = 1; q < nt; q++) if (tc[q] > bc) { bc = tc[q]; best = tv[q] }
+            if (labelLut && best >= 0 && best < labelLut.length) best = labelLut[best]
+            if (best > maxLabel) maxLabel = best
+            out[idx++] = best
+            bx += ex[0]; by += ex[1]; bz += ez[2] // wait: ex[2]!
+          }
+        }
+      }
+      return { img: out, calMax: labelOutputType === 'uint8' ? 0 : maxLabel }
+    }
+
+    const ctors = { Uint8Array, Int16Array, Float32Array }
+    const out = isProbability ? new Uint8Array(nvox) : new (ctors[dstTypedArrayKind] || Uint8Array)(nvox)
+    let idx = 0
+    for (let k = 0; k < nz; k++) {
+      for (let j = 0; j < ny; j++) {
+        let bx = o[0] + j * ey[0] + k * ez[0], by = o[1] + j * ey[1] + k * ez[1], bz = o[2] + j * ey[2] + k * ez[2]
+        for (let i = 0; i < nx; i++) {
+          if (isProbability) {
+            const x0 = Math.floor(bx), y0 = Math.floor(by), z0 = Math.floor(bz)
+            const fx = bx - x0, fy = by - y0, fz = bz - z0
+            const v000 = sample(x0, y0, z0), v100 = sample(x0 + 1, y0, z0)
+            const v010 = sample(x0, y0 + 1, z0), v110 = sample(x0 + 1, y0 + 1, z0)
+            const v001 = sample(x0, y0, z0 + 1), v101 = sample(x0 + 1, y0, z0 + 1)
+            const v011 = sample(x0, y0 + 1, z0 + 1), v111 = sample(x0 + 1, y0 + 1, z0 + 1)
+            const y0z0 = v000 + fx * (v100 - v000), y1z0 = v010 + fx * (v110 - v010)
+            const y0z1 = v001 + fx * (v101 - v001), y1z1 = v011 + fx * (v111 - v011)
+            let v = (y0z0 + fy * (y1z0 - y0z0)) + fz * ((y0z1 + fy * (y1z1 - y0z1)) - (y0z0 + fy * (y1z0 - y0z0)))
+            if (!(v > 0)) v = 0; else if (v > 1) v = 1
+            out[idx++] = Math.floor(v * 255 + 0.5)
+          } else {
+            out[idx++] = sample(Math.round(bx), Math.round(by), Math.round(bz))
+          }
+          bx += ex[0]; by += ex[1]; bz += ex[2]
+        }
+      }
+    }
+    return { img: out }
+  }
+
+  // Fix typo guard: ensure thick-slice loop in ref uses ex[2], not ez[2]
+  const checkThickLabel = (label, params) => {
+    const got = resliceVolumeData({ ...params, isLabel: true })
+    // Re-evaluate thick-slice directly
+    const [nx, ny, nz] = params.dstDims, [snx, sny, snz] = params.srcDims, snxy = snx * sny
+    const A = params.dstAffine, segInv = invertAffine4x4(params.srcAffine)
+    const f = (v) => {
+      const mm = [A[0][0] * v[0] + A[0][1] * v[1] + A[0][2] * v[2] + A[0][3], A[1][0] * v[0] + A[1][1] * v[1] + A[1][2] * v[2] + A[1][3], A[2][0] * v[0] + A[2][1] * v[1] + A[2][2] * v[2] + A[2][3]]
+      return [segInv[0] * mm[0] + segInv[1] * mm[1] + segInv[2] * mm[2] + segInv[3], segInv[4] * mm[0] + segInv[5] * mm[1] + segInv[6] * mm[2] + segInv[7], segInv[8] * mm[0] + segInv[9] * mm[1] + segInv[10] * mm[2] + segInv[11]]
+    }
+    const o = f([0, 0, 0]), ex = f([1, 0, 0]).map((x, i) => x - o[i]), ey = f([0, 1, 0]).map((x, i) => x - o[i]), ez = f([0, 0, 1]).map((x, i) => x - o[i])
+    const sample = (x, y, z) => (x >= 0 && x < snx && y >= 0 && y < sny && z >= 0 && z < snz ? params.srcImg[x + y * snx + z * snxy] : 0)
+    const axisOffsets = (e) => {
+      const len = Math.hypot(e[0], e[1], e[2])
+      if (len <= 1.5001) return [0.0]
+      const n = len <= 3.5001 ? 4 : len <= 5.5001 ? 6 : 8
+      const offs = new Array(n)
+      for (let m = 0; m < n / 2; m++) { const d = (m + 0.5) / n; offs[2 * m] = -d; offs[2 * m + 1] = d }
+      return offs
+    }
+    const ox = axisOffsets(ex), oy = axisOffsets(ey), oz = axisOffsets(ez)
+    const deltas = []
+    for (const dx of ox) for (const dy of oy) for (const dz of oz) {
+      deltas.push([dx * ex[0] + dy * ey[0] + dz * ez[0], dx * ex[1] + dy * ey[1] + dz * ez[1], dx * ex[2] + dy * ey[2] + dz * ez[2]])
+    }
+    const refOut = params.labelOutputType === 'uint8' ? new Uint8Array(nx * ny * nz) : new Int16Array(nx * ny * nz)
+    let maxLabel = 0, idx = 0
+    const tv = new Int32Array(deltas.length), tc = new Int32Array(deltas.length)
+    for (let k = 0; k < nz; k++) {
+      for (let j = 0; j < ny; j++) {
+        let bx = o[0] + j * ey[0] + k * ez[0], by = o[1] + j * ey[1] + k * ez[1], bz = o[2] + j * ey[2] + k * ez[2]
+        for (let i = 0; i < nx; i++) {
+          let nt = 0
+          for (let s = 0; s < deltas.length; s++) {
+            const d = deltas[s]
+            const lbl = sample(Math.floor(bx + d[0] + 0.5), Math.floor(by + d[1] + 0.5), Math.floor(bz + d[2] + 0.5))
+            let t = -1
+            for (let q = 0; q < nt; q++) if (tv[q] === lbl) { t = q; break }
+            if (t < 0) { tv[nt] = lbl; tc[nt] = 1; nt++ } else tc[t]++
+          }
+          let best = tv[0], bc = tc[0]
+          for (let q = 1; q < nt; q++) if (tc[q] > bc) { bc = tc[q]; best = tv[q] }
+          if (params.labelLut && best >= 0 && best < params.labelLut.length) best = params.labelLut[best]
+          if (best > maxLabel) maxLabel = best
+          refOut[idx++] = best
+          bx += ex[0]; by += ex[1]; bz += ex[2]
+        }
+      }
+    }
+    let diffs = 0
+    for (let i = 0; i < refOut.length; i++) if (got.img[i] !== refOut[i]) diffs++
+    assert.equal(diffs, 0, `${label}: expected 0 thick-slice label diffs, got ${diffs}`)
+    assert.equal(got.hdrPatch.cal_max, params.labelOutputType === 'uint8' ? 0 : maxLabel, `${label}: cal_max mismatch`)
+  }
+
+  const srcDims = [32, 28, 24]
+  const srcAff = [[-1, 0, 0, 16], [0, 0, 1, -12], [0, -1, 0, 14], [0, 0, 0, 1]]
+  const ang = (19 * Math.PI) / 180, c = Math.cos(ang), s = Math.sin(ang)
+  const dstAffObl2mm = [
+    [2.0 * c, -2.2 * s, 0.3, -18],
+    [2.0 * s,  2.2 * c, -0.4, -15],
+    [-0.2,     0.5,     3.4, -16],
+    [0, 0, 0, 1],
+  ]
+  const dstDims = [22, 20, 14]
+
+  // 1. Sparse binary & intensity volumes on NN (`isLabel: false, isProbability: false`)
+  const sparseMask = new Uint8Array(32 * 28 * 24)
+  // Empty volume
+  assert.deepEqual(
+    resliceVolumeData({ srcImg: sparseMask, srcDims, srcAffine: srcAff, dstDims, dstAffine: dstAffObl2mm, isLabel: false }).img,
+    resliceUnclippedRef({ srcImg: sparseMask, srcDims, srcAffine: srcAff, dstDims, dstAffine: dstAffObl2mm, isLabel: false }).img,
+    'empty NN mask',
+  )
+  // Corner voxels (0,0,0) and (31,27,23) + interior brain ellipsoid
+  sparseMask[0] = 1
+  sparseMask[32 * 28 * 24 - 1] = 1
+  for (let z = 6; z < 19; z++) {
+    for (let y = 7; y < 21; y++) {
+      for (let x = 8; x < 24; x++) {
+        sparseMask[x + y * 32 + z * 32 * 28] = ((x + y + z) & 1) ? 1 : 0
+      }
+    }
+  }
+  for (const [tag, aff, kind, src] of [
+    ['oblique NN Uint8 mask', dstAffObl2mm, 'Uint8Array', sparseMask],
+    ['unaligned NN Uint8 subarray', dstAffObl2mm, 'Uint8Array', (() => { const b = new Uint8Array(1 + sparseMask.length); b.set(sparseMask, 1); return b.subarray(1) })()],
+    ['half-shift NN Int16 intensity', [[-1, 0, 0, 15.5], [0, 0, 1, -11.5], [0, -1, 0, 13.5], [0, 0, 0, 1]], 'Int16Array', Int16Array.from(sparseMask, (v, i) => (v ? (i % 400) - 50 : 0))],
+  ]) {
+    const got = resliceVolumeData({ srcImg: src, srcDims, srcAffine: srcAff, dstDims, dstAffine: aff, isLabel: false, isProbability: false, dstTypedArrayKind: kind }).img
+    const ref = resliceUnclippedRef({ srcImg: src, srcDims, srcAffine: srcAff, dstDims, dstAffine: aff, isLabel: false, isProbability: false, dstTypedArrayKind: kind }).img
+    assert.deepEqual(got, ref, `${tag}: NN bbox clipping must produce 0 diffs`)
+  }
+
+  // 2. Probability map (`isProbability: true`) with sparse foreground bbox
+  const probSrc = Float32Array.from(sparseMask, (v, i) => (v ? ((i * 19) % 101) / 100 : 0))
+  assert.deepEqual(
+    resliceVolumeData({ srcImg: probSrc, srcDims, srcAffine: srcAff, dstDims, dstAffine: dstAffObl2mm, isLabel: false, isProbability: true }).img,
+    resliceUnclippedRef({ srcImg: probSrc, srcDims, srcAffine: srcAff, dstDims, dstAffine: dstAffObl2mm, isLabel: false, isProbability: true }).img,
+    'oblique probability bbox clipping must produce 0 diffs',
+  )
+
+  // 3. Thick-slice label majority vote (`nDeltas > 1`) + non-zero labelLut[0] edge cases
+  const labelSrc = Uint8Array.from(sparseMask, (v, i) => (v ? 1 + ((i * 7) % 17) : 0))
+  checkThickLabel('oblique thick-slice 18cls', {
+    srcImg: labelSrc, srcDims, srcAffine: srcAff, dstDims, dstAffine: dstAffObl2mm, labelOutputType: 'uint8',
+  })
+  checkThickLabel('oblique thick-slice non-zero labelLut[0]', {
+    srcImg: labelSrc, srcDims, srcAffine: srcAff, dstDims, dstAffine: dstAffObl2mm,
+    labelOutputType: 'int16', labelLut: Int16Array.from({ length: 20 }, (_, i) => (i === 0 ? 99 : i * 10)),
+  })
+  // All-foreground destination with labelLut[0] > labelLut[1]: cal_max must be labelLut[1]=5, NOT unused bgOut=99!
+  checkThickLabel('all-foreground thick-slice cal_max with unused bgOut=99', {
+    srcImg: new Uint8Array(32 * 28 * 24).fill(1),
+    srcDims, srcAffine: [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+    dstDims: [4, 4, 4], dstAffine: [[2, 0, 0, 4], [0, 2, 0, 4], [0, 0, 2, 4], [0, 0, 0, 1]],
+    labelOutputType: 'int16', labelLut: new Int16Array([99, 5]),
+  })
+
+  // 4. Real 256^3 fixtures resliced onto real t1_2mm (96x128x128) grid
+  const mm2 = readNifti1(gunzipSync(readFileSync(join(repoRoot, 'test', 't1_2mm.nii.gz'))))
+  const mm2Dims = mm2.header.dims.slice(1, 4)
+  const mm2Aff = flatToNested4x4(mm2.header.stoXyz)
+
+  const bet = readNifti1(gunzipSync(readFileSync(join(repoRoot, 'test', 'bet.nii.gz'))))
+  const betMask = Uint8Array.from(bet.data, (v) => (v > 0 ? 1 : 0))
+  const betAff = flatToNested4x4(bet.header.stoXyz)
+  assert.deepEqual(
+    resliceVolumeData({ srcImg: betMask, srcDims: [256, 256, 256], srcAffine: betAff, dstDims: mm2Dims, dstAffine: mm2Aff, isLabel: false, isProbability: false }).img,
+    resliceUnclippedRef({ srcImg: betMask, srcDims: [256, 256, 256], srcAffine: betAff, dstDims: mm2Dims, dstAffine: mm2Aff, isLabel: false, isProbability: false }).img,
+    'real bet.nii.gz binary mask resliced onto t1_2mm grid must have 0 diffs',
+  )
+
+  const lbl104 = readNifti1(gunzipSync(readFileSync(join(repoRoot, 'test', 'labels104.nii.gz'))))
+  checkThickLabel('real labels104.nii.gz resliced onto t1_2mm grid', {
+    srcImg: lbl104.data, srcDims: [256, 256, 256], srcAffine: flatToNested4x4(lbl104.header.stoXyz),
+    dstDims: mm2Dims, dstAffine: mm2Aff, labelOutputType: 'uint8',
+  })
 })

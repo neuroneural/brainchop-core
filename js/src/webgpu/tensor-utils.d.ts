@@ -2,12 +2,14 @@ export declare function computeQuantiles(
   data: ArrayLike<number>,
   lowerQuantile?: number,
   upperQuantile?: number,
+  precomputedHist?: Uint32Array | null,
 ): { qmin: number; qmax: number }
 
 export declare function computeLinearQuantiles(
   data: Uint8Array | Uint8ClampedArray,
   lowerQuantile?: number,
   upperQuantile?: number,
+  precomputedHist?: Uint32Array | null,
 ): { qmin: number; qmax: number }
 
 export declare function computeMinMax(data: ArrayLike<number>): { min: number; max: number }

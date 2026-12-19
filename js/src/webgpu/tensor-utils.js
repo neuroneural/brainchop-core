@@ -21,17 +21,23 @@ const sharedGuardScratch = { il: null, runs: null, runLen: 0, dirty: false };
  * @param {ArrayLike<number>} data
  * @param {number} [lowerQuantile=0.05]
  * @param {number} [upperQuantile=0.95]
+ * @param {Uint32Array|null} [precomputedHist=null]
  * @returns {{ qmin: number, qmax: number }}
  */
-export function computeQuantiles(data, lowerQuantile = 0.05, upperQuantile = 0.95) {
+export function computeQuantiles(data, lowerQuantile = 0.05, upperQuantile = 0.95, precomputedHist = null) {
   const totalSize = data.length;
   if (totalSize === 0) return { qmin: 0, qmax: 0 };
 
-  // Fast exact 256-bin histogram over all voxels for Uint8 volumes (~4-6 ms for 256³).
+  // Fast exact 256-bin histogram over all voxels for Uint8 volumes (~0 ms when fused from conform).
   if (data instanceof Uint8Array || data instanceof Uint8ClampedArray) {
-    const hist = new Uint32Array(256);
-    for (let i = 0; i < totalSize; i++) {
-      hist[data[i]]++;
+    let hist;
+    if (precomputedHist instanceof Uint32Array && precomputedHist.length === 256) {
+      hist = precomputedHist;
+    } else {
+      hist = new Uint32Array(256);
+      for (let i = 0; i < totalSize; i++) {
+        hist[data[i]]++;
+      }
     }
     const rankQuantiles = (startBin, count) => {
       const lowIndex = Math.max(0, Math.min(count - 1, Math.floor(count * lowerQuantile)));
@@ -99,13 +105,19 @@ export function computeQuantiles(data, lowerQuantile = 0.05, upperQuantile = 0.9
  * @param {Uint8Array|Uint8ClampedArray} data
  * @param {number} [lowerQuantile=0.02]
  * @param {number} [upperQuantile=0.98]
+ * @param {Uint32Array|null} [precomputedHist=null]
  * @returns {{ qmin: number, qmax: number }}
  */
-export function computeLinearQuantiles(data, lowerQuantile = 0.02, upperQuantile = 0.98) {
+export function computeLinearQuantiles(data, lowerQuantile = 0.02, upperQuantile = 0.98, precomputedHist = null) {
   const n = data.length;
   if (n === 0) return { qmin: 0, qmax: 0 };
-  const hist = new Uint32Array(256);
-  for (let i = 0; i < n; i++) hist[data[i]]++;
+  let hist;
+  if (precomputedHist instanceof Uint32Array && precomputedHist.length === 256) {
+    hist = precomputedHist;
+  } else {
+    hist = new Uint32Array(256);
+    for (let i = 0; i < n; i++) hist[data[i]]++;
+  }
   const cum = new Float64Array(256);
   let run = 0;
   for (let b = 0; b < 256; b++) {

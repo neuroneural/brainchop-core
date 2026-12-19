@@ -20,7 +20,9 @@
  * the expression text, not its value, and emit "const CS : u32 = (((24)+7)/8*8)u"
  * -- which does not compile and would be found in a shader log, not here.
  */
-#if BC_MODEL_CHAN <= 16
+#if BC_MODEL_CHAN <= 8
+#define BC_CHAN_STRIDE 8
+#elif BC_MODEL_CHAN <= 16
 #define BC_CHAN_STRIDE 16
 #elif BC_MODEL_CHAN <= 24
 #define BC_CHAN_STRIDE 24

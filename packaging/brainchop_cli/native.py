@@ -15,12 +15,17 @@ import sys
 
 NATIVE_MODELS = {
     "mindgrab": "Skull stripping in any modality (native)",
+    "mindgrab-fast": "Fast lightweight skull stripping in any modality (native)",
     "mindmap": "18-class cortical and subcortical segmentation (native, default)",
     "mindsnap": "104-class Desikan-Killiany cortical and subcortical parcellation (native)",
     "mindmap-fast": "Fast lightweight 18-class segmentation (native)",
 }
-MODEL_ALIASES = {"16chan18cls": "mindmap-fast", "model16chan18cls": "mindmap-fast"}
-CLASS_COUNTS = {"mindgrab": 2, "mindmap-fast": 18, "mindmap": 18, "mindsnap": 104}
+MODEL_ALIASES = {
+    "16chan18cls": "mindmap-fast",
+    "model16chan18cls": "mindmap-fast",
+    "mindgrab_fast": "mindgrab-fast",
+}
+CLASS_COUNTS = {"mindgrab": 2, "mindgrab-fast": 2, "mindmap-fast": 18, "mindmap": 18, "mindsnap": 104}
 _LEGACY_HINTS = {
     "subcortical": "Try 'mindmap' (18-class) or 'mindmap-fast' (fast lightweight).",
     "subcortical_mini": "Try 'mindmap-fast' (fast lightweight 18-class).",
@@ -36,7 +41,7 @@ def unknown_model_message(model_name):
     extra = f" {hint}" if hint else ""
     return (
         f"{model_name!r} is unavailable in this native release; "
-        f"select mindgrab, mindmap-fast, mindmap or mindsnap.{extra} "
+        f"select mindgrab, mindgrab-fast, mindmap-fast, mindmap or mindsnap.{extra} "
         "Use brainchop==0.2.5 if you need the retired Python models."
     )
 
@@ -71,7 +76,7 @@ def validate_options(args, model_name):
         raise ValueError("--batch-size must be positive.")
     # Model/backend/flag conflicts are rejected by the native CLI before any
     # output is written; check here only what the adapter itself translates.
-    if args.save_conform and model_name == "mindgrab":
+    if args.save_conform and model_name in ("mindgrab", "mindgrab-fast"):
         raise ValueError("MindGrab always writes in input space; omit --save-conform.")
     if args.threads is not None and args.threads < 0:
         raise ValueError("--threads must be nonnegative (0 selects automatically).")
@@ -120,7 +125,7 @@ def flags(*, save_conform, ct, comply, export_classes, pve, no_turbo, crop, mask
 
 def _cli_flags(args, model_name, mask, batch=False):
     return flags(
-        save_conform=model_name != "mindgrab" and args.save_conform, ct=args.ct,
+        save_conform=model_name not in ("mindgrab", "mindgrab-fast") and args.save_conform, ct=args.ct,
         comply=args.comply, export_classes=args.export_classes, pve=args.pve,
         no_turbo=args.no_turbo, crop=args.crop, border=args.border, threads=args.threads,
         backend=args.native_backend, mask=mask,

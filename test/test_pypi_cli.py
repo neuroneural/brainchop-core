@@ -46,7 +46,7 @@ class CompatibilityTests(unittest.TestCase):
 
     def test_default_is_supported_embedded_model(self):
         self.assertEqual(self.args().model, 'mindmap')
-        self.assertEqual(set(native.NATIVE_MODELS), {'mindgrab', 'mindmap-fast', 'mindmap', 'mindsnap'})
+        self.assertEqual(set(native.NATIVE_MODELS), {'mindgrab', 'mindgrab-fast', 'mindmap-fast', 'mindmap', 'mindsnap'})
 
     def test_default_and_conformed_output_spaces(self):
         for model in ('mindmap-fast', 'mindmap', 'mindsnap'):

@@ -124,7 +124,7 @@ def main():
         output = a.output / (label + '.nii.gz')
         command = [str((a.binaries / ('brainchop-' + model)).resolve()), '-backend', mode,
                    '--no-turbo', '-o', str(output), *extra]
-        if space == 'conformed' and model != 'mindgrab':
+        if space == 'conformed' and model not in ('mindgrab', 'mindgrab-fast'):
             command += ['--save-conform']
         command += [str(ROOT / 'test' / (fixture + '.nii.gz'))]
         logpath, timing = a.output / (label + '.log'), a.output / (label + '.time')
@@ -160,7 +160,7 @@ def main():
         return output, row
 
     try:
-        models = ('mindgrab', 'mindmap-fast', 'mindmap', 'mindsnap')
+        models = ('mindgrab', 'mindgrab-fast', 'mindmap-fast', 'mindmap', 'mindsnap')
         if a.expect_unavailable:
             for model in models:
                 listing = subprocess.check_output([str((a.binaries / ('brainchop-' + model)).resolve()),
@@ -178,6 +178,7 @@ def main():
             extra=['-a', '999'], success=False)
         for model, frozen, limits in (
             ('mindgrab', ('bet.nii.gz', None), (64, 64)),
+            ('mindgrab-fast', ('bet_fast.nii.gz', None), (128, 64)),
             ('mindmap-fast', ('labels16.nii.gz', 'labels16_native_majority_wasm.nii.gz'), (1024, 256)),
             ('mindmap', ('labels24.nii.gz', 'labels24_native_majority.nii.gz'), (1024, 256)),
             ('mindsnap', ('labels104.nii.gz', 'labels104_native_majority.nii.gz'), (2048, 512))):

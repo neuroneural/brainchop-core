@@ -18,6 +18,7 @@ export function canonicalModelName(model: ModelName): CanonicalModelName {
 
 const MODEL_CHANNELS: Record<ModelName, number> = {
   mindgrab: 16,
+  'mindgrab-fast': 8,
   'mindmap-fast': 16,
   '16chan18cls': 16,
   mindmap: 24,

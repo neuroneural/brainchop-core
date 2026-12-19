@@ -122,7 +122,9 @@ static void gpu_wmma(int warps, const bc_act *source, bc_act *destination,
         const bc_act *weights, double *sums, const unsigned int *row_list,
         const float *row_weights, int row_count, int dilation) {
     if (warps <= 0) { dispatch_error = cudaErrorInvalidConfiguration; return; }
-    size_t w_shared = (CUDA_CS == 24) ? 0 : (size_t)27 * CUDA_CS * CUDA_CS * sizeof(bc_act);
+    size_t w_shared = (CUDA_CS == 24) ? 0
+        : (CUDA_CS == 8 ? (size_t)27 * 16 * 16 * sizeof(bc_act)
+                        : (size_t)27 * CUDA_CS * CUDA_CS * sizeof(bc_act));
     size_t shared = w_shared + (size_t)warps * CUDA_WMMA_SCRATCH;
     size_t tiles = row_list ? (size_t)row_count * (CUDA_DIM / CUDA_WMMA_TILE)
         : (CUDA_NVOX / CUDA_WMMA_TILE);

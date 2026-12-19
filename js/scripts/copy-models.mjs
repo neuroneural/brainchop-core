@@ -14,6 +14,7 @@ const dstModels = join(here, '..', 'dist', 'models')
 
 const MAP = [
   ['mindgrab', 'mindgrab'],
+  ['mindgrab_fast', 'mindgrab-fast'],
   ['model16chan18cls', 'mindmap-fast'],
   ['mindmap', 'mindmap'],
   ['mindsnap', 'mindsnap'],

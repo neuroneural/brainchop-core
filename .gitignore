@@ -42,6 +42,7 @@ plan_*.md
 /test/*
 !/test/t1_crop.nii.gz
 !/test/bet.nii.gz
+!/test/bet_fast.nii.gz
 !/test/labels16.nii.gz
 !/test/labels24.nii.gz
 !/test/labels16_native_majority.nii.gz

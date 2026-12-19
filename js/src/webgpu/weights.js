@@ -82,6 +82,13 @@ export const MODEL_BIN_SPECS = {
     hasAffine: false,
     weightFloats: 146237,
   },
+  'mindgrab-fast': {
+    chan: 8,
+    nhidden: 13,
+    nclass: 2,
+    hasAffine: true,
+    weightFloats: 21906,
+  },
   'mindmap-fast': {
     chan: 16,
     nhidden: 13,
@@ -107,6 +114,7 @@ export const MODEL_BIN_SPECS = {
 
 function normalizeBinModelName(name) {
   if (name === '16chan18cls' || name === 'model16chan18cls') return 'mindmap-fast';
+  if (name === 'mindgrab_fast') return 'mindgrab-fast';
   return name;
 }
 

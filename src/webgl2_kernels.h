@@ -138,7 +138,12 @@
  *                per-tap stride since it has a single input channel.
  *   BC_WGL_TAP = CS * CS/4, the hidden convolution's per-tap stride.
  */
-#if BC_WGL_CS == 16
+#if BC_WGL_CS == 8
+#define BC_WGL_PER_PLANE(M) M("0") M("1")
+#define BC_WGL_PER_QUAD(M)  M("0","0") M("1","8")
+#define BC_WGL_CS4 "2"
+#define BC_WGL_TAP "16"
+#elif BC_WGL_CS == 16
 #define BC_WGL_PER_PLANE(M) M("0") M("1") M("2") M("3")
 #define BC_WGL_PER_QUAD(M)  M("0","0") M("1","16") M("2","32") M("3","48")
 #define BC_WGL_CS4 "4"
@@ -154,9 +159,9 @@
 #endif
 
 /* VOX=2 writes two z slices at once and so needs 2 * CS/4 attachments. Browsers
-   report eight, so it exists only at CS 16; at 24 it would want twelve, and the
-   backend's runtime probe already declines it. */
-#define BC_WGL_HAS_VOX2 (BC_WGL_CS == 16)
+   report eight, so it exists at CS 8 (4 attachments) and CS 16 (8 attachments);
+   at 24 it would want twelve, and the backend's runtime probe already declines it. */
+#define BC_WGL_HAS_VOX2 (BC_WGL_CS == 16 || BC_WGL_CS == 8)
 
 #define BC_WGL_OUT(n)     "layout(location = " n ") out vec4 o" n ";\n"
 #define BC_WGL_ACC(n)     "  vec4 a" n " = vec4(0.0);\n"
@@ -277,6 +282,61 @@
 	"}\n"
 
 #if BC_WGL_HAS_VOX2
+#if BC_WGL_CS == 8
+#define BC_WGL_QUAD2(qa, qb, off) \
+	"  { for (int i = 0; i < 4; ++i) {\n" \
+	"      float v = " qa "[i];\n" \
+	"      float u = " qb "[i];\n" \
+	"      int w = b + " off " + i * 2;\n" \
+	"      vec4 W0 = wf(w), W1 = wf(w + 1);\n" \
+	"      a0 += W0 * v; a1 += W1 * v;\n" \
+	"      b0 += W0 * u; b1 += W1 * u;\n" \
+	"    } }\n"
+
+#define BC_GLSL_CONV_HIDDEN2 \
+	BC_GLSL_PREAMBLE \
+	"uniform highp sampler3D s0, s1;\n" \
+	BC_GLSL_WFETCH \
+	"uniform int uZ;\n" \
+	"uniform int uDil;\n" \
+	"uniform int uWQ0;\n" \
+	"layout(location = 0) out vec4 o0;\n" \
+	"layout(location = 1) out vec4 o1;\n" \
+	"layout(location = 2) out vec4 n0;\n" \
+	"layout(location = 3) out vec4 n1;\n" \
+	"void main() {\n" \
+	"  int x = int(gl_FragCoord.x);\n" \
+	"  int y = int(gl_FragCoord.y);\n" \
+	"  vec4 a0 = vec4(0.0), a1 = vec4(0.0);\n" \
+	"  vec4 b0 = vec4(0.0), b1 = vec4(0.0);\n" \
+	"  int tap = 0;\n" \
+	"  for (int dz = -1; dz <= 1; ++dz) {\n" \
+	"  for (int dy = -1; dy <= 1; ++dy) {\n" \
+	"  for (int dx = -1; dx <= 1; ++dx) {\n" \
+	"    int sx = x + dx * uDil;\n" \
+	"    int sy = y + dy * uDil;\n" \
+	"    int za = uZ + dz * uDil;\n" \
+	"    int zb = za + 1;\n" \
+	"    bool okxy = sx >= 0 && sx < DIM && sy >= 0 && sy < DIM;\n" \
+	"    float ma = (okxy && za >= 0 && za < DIM) ? 1.0 : 0.0;\n" \
+	"    float mb = (okxy && zb >= 0 && zb < DIM) ? 1.0 : 0.0;\n" \
+	"    int cx = clamp(sx, 0, DIM - 1);\n" \
+	"    int cy = clamp(sy, 0, DIM - 1);\n" \
+	"    ivec3 ca = ivec3(cx, cy, clamp(za, 0, DIM - 1));\n" \
+	"    ivec3 cb = ivec3(cx, cy, clamp(zb, 0, DIM - 1));\n" \
+	"    vec4 q0 = texelFetch(s0, ca, 0) * ma;\n" \
+	"    vec4 q1 = texelFetch(s1, ca, 0) * ma;\n" \
+	"    vec4 r0 = texelFetch(s0, cb, 0) * mb;\n" \
+	"    vec4 r1 = texelFetch(s1, cb, 0) * mb;\n" \
+	"    int b = uWQ0 + tap * 16;\n" \
+	BC_WGL_QUAD2("q0", "r0", "0") \
+	BC_WGL_QUAD2("q1", "r1", "8") \
+	"    ++tap;\n" \
+	"  }}}\n" \
+	"  o0 = a0; o1 = a1;\n" \
+	"  n0 = b0; n1 = b1;\n" \
+	"}\n"
+#else /* BC_WGL_CS == 16 */
 /*
  * The same convolution computing TWO z slices per fragment.
  *
@@ -368,6 +428,7 @@
 	"  o0 = a0; o1 = a1; o2 = a2; o3 = a3;\n" \
 	"  n0 = b0; n1 = b1; n2 = b2; n3 = b3;\n" \
 	"}\n"
+#endif /* BC_WGL_CS == 8 / 16 */
 #endif /* BC_WGL_HAS_VOX2 */
 
 /*

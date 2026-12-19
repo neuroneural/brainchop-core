@@ -546,7 +546,7 @@ endif
 # binds that model's generated constants to the generic BC_MODEL_* names. Only
 # the selected model's generated Metal program is compiled, which is where most
 # of the per-model size saving comes from.
-MODELS = mindgrab model16chan18cls mindmap mindsnap
+MODELS = mindgrab mindgrab_fast model16chan18cls mindmap mindsnap
 
 # NOT every model in MODELS. scripts/build_cuda_modules.py carries its own
 # hardcoded model list and regenerating a fatbin needs nvcc pinned to a specific
@@ -566,6 +566,12 @@ metal_hdr_mindgrab = metal_mindgrab_generated.h
 metal_sym_mindgrab = mindgrab
 metal_uc_mindgrab = MINDGRAB
 sel_mindgrab = BC_MODEL_IS_MINDGRAB
+
+exe_mindgrab_fast = brainchop-mindgrab-fast$(EXEEXT)
+metal_hdr_mindgrab_fast = metal_mindgrab_fast_generated.h
+metal_sym_mindgrab_fast = mindgrab_fast
+metal_uc_mindgrab_fast = MINDGRAB_FAST
+sel_mindgrab_fast = BC_MODEL_IS_MINDGRAB_FAST
 
 exe_model16chan18cls = brainchop-mindmap-fast$(EXEEXT)
 metal_hdr_model16chan18cls = metal_model16_generated.h
@@ -595,8 +601,10 @@ sel_mindsnap = BC_MODEL_IS_MINDSNAP
 # put a '#' in the recipe, which make reads as the start of a comment and which
 # swallows the closing paren of the $(shell ...) call.
 bin_mindgrab = models/mindgrab/model.bin
+bin_mindgrab_fast = models/mindgrab_fast/model.bin
 bin_model16chan18cls = models/model16chan18cls/model.bin
 floats_mindgrab := $(shell awk '$$2 == "BC_MINDGRAB_WEIGHT_FLOATS" {print $$3; exit}' models/mindgrab/model_def.h)
+floats_mindgrab_fast := $(shell awk '$$2 == "BC_MINDGRAB_FAST_WEIGHT_FLOATS" {print $$3; exit}' models/mindgrab_fast/model_def.h)
 floats_model16chan18cls := $(shell awk '$$2 == "BC_MODEL16_WEIGHT_FLOATS" {print $$3; exit}' models/model16chan18cls/model_def.h)
 bin_mindmap = models/mindmap/model.bin
 floats_mindmap := $(shell awk '$$2 == "BC_MINDMAP_WEIGHT_FLOATS" {print $$3; exit}' models/mindmap/model_def.h)
@@ -606,6 +614,7 @@ floats_mindsnap := $(shell awk '$$2 == "BC_MINDSNAP_WEIGHT_FLOATS" {print $$3; e
 # OpenCL's 16-wide ceiling is a per-model fact. CUDA uses a separate,
 # model-specific module/geometry contract and now covers all three models.
 chan_mindgrab := $(shell awk '$$2 == "BC_MINDGRAB_CHAN" {print $$3; exit}' models/mindgrab/model_def.h)
+chan_mindgrab_fast := $(shell awk '$$2 == "BC_MINDGRAB_FAST_CHAN" {print $$3; exit}' models/mindgrab_fast/model_def.h)
 chan_model16chan18cls := $(shell awk '$$2 == "BC_MODEL16_CHAN" {print $$3; exit}' models/model16chan18cls/model_def.h)
 chan_mindmap := $(shell awk '$$2 == "BC_MINDMAP_CHAN" {print $$3; exit}' models/mindmap/model_def.h)
 chan_mindsnap := $(shell awk '$$2 == "BC_MINDSNAP_CHAN" {print $$3; exit}' models/mindsnap/model_def.h)
@@ -798,7 +807,7 @@ endif
 endif
 
 .PHONY: clean test test-cpu-turbo refresh-fixtures test-guards test-metal test-cuda test-opencl ubsan tsan-threads tsan-pve FORCE \
-	metal-beam metal-regenerate metal-regenerate-mindgrab metal-regenerate-model16 metal-regenerate-mindsnap \
+	metal-beam metal-regenerate metal-regenerate-mindgrab metal-regenerate-mindgrab-fast metal-regenerate-model16 metal-regenerate-mindsnap \
 	hip-artifacts-check hip-artifacts-build \
 	all \
 	baseline-capture baseline-compare check-generated generate-models \
@@ -1467,6 +1476,7 @@ dispatcher: $(DISPATCHER_EXE)
 # `make -j`, avoiding simultaneous multi-gigabyte Metal workloads.
 metal-regenerate:
 	$(MAKE) metal-regenerate-mindgrab
+	$(MAKE) metal-regenerate-mindgrab-fast
 	$(MAKE) metal-regenerate-model16
 	$(MAKE) metal-regenerate-mindmap
 	$(MAKE) metal-regenerate-mindsnap
@@ -1476,6 +1486,12 @@ metal-regenerate-mindgrab:
 	cd .. && $(TINYGRAD_PYTHON) scripts/export_tinygrad_metal.py mindgrab \
 		"$(METAL_MANIFEST_DIR)/brainchopc-mindgrab-beam$(MINDGRAB_BEAM).json" \
 		--header src/metal_mindgrab_generated.h --beam $(MINDGRAB_BEAM)
+
+metal-regenerate-mindgrab-fast:
+	cd .. && mkdir -p "$(METAL_MANIFEST_DIR)"
+	cd .. && $(TINYGRAD_PYTHON) scripts/export_tinygrad_metal.py mindgrab_fast \
+		"$(METAL_MANIFEST_DIR)/brainchopc-mindgrab-fast-beam$(MINDGRAB_BEAM).json" \
+		--header src/metal_mindgrab_fast_generated.h --beam $(MINDGRAB_BEAM)
 
 metal-regenerate-model16:
 	cd .. && mkdir -p "$(METAL_MANIFEST_DIR)"
@@ -1511,6 +1527,7 @@ metal-beam: metal-regenerate
 TEST_IN  = ../test/t1_crop.nii.gz
 TEST_2MM = ../test/t1_2mm.nii.gz
 TEST_MG  = ../test/bet.nii.gz
+TEST_MGF = ../test/bet_fast.nii.gz
 TEST_M16 = ../test/labels16.nii.gz
 TEST_M16_NATIVE = ../test/labels16_native_majority.nii.gz
 TEST_M16_NATIVE_WASM = ../test/labels16_native_majority_wasm.nii.gz
@@ -1619,7 +1636,7 @@ test-cpu-sme: models | $(BC_TMP)
 # elsewhere passes --no-turbo.
 CPU_TURBO_GATE = 0.995 99.5
 test-cpu-turbo: models | $(BC_TMP)
-	for m in MINDMAP:mindmap:24 MINDGRAB:mindgrab:16; do set -- $$(echo $$m | tr : ' '); \
+	for m in MINDMAP:mindmap:24 MINDGRAB:mindgrab:16 MINDGRAB_FAST:mindgrab_fast:8; do set -- $$(echo $$m | tr : ' '); \
 		$(CC) $(CPPFLAGS) $(CFLAGS) -DBC_MODEL_IS_$$1=1 -Imodels/$$2 -I. ../test/cpu_turbo_check.c \
 			bc_threads.c model_specs.c cat_lite.c $(LDFLAGS) -lm -o $(BC_TMP)/cpu-turbo-check-$$3$(EXEEXT) && \
 		$(BC_TMP)/cpu-turbo-check-$$3$(EXEEXT) || exit 1; done
@@ -1640,11 +1657,14 @@ test-cpu-turbo: models | $(BC_TMP)
 	python3 ../test/nii_dice.py $(TEST_M16) $(BC_TMP)/bc-ct-m16.nii.gz $(CPU_TURBO_GATE); \
 	./$(exe_model16chan18cls) -cpu 0 -o $(BC_TMP)/bc-ct-m16n.nii.gz $(TEST_2MM); \
 	python3 ../test/nii_dice.py $(TEST_M16_NATIVE) $(BC_TMP)/bc-ct-m16n.nii.gz $(CPU_TURBO_GATE); \
-	: MindGrab keeps the input datatype, so its uint8 masks are gated; \
+	: MindGrab and MindGrab-Fast keep the input datatype, so their uint8 masks are gated; \
 	for input in $(TEST_IN) $(TEST_2MM); do \
 		./$(exe_mindgrab) -cpu 0 --no-turbo --mask $(BC_TMP)/bc-ct-mg-ref.nii.gz -o $(BC_TMP)/bc-ct-mg-img.nii.gz "$$input"; \
 		./$(exe_mindgrab) -cpu 0 --mask $(BC_TMP)/bc-ct-mg.nii.gz -o $(BC_TMP)/bc-ct-mg-timg.nii.gz "$$input"; \
 		python3 ../test/nii_dice.py $(BC_TMP)/bc-ct-mg-ref.nii.gz $(BC_TMP)/bc-ct-mg.nii.gz $(CPU_TURBO_GATE); \
+		./$(exe_mindgrab_fast) -cpu 0 --no-turbo --mask $(BC_TMP)/bc-ct-mgf-ref.nii.gz -o $(BC_TMP)/bc-ct-mgf-img.nii.gz "$$input"; \
+		./$(exe_mindgrab_fast) -cpu 0 --mask $(BC_TMP)/bc-ct-mgf.nii.gz -o $(BC_TMP)/bc-ct-mgf-timg.nii.gz "$$input"; \
+		python3 ../test/nii_dice.py $(BC_TMP)/bc-ct-mgf-ref.nii.gz $(BC_TMP)/bc-ct-mgf.nii.gz $(CPU_TURBO_GATE); \
 	done; \
 	: On SME machines also gate the int8 kernels end to end, at both strides; \
 	if grep -q 'SME)' $(BC_TMP)/bc-ct.log; then \
@@ -1665,10 +1685,12 @@ fix_conf_model16chan18cls = $(TEST_M16)
 fix_conf_mindmap = $(TEST_MM)
 fix_conf_mindsnap = $(TEST_MS)
 fix_native_mindgrab = $(TEST_MG)
+fix_native_mindgrab_fast = $(TEST_MGF)
 fix_native_model16chan18cls = $(TEST_M16_NATIVE)
 fix_native_mindmap = $(TEST_MM_NATIVE)
 fix_native_mindsnap = $(TEST_MS_NATIVE)
 fix_in_mindgrab = $(TEST_IN)
+fix_in_mindgrab_fast = $(TEST_IN)
 fix_flags_mindmap = --legacy-cleanup
 refresh-fixtures: models
 	@test -n "$(fix_native_$(MODEL))" || { echo "usage: make refresh-fixtures MODEL=<$(MODELS)>" >&2; exit 1; }
@@ -1678,12 +1700,17 @@ refresh-fixtures: models
 
 # Each executable must reproduce the references bit-exactly, offer exactly the
 # options its model supports, and refuse every option it does not.
-test-models: models $(TEST_MG) $(TEST_M16) $(TEST_M16_NATIVE) $(TEST_MM) $(TEST_MM_NATIVE) $(TEST_MS) $(TEST_MS_NATIVE) | $(BC_TMP)
+test-models: models $(TEST_MG) $(TEST_MGF) $(TEST_M16) $(TEST_M16_NATIVE) $(TEST_MM) $(TEST_MM_NATIVE) $(TEST_MS) $(TEST_MS_NATIVE) | $(BC_TMP)
 	./$(exe_mindgrab) -cpu 0 --no-turbo -o $(BC_TMP)/bc-mg-test.nii.gz $(TEST_IN)
 	python3 ../test/nii_diff.py $(TEST_MG) $(BC_TMP)/bc-mg-test.nii.gz 0
 	./$(exe_mindgrab) -cpu 3 --no-turbo -o $(BC_TMP)/bc-mg-threads.nii.gz $(TEST_IN)
 	python3 -c 'import gzip; assert gzip.open("$(BC_TMP)/bc-mg-threads.nii.gz","rb").read() == gzip.open("$(BC_TMP)/bc-mg-test.nii.gz","rb").read(), "MindGrab output depends on the thread count"'
 	python3 ../test/mindgrab_scaling.py ./$(exe_mindgrab) $(TEST_2MM)
+	./$(exe_mindgrab_fast) -cpu 0 --no-turbo -o $(BC_TMP)/bc-mgf-test.nii.gz $(TEST_IN)
+	python3 ../test/nii_diff.py $(TEST_MGF) $(BC_TMP)/bc-mgf-test.nii.gz 0
+	./$(exe_mindgrab_fast) -cpu 3 --no-turbo -o $(BC_TMP)/bc-mgf-threads.nii.gz $(TEST_IN)
+	python3 -c 'import gzip; assert gzip.open("$(BC_TMP)/bc-mgf-threads.nii.gz","rb").read() == gzip.open("$(BC_TMP)/bc-mgf-test.nii.gz","rb").read(), "MindGrab-Fast output depends on the thread count"'
+	python3 ../test/mindgrab_scaling.py ./$(exe_mindgrab_fast) $(TEST_2MM)
 	./$(exe_model16chan18cls) -cpu 0 --no-turbo --save-conform -o $(BC_TMP)/bc-m16-conf-test.nii.gz $(TEST_IN)
 	python3 ../test/nii_diff.py $(TEST_M16) $(BC_TMP)/bc-m16-conf-test.nii.gz 0
 	./$(exe_model16chan18cls) -cpu 0 --no-turbo -o $(BC_TMP)/bc-m16-native-test.nii.gz $(TEST_2MM)
@@ -1709,6 +1736,7 @@ test-models: models $(TEST_MG) $(TEST_M16) $(TEST_M16_NATIVE) $(TEST_MM) $(TEST_
 	python3 -c 'import hashlib, pathlib, sys; sys.path.insert(0, "../test"); import nii_diff; \
 		sha8 = lambda m: hashlib.sha256(pathlib.Path("models/" + m + "/model.bin").read_bytes()).hexdigest()[:8]; \
 		checks = [("$(BC_TMP)/bc-mg-test.nii.gz", "mindgrab/" + sha8("mindgrab") + " cpu exact"), \
+			("$(BC_TMP)/bc-mgf-test.nii.gz", "mindgrab-fast/" + sha8("mindgrab_fast") + " cpu exact"), \
 			("$(BC_TMP)/bc-m16-conf-test.nii.gz", "mindmap-fast/" + sha8("model16chan18cls") + " cpu exact"), \
 			("$(BC_TMP)/bc-mm-conf-test.nii.gz", "mindmap/" + sha8("mindmap") + " cpu exact"), \
 			("$(BC_TMP)/bc-ms-conf-test.nii.gz", "mindsnap/" + sha8("mindsnap") + " cpu exact")]; \
@@ -1722,6 +1750,10 @@ test-models: models $(TEST_MG) $(TEST_M16) $(TEST_M16_NATIVE) $(TEST_MM) $(TEST_
 	! ./$(exe_mindgrab) --list
 	! ./$(exe_mindgrab) --save-conform -o $(BC_TMP)/bc-absent.nii.gz $(TEST_IN)
 	! ./$(exe_mindgrab) --legacy-cleanup -o $(BC_TMP)/bc-absent.nii.gz $(TEST_IN)
+	! ./$(exe_mindgrab_fast) --save-conform -o $(BC_TMP)/bc-absent.nii.gz $(TEST_IN)
+	! ./$(exe_mindgrab_fast) --crop -o $(BC_TMP)/bc-absent.nii.gz $(TEST_IN)
+	! ./$(exe_mindgrab_fast) --legacy-cleanup -o $(BC_TMP)/bc-absent.nii.gz $(TEST_IN)
+	! ./$(exe_mindgrab_fast) --pve -o $(BC_TMP)/bc-absent.nii.gz $(TEST_IN)
 	! ./$(exe_model16chan18cls) --crop -o $(BC_TMP)/bc-absent.nii.gz $(TEST_IN)
 	! ./$(exe_model16chan18cls) --mask $(BC_TMP)/bc-absent-mask.nii.gz -o $(BC_TMP)/bc-absent.nii.gz $(TEST_IN)
 	! ./$(exe_model16chan18cls) --border 5 -o $(BC_TMP)/bc-absent.nii.gz $(TEST_IN)
@@ -1735,6 +1767,7 @@ test-models: models $(TEST_MG) $(TEST_M16) $(TEST_M16_NATIVE) $(TEST_MM) $(TEST_
 	./$(exe_model16chan18cls) --inverse-conform $(TEST_IN) 2>&1 | grep -q -- --save-conform
 	# --help advertises exactly what the executable honours.
 	./$(exe_mindgrab) --help | python3 -c 'import sys; t=sys.stdin.read(); assert "--mask" in t and "--border" in t and "--crop" in t, "mindgrab help omits an option it supports"; assert "--save-conform" not in t and "--model" not in t and "--list" not in t and "--legacy-cleanup" not in t, "mindgrab help advertises an option it does not have"'
+	./$(exe_mindgrab_fast) --help | python3 -c 'import sys; t=sys.stdin.read(); assert "--mask" in t and "--border" in t, "mindgrab-fast help omits an option it supports"; assert "--crop" not in t and "--save-conform" not in t and "--model" not in t and "--list" not in t and "--legacy-cleanup" not in t, "mindgrab-fast help advertises an option it does not have"'
 	./$(exe_model16chan18cls) --help | python3 -c 'import sys; t=sys.stdin.read(); assert "--save-conform" in t and "--legacy-cleanup" in t, "model16 help omits an option it supports"; assert "--mask" not in t and "--border" not in t and "--crop" not in t and "--model" not in t and "--pve" not in t, "model16 help advertises an option it does not have"'
 	./$(exe_mindmap) --help | python3 -c 'import sys; t=sys.stdin.read(); assert "--pve" in t and "--legacy-cleanup" in t, "MindMap help omits an option it supports"'
 	./$(exe_mindsnap) --help | python3 -c 'import sys; t=sys.stdin.read(); assert "--save-conform" in t and "--legacy-cleanup" in t, "mindsnap help omits an option it supports"; assert "--pve" not in t and "--crop" not in t, "mindsnap help advertises an option it does not have"'
@@ -1814,6 +1847,8 @@ test-metal: models | $(BC_TMP)
 ifeq ($(METAL),1)
 	./$(exe_mindgrab) -backend metal --no-turbo -o $(BC_TMP)/bc-metal-mg.nii.gz $(TEST_IN)
 	python3 ../test/nii_diff.py $(TEST_MG) $(BC_TMP)/bc-metal-mg.nii.gz 64
+	./$(exe_mindgrab_fast) -backend metal --no-turbo -o $(BC_TMP)/bc-metal-mgf.nii.gz $(TEST_IN)
+	python3 ../test/nii_diff.py $(TEST_MGF) $(BC_TMP)/bc-metal-mgf.nii.gz 128
 	./$(exe_model16chan18cls) -cpu 0 --no-turbo --save-conform -o $(BC_TMP)/bc-m16-conf-test.nii.gz $(TEST_IN)
 	./$(exe_model16chan18cls) -backend metal --no-turbo --save-conform -o $(BC_TMP)/bc-metal-m16.nii.gz $(TEST_IN)
 	python3 ../test/nii_diff.py $(BC_TMP)/bc-m16-conf-test.nii.gz $(BC_TMP)/bc-metal-m16.nii.gz 1024
@@ -1851,6 +1886,9 @@ ifeq ($(METAL),1)
 	# foreground agreement against the same fixtures, conformed and native.
 	./$(exe_mindgrab) -backend metal -o $(BC_TMP)/bc-turbo-mg.nii.gz $(TEST_IN)
 	python3 ../test/nii_dice.py $(TEST_MG) $(BC_TMP)/bc-turbo-mg.nii.gz $(TURBO_GATE_MG)
+	./$(exe_mindgrab_fast) -cpu 0 --no-turbo --mask $(BC_TMP)/bc-turbo-mgf-ref-mask.nii.gz -o $(BC_TMP)/bc-turbo-mgf-ref.nii.gz $(TEST_IN)
+	./$(exe_mindgrab_fast) -backend metal --mask $(BC_TMP)/bc-turbo-mgf-mask.nii.gz -o $(BC_TMP)/bc-turbo-mgf.nii.gz $(TEST_IN)
+	python3 ../test/nii_dice.py $(BC_TMP)/bc-turbo-mgf-ref-mask.nii.gz $(BC_TMP)/bc-turbo-mgf-mask.nii.gz $(TURBO_GATE_MG)
 	./$(exe_model16chan18cls) -backend metal --save-conform -o $(BC_TMP)/bc-turbo-m16.nii.gz $(TEST_IN)
 	python3 ../test/nii_dice.py $(TEST_M16) $(BC_TMP)/bc-turbo-m16.nii.gz $(TURBO_GATE)
 	./$(exe_model16chan18cls) -backend metal -o $(BC_TMP)/bc-turbo-m16n.nii.gz $(TEST_2MM)
@@ -1867,6 +1905,8 @@ ifeq ($(METAL),1)
 		sha8 = lambda m: hashlib.sha256(pathlib.Path("models/" + m + "/model.bin").read_bytes()).hexdigest()[:8]; \
 		checks = [("$(BC_TMP)/bc-metal-mg.nii.gz", "mindgrab/" + sha8("mindgrab") + " metal exact"), \
 			("$(BC_TMP)/bc-turbo-mg.nii.gz", "mindgrab/" + sha8("mindgrab") + " metal turbo"), \
+			("$(BC_TMP)/bc-metal-mgf.nii.gz", "mindgrab-fast/" + sha8("mindgrab_fast") + " metal exact"), \
+			("$(BC_TMP)/bc-turbo-mgf.nii.gz", "mindgrab-fast/" + sha8("mindgrab_fast") + " metal turbo"), \
 			("$(BC_TMP)/bc-pve-metal_gm.nii.gz", "mindmap/" + sha8("mindmap") + " metal pve")]; \
 		bad = [(p, nii_diff.descrip(nii_diff.read(p)), t) for p, t in checks \
 			if not (nii_diff.descrip(nii_diff.read(p)).startswith("brainchop ") \
@@ -1919,6 +1959,7 @@ endif
 # a voxel, while model16 is an 18-class argmax where two near-tied logits swap
 # on the last bit.
 CUDA_TOL_MINDGRAB ?= 64
+CUDA_TOL_MINDGRAB_FAST ?= 256
 CUDA_TOL_MODEL16 ?= 1024
 CUDA_TOL_MINDMAP ?= 1024
 CUDA_TOL_MINDMAP_NATIVE ?= 256
@@ -1934,6 +1975,9 @@ ifneq ($(filter 1 driver,$(CUDA)),)
 	./$(exe_mindgrab) -cpu 0 --no-turbo -o $(BC_TMP)/bc-cpu-mg.nii.gz $(TEST_IN)
 	./$(exe_mindgrab) -backend cuda -o $(BC_TMP)/bc-cuda-mg.nii.gz $(TEST_IN)
 	python3 ../test/nii_diff.py $(BC_TMP)/bc-cpu-mg.nii.gz $(BC_TMP)/bc-cuda-mg.nii.gz $(CUDA_TOL_MINDGRAB)
+	./$(exe_mindgrab_fast) -cpu 0 --no-turbo -o $(BC_TMP)/bc-cpu-mgf.nii.gz $(TEST_IN)
+	./$(exe_mindgrab_fast) -backend cuda -o $(BC_TMP)/bc-cuda-mgf.nii.gz $(TEST_IN)
+	python3 ../test/nii_diff.py $(BC_TMP)/bc-cpu-mgf.nii.gz $(BC_TMP)/bc-cuda-mgf.nii.gz $(CUDA_TOL_MINDGRAB_FAST)
 	./$(exe_model16chan18cls) -cpu 0 --no-turbo --save-conform -o $(BC_TMP)/bc-cpu-m16.nii.gz $(TEST_IN)
 	./$(exe_model16chan18cls) -backend cuda --save-conform -o $(BC_TMP)/bc-cuda-m16.nii.gz $(TEST_IN)
 	python3 ../test/nii_diff.py $(BC_TMP)/bc-cpu-m16.nii.gz $(BC_TMP)/bc-cuda-m16.nii.gz $(CUDA_TOL_MODEL16)
@@ -1990,6 +2034,9 @@ ifeq ($(OPENCL),1)
 	./$(exe_mindgrab) -cpu 0 --no-turbo -o $(BC_TMP)/bc-cpu-mg.nii.gz $(TEST_IN)
 	./$(exe_mindgrab) -backend opencl -o $(BC_TMP)/bc-ocl-mg.nii.gz $(TEST_IN)
 	python3 ../test/nii_diff.py $(BC_TMP)/bc-cpu-mg.nii.gz $(BC_TMP)/bc-ocl-mg.nii.gz $(OPENCL_TOL_MINDGRAB)
+	./$(exe_mindgrab_fast) -cpu 0 --no-turbo -o $(BC_TMP)/bc-cpu-mgf.nii.gz $(TEST_IN)
+	./$(exe_mindgrab_fast) -backend opencl -o $(BC_TMP)/bc-ocl-mgf.nii.gz $(TEST_IN)
+	python3 ../test/nii_diff.py $(BC_TMP)/bc-cpu-mgf.nii.gz $(BC_TMP)/bc-ocl-mgf.nii.gz $(OPENCL_TOL_MINDGRAB)
 	./$(exe_model16chan18cls) -cpu 0 --no-turbo --save-conform -o $(BC_TMP)/bc-cpu-m16.nii.gz $(TEST_IN)
 	./$(exe_model16chan18cls) -backend opencl --save-conform -o $(BC_TMP)/bc-ocl-m16.nii.gz $(TEST_IN)
 	python3 ../test/nii_diff.py $(BC_TMP)/bc-cpu-m16.nii.gz $(BC_TMP)/bc-ocl-m16.nii.gz $(OPENCL_TOL_MODEL16)

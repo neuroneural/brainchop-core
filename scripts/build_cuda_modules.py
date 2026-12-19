@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MODELS = ('mindgrab', 'model16chan18cls', 'mindmap', 'mindsnap')
+MODELS = ('mindgrab', 'mindgrab_fast', 'model16chan18cls', 'mindmap', 'mindsnap')
 ARCHES = (60, 70, 75, 80, 86, 89, 90)
 PTX_ARCH = 90
 NVCC_VERSION = '12.8.93'
@@ -21,6 +21,7 @@ ABI = 3
 FLAGS = ('-O3', '--use_fast_math', '-std=c++11', '--machine=64')
 SOURCES = ('src/cuda_kernels.cuh', 'src/cuda_module.cu', 'src/cuda_variants.h',
            'src/model_specs.h', 'src/cuda_geometry.h', 'src/cuda_geometry_mindmap.h',
+           'src/cuda_geometry_mindgrab_fast.h',
            'src/pve_constants.h', 'scripts/build_cuda_modules.py')
 # Parameter order and widths form the Driver API ABI. pointer = device address;
 # size = 64-bit size_t; int = signed 32-bit. Launch policy remains in the runner.
@@ -45,7 +46,12 @@ def digest(data):
 
 
 def geometry(root=ROOT, model="mindgrab"):
-    name = "cuda_geometry_mindmap.h" if model in ("mindmap", "mindsnap") else "cuda_geometry.h"
+    if model in ("mindmap", "mindsnap"):
+        name = "cuda_geometry_mindmap.h"
+    elif model == "mindgrab_fast":
+        name = "cuda_geometry_mindgrab_fast.h"
+    else:
+        name = "cuda_geometry.h"
     text = (root / "src" / name).read_text()
     entries = re.findall(r'^#define BC_CUDA_GEOMETRY_([A-Z_]+) ([0-9]+)$', text, re.M)
     names = ('DIM', 'MAX_CHANNELS', 'CS', 'THREADS', 'REDUCE_THREADS',

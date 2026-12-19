@@ -2,6 +2,9 @@
   "mindgrab": {
     "pve": false
   },
+  "mindgrab_fast": {
+    "pve": false
+  },
   "model16chan18cls": {
     "pve": false
   },

@@ -42,10 +42,11 @@ typedef struct {
 } bc_model_entry;
 
 static const bc_model_entry BC_MODELS[] = {
-	{ "mindgrab",     "Skull stripping in any modality" },
-	{ "mindmap",      "18-class cortical and subcortical segmentation (default)" },
-	{ "mindsnap",     "104-class Desikan-Killiany cortical and subcortical parcellation" },
-	{ "mindmap-fast", "Fast lightweight 18-class segmentation" },
+	{ "mindgrab",      "Skull stripping in any modality" },
+	{ "mindgrab-fast", "Fast lightweight skull stripping in any modality" },
+	{ "mindmap",       "18-class cortical and subcortical segmentation (default)" },
+	{ "mindsnap",      "104-class Desikan-Killiany cortical and subcortical parcellation" },
+	{ "mindmap-fast",  "Fast lightweight 18-class segmentation" },
 };
 
 static const size_t BC_MODEL_COUNT = sizeof(BC_MODELS) / sizeof(BC_MODELS[0]);
@@ -319,7 +320,7 @@ int main(int argc, char **argv) {
 	const char *canonical = resolve_model(model_name);
 	if (!canonical) {
 		fprintf(stderr,
-			"brainchop: unknown model '%s'. Available models: mindgrab, mindmap, mindsnap, mindmap-fast.\n",
+			"brainchop: unknown model '%s'. Available models: mindgrab, mindgrab-fast, mindmap, mindsnap, mindmap-fast.\n",
 			model_name);
 		const char *hint = legacy_hint(model_name);
 		if (hint) fprintf(stderr, "brainchop: %s\n", hint);

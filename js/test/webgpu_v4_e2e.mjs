@@ -38,11 +38,12 @@ mkdirSync(join(stage, 'models'), { recursive: true })
 for (const f of [
   'index.js', 'worker.js',
   'mindgrab.js', 'worker-mindgrab.js',
+  'mindgrab-fast.js', 'worker-mindgrab-fast.js',
   'mindmap-fast.js', 'worker-mindmap-fast.js',
   '16chan18cls.js', 'worker-16chan18cls.js',
   'mindmap.js', 'worker-mindmap.js',
   'mindsnap.js', 'worker-mindsnap.js',
-  'models/mindgrab.bin', 'models/mindmap-fast.bin',
+  'models/mindgrab.bin', 'models/mindgrab-fast.bin', 'models/mindmap-fast.bin',
   'models/mindmap.bin', 'models/mindsnap.bin',
 ]) {
   const src = join(dist, f)
@@ -175,10 +176,12 @@ try {
     `f16=${sup.hasShaderF16} subgroups=${sup.hasSubgroups} maxBuf=${Math.round((sup.maxBufferSize || 0) / 1048576)}MiB`,
   )
 
-  // 2. All 4 models (conformed + native) + 16chan18cls alias + legacyCleanup checks
+  // 2. All 5 models (conformed + native) + 16chan18cls alias + legacyCleanup checks
   const cases = [
     { name: 'mindgrab (t1_crop)', opts: { model: 'mindgrab', backend: 'webgpu' },
       input: 't1_crop.nii.gz', ref: 'bet.nii.gz', minDice: 0.99, binaryMask: true },
+    { name: 'mindgrab-fast (t1_crop)', opts: { model: 'mindgrab-fast', backend: 'webgpu' },
+      input: 't1_crop.nii.gz', ref: 'bet_fast.nii.gz', minDice: 0.995, binaryMask: true },
     { name: 'mindmap-fast conformed (t1_crop)', opts: { model: 'mindmap-fast', saveConform: true, backend: 'webgpu' },
       input: 't1_crop.nii.gz', ref: 'labels16.nii.gz', minDice: 0.985 },
     { name: '16chan18cls alias conformed (t1_crop)', opts: { model: '16chan18cls', saveConform: true, backend: 'webgpu' },
@@ -238,34 +241,34 @@ try {
     )
   }
 
-  // 3. MindGrab mask + borderMm (conformed t1_crop + non-conformed int16 t1_2mm)
-  {
-    const info = await page.evaluate(async ({ origin }) => {
+  // 3. MindGrab & MindGrab-Fast mask + borderMm (conformed t1_crop + non-conformed int16 t1_2mm)
+  for (const mName of ['mindgrab', 'mindgrab-fast']) {
+    const info = await page.evaluate(async ({ origin, mName }) => {
       const { segment } = await import(`${origin}/index.js`)
       const buf = await (await fetch(`${origin}/t1_crop.nii.gz`)).arrayBuffer()
-      const res = await segment(buf, { model: 'mindgrab', backend: 'webgpu', mask: true, borderMm: 2 })
-      await fetch(`${origin}/mg-mask`, { method: 'POST', body: res.mask })
+      const res = await segment(buf, { model: mName, backend: 'webgpu', mask: true, borderMm: 2 })
+      await fetch(`${origin}/${mName}-mask`, { method: 'POST', body: res.mask })
       return { elapsedMs: Math.round(res.elapsedMs), hasMask: !!res.mask }
-    }, { origin })
-    const maskNii = gunzipSync(received.get('mg-mask'))
+    }, { origin, mName })
+    const maskNii = gunzipSync(received.get(`${mName}-mask`))
     const intent = new DataView(maskNii.buffer, maskNii.byteOffset, 352).getInt16(68, true)
     let ones = 0
     for (let i = 352; i < maskNii.length; i++) if (maskNii[i] === 1) ones++
     check(
       info.hasMask && intent === 1002 && ones > 500_000,
-      `mindgrab mask + borderMm=2: valid binary NIFTI_INTENT_LABEL (${ones} voxels, ${info.elapsedMs} ms)`,
+      `${mName} mask + borderMm=2: valid binary NIFTI_INTENT_LABEL (${ones} voxels, ${info.elapsedMs} ms)`,
     )
 
-    const info2mm = await page.evaluate(async ({ origin }) => {
+    const info2mm = await page.evaluate(async ({ origin, mName }) => {
       const { segment } = await import(`${origin}/index.js`)
       const buf = await (await fetch(`${origin}/t1_2mm.nii.gz`)).arrayBuffer()
-      const res = await segment(buf, { model: 'mindgrab', backend: 'webgpu', mask: true })
-      await fetch(`${origin}/mg-2mm-img`, { method: 'POST', body: res.image })
-      await fetch(`${origin}/mg-2mm-mask`, { method: 'POST', body: res.mask })
+      const res = await segment(buf, { model: mName, backend: 'webgpu', mask: true })
+      await fetch(`${origin}/${mName}-2mm-img`, { method: 'POST', body: res.image })
+      await fetch(`${origin}/${mName}-2mm-mask`, { method: 'POST', body: res.mask })
       return { elapsedMs: Math.round(res.elapsedMs), hasMask: !!res.mask }
-    }, { origin })
-    const img2mm = gunzipSync(received.get('mg-2mm-img'))
-    const mask2mm = gunzipSync(received.get('mg-2mm-mask'))
+    }, { origin, mName })
+    const img2mm = gunzipSync(received.get(`${mName}-2mm-img`))
+    const mask2mm = gunzipSync(received.get(`${mName}-2mm-mask`))
     const imgDv = new DataView(img2mm.buffer, img2mm.byteOffset, 352)
     const maskDv = new DataView(mask2mm.buffer, mask2mm.byteOffset, 352)
     const nvox2mm = 96 * 128 * 128
@@ -283,7 +286,7 @@ try {
       mask2mm.byteLength === 352 + nvox2mm &&
       invalidMaskBytes === 0 &&
       maskOnes2mm > 100_000 && maskOnes2mm < 400_000,
-      `mindgrab native 2mm (t1_2mm): preserved DT_INT16 + binary mask (${maskOnes2mm} brain voxels, ${info2mm.elapsedMs} ms)`,
+      `${mName} native 2mm (t1_2mm): preserved DT_INT16 + binary mask (${maskOnes2mm} brain voxels, ${info2mm.elapsedMs} ms)`,
     )
   }
 
@@ -508,29 +511,41 @@ try {
     )
   }
 
-  // 8. Per-model subpath entries (mindgrab.js & mindmap-fast.js)
+  // 8. Per-model subpath entries (mindgrab.js, mindgrab-fast.js & mindmap-fast.js)
   {
     const sub = await page.evaluate(async ({ origin }) => {
       const mg = await import(`${origin}/mindgrab.js`)
+      const mgf = await import(`${origin}/mindgrab-fast.js`)
       const mf = await import(`${origin}/mindmap-fast.js`)
       let mgOther = 'no-error'
       try { await mg.segment(new Uint8Array([1, 2, 3, 4]), { model: 'mindmap', backend: 'webgpu' }) }
       catch (e) { mgOther = e.code }
+      let mgfOther = 'no-error'
+      try { await mgf.segment(new Uint8Array([1, 2, 3, 4]), { model: 'mindgrab', backend: 'webgpu' }) }
+      catch (e) { mgfOther = e.code }
       const buf = await (await fetch(`${origin}/t1_2mm.nii.gz`)).arrayBuffer()
       const out = await mf.segment(buf, { model: 'mindmap-fast', backend: 'webgpu', worker: true })
+      const outMgf = await mgf.segment(buf, { model: 'mindgrab-fast', backend: 'webgpu', worker: true })
       return {
         mgModels: mg.listModels().map((m) => m.name),
+        mgfModels: mgf.listModels().map((m) => m.name),
         mfModels: mf.listModels().map((m) => m.name),
         mgOther,
+        mgfOther,
         mfWorker: out.ranInWorker,
         mfBytes: out.image.byteLength,
+        mgfWorker: outMgf.ranInWorker,
+        mgfBytes: outMgf.image.byteLength,
       }
     }, { origin })
     check(
       sub.mgModels.join() === 'mindgrab' &&
+      sub.mgfModels.join() === 'mindgrab-fast' &&
       sub.mfModels.join() === 'mindmap-fast' &&
       sub.mgOther === 'unsupported-option' &&
-      sub.mfWorker && sub.mfBytes > 352,
+      sub.mgfOther === 'unsupported-option' &&
+      sub.mfWorker && sub.mfBytes > 352 &&
+      sub.mgfWorker && sub.mgfBytes > 352,
       'per-model subpath entries isolate models and run via their own workers',
       JSON.stringify(sub),
     )

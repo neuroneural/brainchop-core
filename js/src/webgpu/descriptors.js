@@ -36,6 +36,11 @@ const MINDGRAB25 = [
 
 export const DESCRIPTORS = {
   // --- brainchop-core canonical model names -------------------------------
+  'mindgrab-fast': {
+    dilations: DEEP13,
+    activation: 'gelu_tanh',
+    fullVolume: true,
+  },
   'mindmap-fast': {
     dilations: DEEP13,
     activation: 'gelu_tanh',

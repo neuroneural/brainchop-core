@@ -21,9 +21,9 @@
 
 #define OCL_DIM BRAINCHOP_MODEL_DIM
 #define OCL_NVOX ((size_t)OCL_DIM * OCL_DIM * OCL_DIM)
-#define OCL_MAX_CHANNELS 16
+#define OCL_MAX_CHANNELS (BC_MODEL_CHAN <= 8 ? 8 : 16)
 /* Channel STRIDE of the activation buffers, distinct from the model's logical
-   channel count. See the kernel-source comment for why it is padded to 16. */
+   channel count. Padded to 8 or 16 so affine models fill the stride. */
 #define OCL_CS OCL_MAX_CHANNELS
 /* Defaults for the conv launch shape. Both are now -D build options that the
    tuner searches per device, so these are only the starting point and what

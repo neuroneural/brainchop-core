@@ -495,7 +495,9 @@ static float *load_model_weights(void) {
 }
 
 static const char *public_model_name(void) {
-	return !strcmp(BC_MODEL_NAME, "model16chan18cls") ? "mindmap-fast" : BC_MODEL_NAME;
+	if (!strcmp(BC_MODEL_NAME, "model16chan18cls")) return "mindmap-fast";
+	if (!strcmp(BC_MODEL_NAME, "mindgrab_fast")) return "mindgrab-fast";
+	return BC_MODEL_NAME;
 }
 
 static void format_provenance_descrip(char descrip[80],

@@ -42,7 +42,7 @@ conformed 256^3 label/PVE outputs.
     parser.add_argument("--continue-on-error", action="store_true",
                         help="Continue processing remaining inputs after a per-scan failure")
     parser.add_argument("-m", "--model", default="mindmap",
-                        help="mindgrab, mindmap (default; 18-class), mindsnap (104-class), or mindmap-fast (fast lightweight)")
+                        help="mindgrab, mindgrab-fast (fast skull stripping), mindmap (default; 18-class), mindsnap (104-class), or mindmap-fast (fast lightweight)")
     parser.add_argument("-l", "--list", action="store_true", help="List embedded models")
     parser.add_argument("-v", "--version", action="version", version=f"%(prog)s {_package_version()}",
                         help="Show version and exit")
@@ -66,9 +66,9 @@ conformed 256^3 label/PVE outputs.
     parser.add_argument("--export-classes", action="store_true",
                         help="Export per-class raw maps as <output>_cN.nii (CPU)")
     parser.add_argument("--mask", nargs="?", const="mask.nii.gz", metavar="PATH",
-                        help="Save binary brain mask (mindgrab only; default: mask.nii.gz)")
+                        help="Save binary brain mask (mindgrab / mindgrab-fast only; default: mask.nii.gz)")
     parser.add_argument("--border", type=int, default=0, metavar="MM",
-                        help="Grow mask border in mm (mindgrab only; default: 0)")
+                        help="Grow mask border in mm (mindgrab / mindgrab-fast only; default: 0)")
     parser.add_argument("--batch-size", type=int, default=1, metavar="N",
                         help="Compatibility option; multiple inputs run in one persistent native batch")
     parser.add_argument("--beam", type=int, default=None, metavar="N",

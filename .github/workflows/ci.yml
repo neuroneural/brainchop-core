@@ -211,6 +211,7 @@ jobs:
         run: |
           cd src
           ./brainchop-mindgrab -cpu 0 --no-turbo -o /tmp/ubsan-mindgrab.nii.gz ../test/t1_2mm.nii.gz
+          ./brainchop-mindgrab-fast -cpu 0 -o /tmp/ubsan-mindgrab-fast.nii.gz ../test/t1_2mm.nii.gz
           ./brainchop-mindmap-fast -cpu 0 -o /tmp/ubsan-model16.nii.gz ../test/t1_2mm.nii.gz
 
   cuda-distribution:

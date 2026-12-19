@@ -34,6 +34,7 @@ const { image, backend, elapsedMs } = await segment(input, {
 | `model` | Description | Output |
 | --- | --- | --- |
 | `'mindgrab'` | Modality-agnostic skull stripping (T1, T2, FLAIR, DWI, CT, etc.) | input image with non-brain voxels floored (optional binary `mask`) |
+| `'mindgrab-fast'` | Fast lightweight omnimodal skull stripping (8-channel `DEEP13`, 4–5× faster) | input image with non-brain voxels floored (optional binary `mask`) |
 | `'mindmap'` | Primary 18-class cortical and subcortical segmentation | label volume (or tissue fractions via `segmentTissues`) |
 | `'mindsnap'` | 104-class Desikan-Killiany cortical + subcortical parcellation | label volume |
 | `'mindmap-fast'` | Fast lightweight 18-class cortical and subcortical segmentation (`'16chan18cls'` alias) | label volume |
@@ -85,7 +86,7 @@ automatically.
 
 | Backend | Requirements | Assets loaded |
 | --- | --- | --- |
-| `'webgpu'` | WebGPU (`>= 128 MiB` storage buffers), secure context (`https` or `localhost`) | pure JS + `models/<name>.bin` (340–790 KiB; zero WebGPU WASM) |
+| `'webgpu'` | WebGPU (`>= 128 MiB` storage buffers), secure context (`https` or `localhost`) | pure JS + `models/<name>.bin` (88–790 KiB; zero WebGPU WASM) |
 | `'webgl2'` | WebGL2 with `EXT_color_buffer_float` (use `worker: true` to keep UI responsive) | `brainchop-<name>-gl.{js,wasm}` |
 | `'cpu'` | Cross-origin isolated page (`COOP`/`COEP` headers) + shared memory | `brainchop-<name>.{js,wasm}` |
 
@@ -142,13 +143,13 @@ segment(input: ArrayBuffer | ArrayBufferView, options: SegmentOptions)
 
 | Option | Models | Meaning |
 | --- | --- | --- |
-| `model` | all | **required**: `'mindgrab'`, `'mindmap'`, `'mindsnap'`, `'mindmap-fast'` (or alias `'16chan18cls'`) |
+| `model` | all | **required**: `'mindgrab'`, `'mindgrab-fast'`, `'mindmap'`, `'mindsnap'`, `'mindmap-fast'` (or alias `'16chan18cls'`) |
 | `ct` | all | input is CT; convert Hounsfield to Cormack units |
 | `comply` | all | insert the compliance transform before conform |
 | `saveConform` | label/PVE models | return the conformed 256³ volume instead of reslicing to the input grid |
 | `legacyCleanup` | label models | restore whole-brain 26-connected cleanup without per-class refill |
-| `mask` | `mindgrab` | also return a binary brain mask in `result.mask` |
-| `borderMm` | `mindgrab` | grow the mask border, in mm; implies `mask` |
+| `mask` | `mindgrab`, `mindgrab-fast` | also return a binary brain mask in `result.mask` |
+| `borderMm` | `mindgrab`, `mindgrab-fast` | grow the mask border, in mm; implies `mask` |
 | `gzipOutput` | all | override gzip compression (defaults to matching input) |
 | `backend` | all | `'auto'` (default), `'webgpu'`, `'webgl2'`, `'cpu'` |
 | `webgpuMode` | all | WebGPU execution override: `'auto'` (default), `'standard'`, `'low-memory'`, `'recalibrate'` |
@@ -178,7 +179,7 @@ export default {
 To deploy only one model's assets, import its subpath entrypoint:
 
 ```js
-import { segment } from '@brainchop/core/mindgrab'      // or /mindmap, /mindsnap, /mindmap-fast, /16chan18cls
+import { segment } from '@brainchop/core/mindgrab'      // or /mindgrab-fast, /mindmap, /mindsnap, /mindmap-fast, /16chan18cls
 ```
 
 ## Errors

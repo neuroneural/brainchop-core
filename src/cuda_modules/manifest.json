@@ -29,6 +29,19 @@
       "WMMA_TILE": 16,
       "WMMA_WARPS": 8
     },
+    "mindgrab_fast": {
+      "CONV_THREADS": 512,
+      "CONV_VPT": 3,
+      "CS": 8,
+      "DIM": 256,
+      "MAX_CHANNELS": 8,
+      "REDUCE_BLOCKS": 256,
+      "REDUCE_THREADS": 256,
+      "THREADS": 128,
+      "WMMA_SCRATCH": 1024,
+      "WMMA_TILE": 32,
+      "WMMA_WARPS": 8
+    },
     "mindmap": {
       "CONV_THREADS": 512,
       "CONV_VPT": 3,
@@ -636,6 +649,11 @@
       "sha256": "bebf8eb1895629f8e06307994c4224f52a408caa6e8bf7e6530740302c96b049",
       "size": 6340680
     },
+    "mindgrab_fast": {
+      "file": "mindgrab_fast.fatbin",
+      "sha256": "5495efe2a89b52789e38c4f43336584a8d6a19697380a25e21298b050153dddd",
+      "size": 4529568
+    },
     "mindmap": {
       "file": "mindmap.fatbin",
       "sha256": "b74a0912438319986d6f6b181346aa72e5370e3a4420bfd4f23322a85d480579",
@@ -657,16 +675,20 @@
   "ptx_version": "8.7",
   "schema_version": 2,
   "sources": {
-    "scripts/build_cuda_modules.py": "d8a368a3d1decb5bb0ce4d355b8107db8aa9369b8d2d36ad5c99bfd344014f83",
-    "src/cuda_geometry.h": "c7a317ccf4f9e3e8dc572d493423e7a38b522d9e55105152ab2fa21dbb910bcc",
+    "scripts/build_cuda_modules.py": "57458e78de2972907966f69b1cc061b2bff15423a05eda42298148639614acf9",
+    "src/cuda_geometry.h": "16ffeeac4ec7de875d760d4475bcb4dd1aefe4d2ffd07c54021d5e8125100d7c",
+    "src/cuda_geometry_mindgrab_fast.h": "e57b0e3f8fd4999d388f2d7f6941ad1881c11fb3c2c486259e3d4428db4dd763",
     "src/cuda_geometry_mindmap.h": "29655b4e0a7c485b2c37d7b9d7102515fbd103ae81040a1da912c142d2d36d67",
-    "src/cuda_kernels.cuh": "99784a31fc39e8bae0ee8feeb0f21f06dd18490211f767bbcb19c73bdc842849",
+    "src/cuda_kernels.cuh": "8dfc3977c0c33400a9ace2e923d23fbd1245d6f19709d1776650412620e1809d",
     "src/cuda_module.cu": "902f762a2aa311c38c79939cdbfae7cc4cccc7671807ab5ad5bc505b1aa20f68",
     "src/cuda_variants.h": "f03411c527b7c515475ede78f96c0b6cf03dd57537a11477030304ab27a94c26",
     "src/model_specs.h": "dc81cafa71cad49378e853030d6ce9294531c74d999ccf2ebc7647de0a059190",
     "src/models/mindgrab/model.json": "24d1bcccba736a83c80b336ca349297f4839ae08b8ec92ec72c5d6adb9afe76e",
     "src/models/mindgrab/model_def.h": "c311c4c25f4523ed3f45e0d567f4bc1a36817e33907fd28edd23726d13268544",
     "src/models/mindgrab/model_meta.json": "408a524ec41fbc39099b618311d3012f023a08619c97e577958d4bc435d17ee3",
+    "src/models/mindgrab_fast/model.json": "2e8ab5408d2f4f92a65e4f70c6d41fb320323ce8f21655b8dab0f2ff7ce4e838",
+    "src/models/mindgrab_fast/model_def.h": "6227d8e92303e7266469ca778d0a82b28eedeb51d0dee0379e2aa7a1048150ed",
+    "src/models/mindgrab_fast/model_meta.json": "0a48f66b94f005944864a67989606ae2a057e53ed60710aa7a4d6ea224a78bd5",
     "src/models/mindmap/model.json": "456a8bab833371165fb50ddd168ec51cfaa2a1622168807b130139700df719f9",
     "src/models/mindmap/model_def.h": "f32ef41da87ed89ddd16a97b4bdeb6d3daef0dc82374a4843a93e99d7ddd5e8c",
     "src/models/mindmap/model_meta.json": "55e10e00f874ed68782d92ec9e3364d129fb65e2cf410a83e4e838157227e8e9",

@@ -28,6 +28,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/mindgrab.js"
     },
+    "./mindgrab-fast": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/mindgrab-fast.js"
+    },
     "./mindmap-fast": {
       "types": "./dist/index.d.ts",
       "import": "./dist/mindmap-fast.js"

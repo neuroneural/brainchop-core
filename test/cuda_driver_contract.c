@@ -101,8 +101,8 @@ int main(void) {
     assert(observed == scalar_3_512 && block == 512 && grid == (CUDA_NVOX + 1535) / 1536);
     assert(shared_bytes == 27 * CUDA_CS * 2 && first_pointer == a && argument_dilation == 4);
     gpu_wmma(24, a, b, a, NULL, NULL, NULL, CUDA_ROWS, 31);
-    assert(observed == wmma_24 && block == 768 && grid == ((CUDA_NVOX + 15) / 16 + 23) / 24);
-    size_t w_shared = (CUDA_CS == 24) ? 0 : (size_t)27 * CUDA_CS * CUDA_CS * 2;
+    assert(observed == wmma_24 && block == 768 && grid == ((CUDA_NVOX + CUDA_WMMA_TILE - 1) / CUDA_WMMA_TILE + 23) / 24);
+    size_t w_shared = (CUDA_CS == 24) ? 0 : (CUDA_CS == 8 ? (size_t)27 * 16 * 16 * 2 : (size_t)27 * CUDA_CS * CUDA_CS * 2);
     assert(shared_bytes == w_shared + 24 * CUDA_WMMA_SCRATCH && argument_dilation == 31);
     gpu_priors(a, (float *)b, NULL, NULL, a, NULL, NULL, 17, BC_MODEL_CHAN, BC_MODEL_NCLASS);
     assert(observed == tissue_priors_kernel && grid == (17u * CUDA_DIM + CUDA_THREADS - 1) / CUDA_THREADS && block == CUDA_THREADS);

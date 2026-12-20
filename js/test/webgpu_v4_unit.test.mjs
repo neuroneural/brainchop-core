@@ -2623,17 +2623,17 @@ test('largestBinaryComponent26 scanline Union-Find matches 26-neighbor BFS bit-f
   // 2. Exact 3-way tie-breaking + backward U-bend component:
   //    Comp A starts at (x=3, y=0, z=0) [idx 3] of size 5,
   //    Comp B starts at (x=6, y=0, z=0) [idx 6] and bends left on y=1 to x=0..3 (size 5!),
-  //    Comp C starts at (x=0, y=3, z=1) (size 5).
+  //    Comp C on z=2 (size 5), isolated from A under 26-connectivity.
   //    Comp A has earliest first-voxel index (3 < 6) and MUST win!
   {
-    const dim = [8, 5, 2]
-    const vol = new Uint8Array(8 * 5 * 2)
-    // Comp A (size 5, label 2): (3,0,0), (4,0,0), (3,1,0) -- wait keep separated from B!
+    const dim = [8, 5, 3]
+    const vol = new Uint8Array(8 * 5 * 3)
+    // Comp A (size 5, label 2)
     vol[2 + 0 * 8] = 2; vol[2 + 1 * 8] = 2; vol[1 + 2 * 8] = 2; vol[0 + 2 * 8] = 2; vol[0 + 3 * 8] = 2
     // Comp B (size 5, label 7): first voxel at (7,0,0) [idx 7], bends left via y=1..2
     vol[7 + 0 * 8] = 7; vol[6 + 1 * 8] = 7; vol[5 + 1 * 8] = 7; vol[4 + 1 * 8] = 7; vol[4 + 2 * 8] = 7
-    // Comp C (size 5, label 9) on z=1
-    for (let x = 0; x < 5; x++) vol[x + 4 * 8 + 1 * 40] = 9
+    // Comp C (size 5, label 9) on z=2
+    for (let x = 0; x < 5; x++) vol[x + 4 * 8 + 2 * 40] = 9
     checkParity('3-way tie + backward U-bend', vol, dim, false)
     checkParity('3-way tie + backward U-bend', vol, dim, true)
   }
@@ -2760,19 +2760,21 @@ test('BWLabeler 6-connected same-class run-length CCL and hierarchical 18/104-cl
       const [refCl, refLs] = bwlabel6VoxelRef(vol, dim)
       const bwFast = new BWLabeler()
       const useScratch = dim[0] === 12 ? scratch : null
-      const [gotCl, gotLs] = bwFast.bwlabel(vol, dim, 6, false, false, useScratch)
+      // Label and filter the same copy so the metadata fast path (meta.bw === bw) is exercised.
+      const volFast = vol.slice()
+      const [gotCl, gotLs] = bwFast.bwlabel(volFast, dim, 6, false, false, useScratch)
       assert.equal(gotCl, refCl, `trial ${t}: component count mismatch`)
       assert.deepEqual(gotLs, refLs, `trial ${t}: dense label map ls mismatch`)
 
       // Compare fast metadata+uniformRuns filter against fresh non-meta filter on plain refLs copy!
       const bwPlain = new BWLabeler()
       if (is104) {
-        const [mxGot, outGot] = bwFast.filterHierarchicalFromLabels(vol.slice(), gotCl, gotLs, dim, 'all', true, true, dk104Fam, true)
+        const [mxGot, outGot] = bwFast.filterHierarchicalFromLabels(volFast, gotCl, gotLs, dim, 'all', true, true, dk104Fam, true)
         const [mxRef, outRef] = bwPlain.filterHierarchicalFromLabels(vol.slice(), refCl, refLs.slice(), dim, 'all', true, true, dk104Fam, false)
         assert.equal(mxGot, mxRef, `trial ${t} (104cls): maxClass mismatch`)
         assert.deepEqual(outGot, outRef, `trial ${t} (104cls): filtered volume mismatch`)
       } else {
-        const [mxGot, outGot] = bwFast.filter18ClassFromLabels(vol.slice(), gotCl, gotLs, dim, targets18, true, null, true)
+        const [mxGot, outGot] = bwFast.filter18ClassFromLabels(volFast, gotCl, gotLs, dim, targets18, true, null, true)
         const [mxRef, outRef] = bwPlain.filter18ClassFromLabels(vol.slice(), refCl, refLs.slice(), dim, targets18, true, null, false)
         assert.equal(mxGot, mxRef, `trial ${t} (18cls): maxClass mismatch`)
         assert.deepEqual(outGot, outRef, `trial ${t} (18cls): filtered volume mismatch`)
@@ -2785,7 +2787,8 @@ test('BWLabeler 6-connected same-class run-length CCL and hierarchical 18/104-cl
       const dim = [256, 256, 256]
       const [refCl, refLs] = bwlabel6VoxelRef(nii.data, dim)
       const bwFast = new BWLabeler()
-      const [gotCl, gotLs] = bwFast.bwlabel(nii.data, dim, 6, false, false)
+      const volFast = nii.data.slice()
+      const [gotCl, gotLs] = bwFast.bwlabel(volFast, dim, 6, false, false)
       assert.equal(gotCl, refCl, `${fname}: cl mismatch`)
       let diffs = 0
       for (let i = 0; i < refLs.length; i++) if (gotLs[i] !== refLs[i]) diffs++
@@ -2793,8 +2796,8 @@ test('BWLabeler 6-connected same-class run-length CCL and hierarchical 18/104-cl
 
       const bwPlain = new BWLabeler()
       const [, outGot] = is104
-        ? bwFast.filterHierarchicalFromLabels(nii.data.slice(), gotCl, gotLs, dim, 'all', true, true, dk104Fam, true)
-        : bwFast.filter18ClassFromLabels(nii.data.slice(), gotCl, gotLs, dim, targets18, true, null, true)
+        ? bwFast.filterHierarchicalFromLabels(volFast, gotCl, gotLs, dim, 'all', true, true, dk104Fam, true)
+        : bwFast.filter18ClassFromLabels(volFast, gotCl, gotLs, dim, targets18, true, null, true)
       const [, outRef] = is104
         ? bwPlain.filterHierarchicalFromLabels(nii.data.slice(), refCl, refLs, dim, 'all', true, true, dk104Fam, false)
         : bwPlain.filter18ClassFromLabels(nii.data.slice(), refCl, refLs, dim, targets18, true, null, false)
@@ -2871,7 +2874,7 @@ test('resliceVolumeData foreground bbox row clipping matches unclipped reference
             if (labelLut && best >= 0 && best < labelLut.length) best = labelLut[best]
             if (best > maxLabel) maxLabel = best
             out[idx++] = best
-            bx += ex[0]; by += ex[1]; bz += ez[2] // wait: ex[2]!
+            bx += ex[0]; by += ex[1]; bz += ex[2]
           }
         }
       }
@@ -2907,59 +2910,13 @@ test('resliceVolumeData foreground bbox row clipping matches unclipped reference
     return { img: out }
   }
 
-  // Fix typo guard: ensure thick-slice loop in ref uses ex[2], not ez[2]
   const checkThickLabel = (label, params) => {
     const got = resliceVolumeData({ ...params, isLabel: true })
-    // Re-evaluate thick-slice directly
-    const [nx, ny, nz] = params.dstDims, [snx, sny, snz] = params.srcDims, snxy = snx * sny
-    const A = params.dstAffine, segInv = invertAffine4x4(params.srcAffine)
-    const f = (v) => {
-      const mm = [A[0][0] * v[0] + A[0][1] * v[1] + A[0][2] * v[2] + A[0][3], A[1][0] * v[0] + A[1][1] * v[1] + A[1][2] * v[2] + A[1][3], A[2][0] * v[0] + A[2][1] * v[1] + A[2][2] * v[2] + A[2][3]]
-      return [segInv[0] * mm[0] + segInv[1] * mm[1] + segInv[2] * mm[2] + segInv[3], segInv[4] * mm[0] + segInv[5] * mm[1] + segInv[6] * mm[2] + segInv[7], segInv[8] * mm[0] + segInv[9] * mm[1] + segInv[10] * mm[2] + segInv[11]]
-    }
-    const o = f([0, 0, 0]), ex = f([1, 0, 0]).map((x, i) => x - o[i]), ey = f([0, 1, 0]).map((x, i) => x - o[i]), ez = f([0, 0, 1]).map((x, i) => x - o[i])
-    const sample = (x, y, z) => (x >= 0 && x < snx && y >= 0 && y < sny && z >= 0 && z < snz ? params.srcImg[x + y * snx + z * snxy] : 0)
-    const axisOffsets = (e) => {
-      const len = Math.hypot(e[0], e[1], e[2])
-      if (len <= 1.5001) return [0.0]
-      const n = len <= 3.5001 ? 4 : len <= 5.5001 ? 6 : 8
-      const offs = new Array(n)
-      for (let m = 0; m < n / 2; m++) { const d = (m + 0.5) / n; offs[2 * m] = -d; offs[2 * m + 1] = d }
-      return offs
-    }
-    const ox = axisOffsets(ex), oy = axisOffsets(ey), oz = axisOffsets(ez)
-    const deltas = []
-    for (const dx of ox) for (const dy of oy) for (const dz of oz) {
-      deltas.push([dx * ex[0] + dy * ey[0] + dz * ez[0], dx * ex[1] + dy * ey[1] + dz * ez[1], dx * ex[2] + dy * ey[2] + dz * ez[2]])
-    }
-    const refOut = params.labelOutputType === 'uint8' ? new Uint8Array(nx * ny * nz) : new Int16Array(nx * ny * nz)
-    let maxLabel = 0, idx = 0
-    const tv = new Int32Array(deltas.length), tc = new Int32Array(deltas.length)
-    for (let k = 0; k < nz; k++) {
-      for (let j = 0; j < ny; j++) {
-        let bx = o[0] + j * ey[0] + k * ez[0], by = o[1] + j * ey[1] + k * ez[1], bz = o[2] + j * ey[2] + k * ez[2]
-        for (let i = 0; i < nx; i++) {
-          let nt = 0
-          for (let s = 0; s < deltas.length; s++) {
-            const d = deltas[s]
-            const lbl = sample(Math.floor(bx + d[0] + 0.5), Math.floor(by + d[1] + 0.5), Math.floor(bz + d[2] + 0.5))
-            let t = -1
-            for (let q = 0; q < nt; q++) if (tv[q] === lbl) { t = q; break }
-            if (t < 0) { tv[nt] = lbl; tc[nt] = 1; nt++ } else tc[t]++
-          }
-          let best = tv[0], bc = tc[0]
-          for (let q = 1; q < nt; q++) if (tc[q] > bc) { bc = tc[q]; best = tv[q] }
-          if (params.labelLut && best >= 0 && best < params.labelLut.length) best = params.labelLut[best]
-          if (best > maxLabel) maxLabel = best
-          refOut[idx++] = best
-          bx += ex[0]; by += ex[1]; bz += ex[2]
-        }
-      }
-    }
+    const { img: refOut, calMax: maxLabel } = resliceUnclippedRef({ ...params, isLabel: true })
     let diffs = 0
     for (let i = 0; i < refOut.length; i++) if (got.img[i] !== refOut[i]) diffs++
     assert.equal(diffs, 0, `${label}: expected 0 thick-slice label diffs, got ${diffs}`)
-    assert.equal(got.hdrPatch.cal_max, params.labelOutputType === 'uint8' ? 0 : maxLabel, `${label}: cal_max mismatch`)
+    assert.equal(got.hdrPatch.cal_max, maxLabel, `${label}: cal_max mismatch`)
   }
 
   const srcDims = [32, 28, 24]

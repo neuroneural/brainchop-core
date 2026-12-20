@@ -116,6 +116,12 @@ quantile normalization, 3D MeshNet WGSL inference, cleanup / PVE fitting, and
 native-space reslicing) runs in pure JavaScript + WGSL directly from
 `models/<name>.bin`.
 
+Non-conformed trilinear inputs conform in a WGSL compute shader (Q20.44
+fixed-point coordinates; the CPU's double-precision row clip decides the source
+bounds). It falls back to JS for `comply`, same-grid inputs, GPU errors,
+timeouts, or when the device still holds a pooled inference workspace (keeps
+peak GPU memory flat on warm calls).
+
 Device adaptation uses three layers:
 1. **Hardware hints:** Apple Silicon uses the single-encoder path; known
    shared-RAM iGPUs and `<= 128 MiB` storage-buffer devices (such as mobile

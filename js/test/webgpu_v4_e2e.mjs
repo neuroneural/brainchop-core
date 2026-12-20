@@ -365,6 +365,11 @@ try {
             params: { img: Float32Array.from({ length: nOdd }, (_, i) => (i === 11 ? Number.NaN : Math.fround(rnd() * 800 - 15))), datatypeCode: 16, dims: oddDims, affine: oblAff, fHigh: INFERENCE_CONFORM_FHIGH },
           },
           {
+            // 1/3 is inexact in Q20.44: boundary planes must still match the double-precision clip.
+            name: 'uint8 3mm boundary',
+            params: { img: Uint8Array.from({ length: 32 ** 3 }, (_, i) => (i ? 100 : 0)), datatypeCode: 2, dims: [3, 32, 32, 32, 1, 1, 1, 1], affine: [3, 0, 0, 0, 0, 3, 0, 0, 0, 0, 3, 0, 0, 0, 0, 1], fHigh: INFERENCE_CONFORM_FHIGH },
+          },
+          {
             name: 'int16 --comply fallback',
             params: { img: Int16Array.from({ length: nOdd }, () => Math.floor(rnd() * 500)), datatypeCode: 4, dims: oddDims, affine: oblAff, comply: true, fHigh: INFERENCE_CONFORM_FHIGH },
           },

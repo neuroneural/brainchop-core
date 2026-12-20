@@ -263,7 +263,7 @@ export class BWLabeler {
         scratch.runLen = runLen
         scratch.dirty = false
       }
-      this._lastInitialRange = { conn: 6, fgStart, fgEnd, minSl, maxSl, runs, runLen, uniformRuns: true }
+      this._lastInitialRange = { conn: 6, fgStart, fgEnd, minSl, maxSl, runs, runLen }
       return [label - 1, tt, il]
     }
 
@@ -393,7 +393,7 @@ export class BWLabeler {
     const start = range ? range.fgStart : 0
     const end = range ? range.fgEnd : nvox - 1
     let cl = 0
-    if (range && range.runs && range.uniformRuns) {
+    if (range && range.runs) {
       const runs = range.runs
       const runLen = range.runLen
       for (let rk = 0; rk < runLen; rk += 2) {
@@ -409,25 +409,6 @@ export class BWLabeler {
         }
         il.fill(mapped, s, e)
         if (sumlsTmp) sumlsTmp[mapped] += e - s
-      }
-    } else if (range && range.runs) {
-      const runs = range.runs
-      const runLen = range.runLen
-      for (let rk = 0; rk < runLen; rk += 2) {
-        const s = runs[rk]
-        const e = runs[rk + 1]
-        for (let i = s; i < e; i++) {
-          const root = tt[il[i] - 1]
-          let mapped = fl[root]
-          if (!mapped) {
-            cl += 1
-            mapped = cl
-            fl[root] = mapped
-            if (ls2bwTmp) ls2bwTmp[mapped] = bw[i]
-          }
-          il[i] = mapped
-          if (sumlsTmp) sumlsTmp[mapped]++
-        }
       }
     } else {
       for (let i = start; i <= end; i++) {
@@ -469,7 +450,6 @@ export class BWLabeler {
         maxSl: range.maxSl,
         runs: range.runs,
         runLen: range.runLen,
-        uniformRuns: Boolean(range.uniformRuns),
         ls2bw,
         sumls,
         distinctFgClasses,
@@ -539,7 +519,6 @@ export class BWLabeler {
     if (
       hasMeta &&
       meta.runs &&
-      meta.uniformRuns &&
       maxKept > 0 &&
       maxKept <= 255 &&
       nSuppressed * (maxKept + 1) <= 4_194_304
@@ -779,42 +758,20 @@ export class BWLabeler {
         }
         const vxs = inPlace ? bw : bw.slice()
         if (anyPatch) {
-          if (meta.uniformRuns) {
-            for (let rk = 0; rk < runLen; rk += 2) {
-              const s = runs[rk]
-              const c = ls[s]
-              if (patchFlag[c]) vxs.fill(eff[c], s, runs[rk + 1])
-            }
-          } else {
-            for (let rk = 0; rk < runLen; rk += 2) {
-              const s = runs[rk]
-              const e = runs[rk + 1]
-              for (let i = s; i < e; i++) {
-                const c = ls[i]
-                if (patchFlag[c]) vxs[i] = eff[c]
-              }
-            }
+          for (let rk = 0; rk < runLen; rk += 2) {
+            const s = runs[rk]
+            const c = ls[s]
+            if (patchFlag[c]) vxs.fill(eff[c], s, runs[rk + 1])
           }
         }
         return [mxbw, vxs]
       }
       const outU8 = (bw instanceof Uint8Array) && maxKept <= 255
       const vxs = outU8 ? new Uint8Array(nvox) : new Uint32Array(nvox)
-      if (meta.uniformRuns) {
-        for (let rk = 0; rk < runLen; rk += 2) {
-          const s = runs[rk]
-          const v = eff[ls[s]]
-          if (v) vxs.fill(v, s, runs[rk + 1])
-        }
-      } else {
-        for (let rk = 0; rk < runLen; rk += 2) {
-          const s = runs[rk]
-          const e = runs[rk + 1]
-          for (let i = s; i < e; i++) {
-            const v = eff[ls[i]]
-            if (v) vxs[i] = v
-          }
-        }
+      for (let rk = 0; rk < runLen; rk += 2) {
+        const s = runs[rk]
+        const v = eff[ls[s]]
+        if (v) vxs.fill(v, s, runs[rk + 1])
       }
       return [mxbw, vxs]
     }
@@ -1203,76 +1160,40 @@ export class BWLabeler {
       }
       const runs = meta.runs
       const runLen = meta.runLen
-      if (meta.uniformRuns) {
-        for (let rk = 0; rk < runLen; rk += 2) {
-          const s = runs[rk]
-          const e = runs[rk + 1]
-          const val = bw[s]
-          const myComp = ls[s]
-          const sl = (s / plane) | 0
-          const rem = s - sl * plane
-          const r = (rem / nx) | 0
-          const c0 = rem - r * nx
-          if (c0 > 0 && bw[s - 1] !== 0) {
-            unite(myComp, ls[s - 1])
-          }
-          if (r > 0) {
-            let lastNb = 0
-            for (let i = s - nx, iEnd = e - nx; i < iEnd; i++) {
-              const vY = bw[i]
-              if (vY !== 0 && vY !== val) {
-                const nb = ls[i]
-                if (nb !== lastNb) {
-                  lastNb = nb
-                  unite(myComp, nb)
-                }
-              }
-            }
-          }
-          if (sl > 0) {
-            let lastNb = 0
-            for (let i = s - plane, iEnd = e - plane; i < iEnd; i++) {
-              const vZ = bw[i]
-              if (vZ !== 0 && vZ !== val) {
-                const nb = ls[i]
-                if (nb !== lastNb) {
-                  lastNb = nb
-                  unite(myComp, nb)
-                }
+      for (let rk = 0; rk < runLen; rk += 2) {
+        const s = runs[rk]
+        const e = runs[rk + 1]
+        const val = bw[s]
+        const myComp = ls[s]
+        const sl = (s / plane) | 0
+        const rem = s - sl * plane
+        const r = (rem / nx) | 0
+        const c0 = rem - r * nx
+        if (c0 > 0 && bw[s - 1] !== 0) {
+          unite(myComp, ls[s - 1])
+        }
+        if (r > 0) {
+          let lastNb = 0
+          for (let i = s - nx, iEnd = e - nx; i < iEnd; i++) {
+            const vY = bw[i]
+            if (vY !== 0 && vY !== val) {
+              const nb = ls[i]
+              if (nb !== lastNb) {
+                lastNb = nb
+                unite(myComp, nb)
               }
             }
           }
         }
-      } else {
-        for (let rk = 0; rk < runLen; rk += 2) {
-          const s = runs[rk]
-          const e = runs[rk + 1]
-          const sl = (s / plane) | 0
-          const rem = s - sl * plane
-          const r = (rem / nx) | 0
-          let c0 = rem - r * nx
-          for (let i = s; i < e; i++, c0++) {
-            const val = bw[i]
-            let myComp = 0
-            if (sl > 0) {
-              const vZ = bw[i - plane]
-              if (vZ !== 0 && vZ !== val) {
-                myComp = ls[i]
-                unite(myComp, ls[i - plane])
-              }
-            }
-            if (r > 0) {
-              const vY = bw[i - nx]
-              if (vY !== 0 && vY !== val) {
-                if (!myComp) myComp = ls[i]
-                unite(myComp, ls[i - nx])
-              }
-            }
-            if (c0 > 0) {
-              const vX = bw[i - 1]
-              if (vX !== 0 && vX !== val) {
-                if (!myComp) myComp = ls[i]
-                unite(myComp, ls[i - 1])
+        if (sl > 0) {
+          let lastNb = 0
+          for (let i = s - plane, iEnd = e - plane; i < iEnd; i++) {
+            const vZ = bw[i]
+            if (vZ !== 0 && vZ !== val) {
+              const nb = ls[i]
+              if (nb !== lastNb) {
+                lastNb = nb
+                unite(myComp, nb)
               }
             }
           }

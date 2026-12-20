@@ -1680,6 +1680,25 @@ function toQ20_44(v) {
   return [lo >>> 0, hi >>> 0];
 }
 
+// Same row expressions and clip as resliceTrilinearFloatToU8OrF32, so GPU in-bounds sets match the CPU.
+function buildConformRowRanges({ nx, ny, nz, outToIn }) {
+  const m00 = outToIn[0], m01 = outToIn[1], m02 = outToIn[2], m03 = outToIn[3];
+  const m10 = outToIn[4], m11 = outToIn[5], m12 = outToIn[6], m13 = outToIn[7];
+  const m20 = outToIn[8], m21 = outToIn[9], m22 = outToIn[10], m23 = outToIn[11];
+  const ranges = new Uint32Array(CONFORM_PLANE);
+  for (let z = 0; z < CONFORM_DIM; z++) {
+    const zx = z * m02 + m03;
+    const zy = z * m12 + m13;
+    const zz = z * m22 + m23;
+    for (let y = 0; y < CONFORM_DIM; y++) {
+      const [x0, x1] = clipConformLinearX3D(
+        y * m01 + zx, y * m11 + zy, y * m21 + zz, m00, m10, m20, nx - 1, ny - 1, nz - 1);
+      ranges[z * CONFORM_DIM + y] = x0 > x1 ? 1 : x0 | (x1 << 16);
+    }
+  }
+  return ranges;
+}
+
 function isQ20_44Safe(outToIn) {
   for (let r = 0; r < 3; r++) {
     const m0 = Math.abs(outToIn[r * 4]);
@@ -1715,6 +1734,9 @@ struct ConformParams {
 @group(0) @binding(1) var<storage, read_write> outWords: array<u32>;
 @group(0) @binding(2) var<storage, read_write> globalHist: array<atomic<u32>, 256>;
 @group(0) @binding(3) var<uniform> params: ConformParams;
+// Per-row in-bounds [x0, x1] (x0 | x1 << 16) from the CPU's double-precision clip, so fixed-point
+// rounding of the affine (e.g. 1/3 at 3 mm) cannot move voxels across the source boundary.
+@group(0) @binding(4) var<storage, read> rowRange: array<u32>;
 
 var<workgroup> wgHist: array<atomic<u32>, 256>;
 
@@ -1772,26 +1794,35 @@ fn loadScaledVoxel(p: u32) -> f32 {
   return clamp(scaled, 0.0, 255.0);
 }
 
+// In-bounds coordinate within fixed-point error of a boundary: clamp to the edge cell.
+fn cellAndFrac(f: vec2<u32>, nM1: i32) -> vec2<f32> {
+  let iS = i32(f.y) >> 12u;
+  if (iS < 0) { return vec2<f32>(0.0, 0.0); }
+  if (iS >= nM1) { return vec2<f32>(f32(nM1 - 1), 1.0); }
+  return vec2<f32>(f32(iS), f32(((f.y & 0xfffu) << 20u) | (f.x >> 12u)) * (1.0 / 4294967296.0));
+}
+
 fn sampleConformU8(
   fxp: vec2<u32>,
   fyp: vec2<u32>,
   fzp: vec2<u32>,
   nxM1: i32,
   nyM1: i32,
-  nzM1: i32
+  nzM1: i32,
+  inside: bool
 ) -> u32 {
-  let ixS = i32(fxp.y) >> 12u;
-  let iyS = i32(fyp.y) >> 12u;
-  let izS = i32(fzp.y) >> 12u;
-  if (ixS < 0 || iyS < 0 || izS < 0 || ixS >= nxM1 || iyS >= nyM1 || izS >= nzM1) {
+  if (!inside) {
     return params.fillU8;
   }
-  let ix = u32(ixS);
-  let iy = u32(iyS);
-  let iz = u32(izS);
-  let dx = f32(((fxp.y & 0xfffu) << 20u) | (fxp.x >> 12u)) * (1.0 / 4294967296.0);
-  let dy = f32(((fyp.y & 0xfffu) << 20u) | (fyp.x >> 12u)) * (1.0 / 4294967296.0);
-  let dz = f32(((fzp.y & 0xfffu) << 20u) | (fzp.x >> 12u)) * (1.0 / 4294967296.0);
+  let cx = cellAndFrac(fxp, nxM1);
+  let cy = cellAndFrac(fyp, nyM1);
+  let cz = cellAndFrac(fzp, nzM1);
+  let ix = u32(cx.x);
+  let iy = u32(cy.x);
+  let iz = u32(cz.x);
+  let dx = cx.y;
+  let dy = cy.y;
+  let dz = cz.y;
   let wx0 = 1.0 - dx;
   let wy0 = 1.0 - dy;
   let wz0 = 1.0 - dz;
@@ -1837,17 +1868,20 @@ fn main(
   let nyM1 = i32(params.ny - 1u);
   let nzM1 = i32(params.nz - 1u);
 
+  let rr = rowRange[z * 256u + y];
+  let rx0 = rr & 0xffffu;
+  let rx1 = rr >> 16u;
   let x0 = lid * 4u;
   var fxp = add64(mul64U8(mx, x0), bx);
   var fyp = add64(mul64U8(my, x0), by);
   var fzp = add64(mul64U8(mz, x0), bz);
-  let b0 = sampleConformU8(fxp, fyp, fzp, nxM1, nyM1, nzM1);
+  let b0 = sampleConformU8(fxp, fyp, fzp, nxM1, nyM1, nzM1, x0 + 0u >= rx0 && x0 + 0u <= rx1);
   fxp = add64(fxp, mx); fyp = add64(fyp, my); fzp = add64(fzp, mz);
-  let b1 = sampleConformU8(fxp, fyp, fzp, nxM1, nyM1, nzM1);
+  let b1 = sampleConformU8(fxp, fyp, fzp, nxM1, nyM1, nzM1, x0 + 1u >= rx0 && x0 + 1u <= rx1);
   fxp = add64(fxp, mx); fyp = add64(fyp, my); fzp = add64(fzp, mz);
-  let b2 = sampleConformU8(fxp, fyp, fzp, nxM1, nyM1, nzM1);
+  let b2 = sampleConformU8(fxp, fyp, fzp, nxM1, nyM1, nzM1, x0 + 2u >= rx0 && x0 + 2u <= rx1);
   fxp = add64(fxp, mx); fyp = add64(fyp, my); fzp = add64(fzp, mz);
-  let b3 = sampleConformU8(fxp, fyp, fzp, nxM1, nyM1, nzM1);
+  let b3 = sampleConformU8(fxp, fyp, fzp, nxM1, nyM1, nzM1, x0 + 3u >= rx0 && x0 + 3u <= rx1);
 
   outWords[(z * 65536u + y * 256u) / 4u + lid] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
 
@@ -1885,6 +1919,7 @@ function getConformGpuPipeline(device) {
           { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
           { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
           { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+          { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
         ],
       });
       const layout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
@@ -1905,6 +1940,34 @@ function getConformGpuPipeline(device) {
     conformPipelineCache.set(device, cached);
   }
   return cached;
+}
+
+// One rejection per device, so repeated conforms do not pile handlers onto device.lost.
+const deviceLostRejection = new WeakMap();
+function lostRejection(device) {
+  let p = deviceLostRejection.get(device);
+  if (!p) {
+    p = device.lost.then(() => { throw new Error('GPU device lost'); });
+    p.catch(() => {});
+    deviceLostRejection.set(device, p);
+  }
+  return p;
+}
+
+// Bounds a GPU await so a stalled driver or lost device falls back to CPU and frees temp buffers.
+function boundGpuWait(promise, device, timeoutMs) {
+  promise.catch(() => {});
+  let timer;
+  const racers = [
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('conform GPU timeout')), timeoutMs);
+    }),
+  ];
+  if (device.lost && typeof device.lost.then === 'function') {
+    racers.push(lostRejection(device));
+  }
+  return Promise.race(racers).finally(() => clearTimeout(timer));
 }
 
 async function popScopeFast(device, timeoutMs = 1000) {
@@ -1936,6 +1999,7 @@ async function popScopeFast(device, timeoutMs = 1000) {
  */
 export async function conformVolumeWebGpu(deviceOrProvider, params) {
   const prep = prepareConformInput(params);
+  const gpuTimeoutMs = params.gpuTimeoutMs ?? 10_000;
 
   const eligibleForGpu =
     Boolean(deviceOrProvider) &&
@@ -1979,7 +2043,8 @@ export async function conformVolumeWebGpu(deviceOrProvider, params) {
 
   const srcTyped = prep.mode === 'lut' ? prep.raw : prep.vol;
   const srcByteLen = prep.nvox * srcTyped.BYTES_PER_ELEMENT;
-  const srcAlignedBytes = Math.max(16, (srcByteLen + 3) & ~3);
+  // Arithmetic, not bitwise: `& ~3` wraps negative at 2 GiB and would bypass the limit check.
+  const srcAlignedBytes = Math.max(16, Math.ceil(srcByteLen / 4) * 4);
   const outBytes = CONFORM_NVOX;
   const histBytes = 1024;
   const readbackBytes = outBytes + histBytes;
@@ -2024,17 +2089,28 @@ export async function conformVolumeWebGpu(deviceOrProvider, params) {
       scopesPushed++;
     }
 
-    const { pipe, bgl } = await getConformGpuPipeline(device);
+    const pipeP = getConformGpuPipeline(device);
+    let compiled;
+    try {
+      compiled = await boundGpuWait(pipeP, device, gpuTimeoutMs);
+    } catch (err) {
+      // Evict a stalled compile so the next call can retry.
+      if (conformPipelineCache.get(device) === pipeP) conformPipelineCache.delete(device);
+      throw err;
+    }
+    const { pipe, bgl } = compiled;
 
     const srcBuf = allocTemp(srcAlignedBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
     const outBuf = allocTemp(outBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
     const histBuf = allocTemp(histBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
     const uboBuf = allocTemp(144, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     const readBuf = allocTemp(readbackBytes, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
+    const rowBuf = allocTemp(CONFORM_PLANE * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+    device.queue.writeBuffer(rowBuf, 0, buildConformRowRanges(prep));
 
     // Upload source voxels (4-byte aligned writeBuffer without copying the whole volume on odd sizes).
     const rawBytes = new Uint8Array(srcTyped.buffer, srcTyped.byteOffset, srcByteLen);
-    const alignedFloor = srcByteLen & ~3;
+    const alignedFloor = srcByteLen - (srcByteLen % 4);
     if (alignedFloor > 0) {
       device.queue.writeBuffer(srcBuf, 0, rawBytes, 0, alignedFloor);
     }
@@ -2083,6 +2159,7 @@ export async function conformVolumeWebGpu(deviceOrProvider, params) {
         { binding: 1, resource: { buffer: outBuf } },
         { binding: 2, resource: { buffer: histBuf } },
         { binding: 3, resource: { buffer: uboBuf } },
+        { binding: 4, resource: { buffer: rowBuf } },
       ],
     });
 
@@ -2097,7 +2174,7 @@ export async function conformVolumeWebGpu(deviceOrProvider, params) {
     enc.copyBufferToBuffer(histBuf, 0, readBuf, outBytes, histBytes);
     device.queue.submit([enc.finish()]);
 
-    await readBuf.mapAsync(GPUMapMode.READ);
+    await boundGpuWait(readBuf.mapAsync(GPUMapMode.READ), device, gpuTimeoutMs);
     const mapped = readBuf.getMappedRange();
     const outHist256 = new Uint32Array(256);
     outHist256.set(new Uint32Array(mapped, outBytes, 256));

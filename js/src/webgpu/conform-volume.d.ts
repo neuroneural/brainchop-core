@@ -18,8 +18,6 @@ export interface ConformVolumeParams {
   ct?: boolean
   comply?: boolean
   rejectConstant?: boolean
-  /** Bound on GPU pipeline compile and readback before falling back to CPU (default 10000). */
-  gpuTimeoutMs?: number
 }
 
 export interface ConformVolumeResult {
@@ -39,7 +37,3 @@ export interface ConformVolumeResult {
 }
 
 export declare function conformVolumeData(params: ConformVolumeParams): ConformVolumeResult
-export declare function conformVolumeWebGpu(
-  deviceOrProvider: GPUDevice | (() => Promise<GPUDevice | null>) | null | undefined,
-  params: ConformVolumeParams,
-): Promise<ConformVolumeResult>

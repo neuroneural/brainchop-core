@@ -55,7 +55,6 @@ import {
 } from '../src/webgpu/nifti.ts'
 import {
   conformVolumeData,
-  conformVolumeWebGpu,
   DISPLAY_CONFORM_FHIGH,
   INFERENCE_CONFORM_FHIGH,
   hounsfieldToCormackInPlace,
@@ -2478,74 +2477,6 @@ test('conformVolumeData + fused 256-bin histogram match 5-pass reference bit-for
     img: Float64Array.from({ length: nSmall }, () => nextRand() * 300),
     datatypeCode: NIFTI_DT.FLOAT64, dims: smallDims, affine: affObl, asFloat32: true, fHigh: INFERENCE_CONFORM_FHIGH,
   })
-
-  // 3. conformVolumeWebGpu fallback & zero-leak temporary buffer destruction when queue.submit is a no-op
-  const origBufUsage = globalThis.GPUBufferUsage
-  const origMapMode = globalThis.GPUMapMode
-  const origStage = globalThis.GPUShaderStage
-  globalThis.GPUBufferUsage = { MAP_READ: 1, COPY_SRC: 4, COPY_DST: 8, UNIFORM: 64, STORAGE: 128 }
-  globalThis.GPUMapMode = { READ: 1 }
-  globalThis.GPUShaderStage = { COMPUTE: 4 }
-  try {
-    let liveBytes = 0
-    const mockDevice = {
-      limits: { maxStorageBufferBindingSize: 256 * 1048576, maxBufferSize: 256 * 1048576 },
-      pushErrorScope: () => {},
-      popErrorScope: async () => null,
-      createShaderModule: () => ({}),
-      createBindGroupLayout: () => ({}),
-      createPipelineLayout: () => ({}),
-      createComputePipelineAsync: async () => ({}),
-      createBindGroup: () => ({}),
-      createBuffer: ({ size }) => {
-        liveBytes += size
-        const ab = new ArrayBuffer(size)
-        let destroyed = false
-        return {
-          size,
-          mapAsync: async () => {},
-          getMappedRange: () => ab,
-          unmap: () => {},
-          destroy: () => { if (!destroyed) { liveBytes -= size; destroyed = true } },
-        }
-      },
-      createCommandEncoder: () => ({
-        clearBuffer: () => {},
-        beginComputePass: () => ({ setPipeline: () => {}, setBindGroup: () => {}, dispatchWorkgroups: () => {}, end: () => {} }),
-        copyBufferToBuffer: () => {},
-        finish: () => ({}),
-      }),
-      queue: { writeBuffer: () => {}, submit: () => {} },
-    }
-
-    const gpuFallbackRes = await conformVolumeWebGpu(mockDevice, {
-      img: mm2.data, datatypeCode: mm2.header.datatypeCode, dims: mm2.header.dims,
-      affine: mm2.header.affine, sclSlope: mm2.header.sclSlope, sclInter: mm2.header.sclInter,
-      fHigh: INFERENCE_CONFORM_FHIGH, rejectConstant: true,
-    })
-    const cpuRefRes = conformVolumeData({
-      img: mm2.data, datatypeCode: mm2.header.datatypeCode, dims: mm2.header.dims,
-      affine: mm2.header.affine, sclSlope: mm2.header.sclSlope, sclInter: mm2.header.sclInter,
-      fHigh: INFERENCE_CONFORM_FHIGH, rejectConstant: true,
-    })
-    assert.equal(liveBytes, 0, 'conformVolumeWebGpu must destroy all temporary GPUBuffers')
-    assert.deepEqual(gpuFallbackRes.img, cpuRefRes.img)
-    assert.deepEqual(Array.from(gpuFallbackRes.hist), Array.from(cpuRefRes.hist))
-
-    // Constant / all-NaN rejection still throws synchronously/cleanly before touching GPU
-    await assert.rejects(
-      () => conformVolumeWebGpu(mockDevice, {
-        img: new Int16Array(nLut16).fill(42),
-        datatypeCode: NIFTI_DT.INT16, dims: lut16Dims, affine: affX, rejectConstant: true,
-      }),
-      /input image is constant/,
-    )
-    assert.equal(liveBytes, 0)
-  } finally {
-    globalThis.GPUBufferUsage = origBufUsage
-    globalThis.GPUMapMode = origMapMode
-    globalThis.GPUShaderStage = origStage
-  }
 })
 
 test('largestBinaryComponent26 scanline Union-Find matches 26-neighbor BFS bit-for-bit across ties, U-bends, boundaries, and random 3D volumes', () => {

@@ -24,7 +24,7 @@ import {
   NIFTI_INTENT_NONE,
 } from './nifti.js'
 import { sha256Prefix8 } from './sha256.js'
-import { conformVolumeWebGpu, INFERENCE_CONFORM_FHIGH } from './conform-volume.js'
+import { conformVolumeData, INFERENCE_CONFORM_FHIGH } from './conform-volume.js'
 import { resliceVolumeData, invertAffine4x4, mulAffine4x4 } from './reslice-volume.js'
 import { BWLabeler, largestBinaryComponent26, growMaskBorderMm, releaseBwLabelScratch } from './bwlabels.js'
 import { validateCategoricalSegmentation } from './segmentation-quality.js'
@@ -603,19 +603,6 @@ function quantizeFractionToU8(values: Float32Array): Uint8Array {
   return out
 }
 
-function conformGpuTimeoutMs(limit: number): number {
-  return Math.min(WEBGPU_DEVICE_TIMEOUT_MS, Math.max(50, Math.floor(limit / 3)))
-}
-
-function conformDeviceProvider(request: WebGpuSegmentRequest, limit: number): () => Promise<GPUDevice | null> {
-  return async () => {
-    const dev = request.device ??
-      await getOwnedDevice(request.model, conformGpuTimeoutMs(limit)).catch(() => null)
-    // A pooled inference workspace would overlap the conform buffers and raise peak GPU memory.
-    return dev && activeWorkspaceDevices.has(dev) ? null : dev
-  }
-}
-
 function hasNonZeroU8(data: Uint8Array): boolean {
   const n = data.length
   let tailStart = 0
@@ -673,8 +660,6 @@ export async function runWebGpuSegment(request: WebGpuSegmentRequest): Promise<W
 
   // Kick off weight fetch while parsing & conforming the input volume.
   const weightsPromise = fetchModelBinBytes(request.model, request.assetPath, initLimit, log)
-  // Handled here so a rejection while awaiting conform is not reported as unhandled.
-  weightsPromise.catch(() => {})
 
   // 1. Parse NIfTI-1 input
   let orig
@@ -690,12 +675,11 @@ export async function runWebGpuSegment(request: WebGpuSegmentRequest): Promise<W
   }
 
   // 2. Conform to 256^3 1mm LIA uint8 (fHigh = 0.98, optional CT Cormack & comply;
-  //    constant / all-NaN rejection & 256-bin uint8 histogram fused; WebGPU compute
-  //    trilinear resampling for non-conformed inputs with seamless JS fallback)
+  //    constant / all-NaN rejection & 256-bin uint8 histogram fused into the decode pass)
   reportProgress('conform', 0.15, { message: 'Conforming volume to 256^3' })
   let conformed
   try {
-    conformed = await conformVolumeWebGpu(conformDeviceProvider(request, limit), {
+    conformed = conformVolumeData({
       img: orig.data,
       datatypeCode: orig.header.datatypeCode,
       dims: orig.header.dims,
@@ -709,7 +693,6 @@ export async function runWebGpuSegment(request: WebGpuSegmentRequest): Promise<W
       ct: Boolean(request.ct),
       comply: Boolean(request.comply),
       rejectConstant: true,
-      gpuTimeoutMs: conformGpuTimeoutMs(limit),
     })
   } catch (err) {
     await weightsPromise.catch(() => {})
@@ -1001,8 +984,6 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
 
   reportProgress('load', 0.0, { message: `Loading ${canonical} weights` })
   const weightsPromise = fetchModelBinBytes(request.model, request.assetPath, initLimit, log)
-  // Handled here so a rejection while awaiting conform is not reported as unhandled.
-  weightsPromise.catch(() => {})
 
   // 1. Parse NIfTI-1 input
   let orig
@@ -1023,7 +1004,7 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
   let conformedImg: Uint8Array | null
   let conformedHist: Uint32Array | null
   try {
-    const conformed = await conformVolumeWebGpu(conformDeviceProvider(request, limit), {
+    const conformed = conformVolumeData({
       img: orig.data,
       datatypeCode: orig.header.datatypeCode,
       dims: orig.header.dims,
@@ -1037,7 +1018,6 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
       ct: Boolean(request.ct),
       comply: Boolean(request.comply),
       rejectConstant: true,
-      gpuTimeoutMs: conformGpuTimeoutMs(limit),
     })
     conformedAffine = conformed.affine
     conformedImg = conformed.img as Uint8Array

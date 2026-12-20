@@ -302,16 +302,18 @@
  * **The activation layout does not change at all**, so moments, norm and
  * classify are untouched.
  *
- * What it buys: the 1728 weight quads are fetched once and consumed by two
- * voxels, halving the weight traffic that dominates GPU time -- 91-93% at one
- * voxel per fragment, 87-89% once this halving is in.
+ * What it buys: the 27*CS*CS/4 weight quads (1728 at CS 16) are fetched once
+ * and consumed by two voxels, halving the weight traffic that dominates GPU
+ * time -- 91-93% at one voxel per fragment, 87-89% once this halving is in
+ * (CS 16).
  *
- * What it costs: eight vec4 accumulators plus eight source quads live at once,
- * against four and four. The WGSL found VOX=4 past the spill cliff for the same
- * reason, so this is measured rather than assumed.
+ * What it costs: 2*CS/4 vec4 accumulators plus 2*CS/4 source quads live at
+ * once, against CS/4 and CS/4. The WGSL found VOX=4 past the spill cliff for
+ * the same reason, so this is measured rather than assumed.
  *
- * It needs eight draw buffers, and the GLES 3.0 floor is four. The backend
- * probes and falls back to BC_GLSL_CONV_HIDDEN, which is why both exist.
+ * It needs 2*CS/4 draw buffers (eight at CS 16), and the GLES 3.0 floor is
+ * four. The backend probes and falls back to BC_GLSL_CONV_HIDDEN, which is why
+ * both exist.
  */
 #define BC_WGL_OUT_Z1(n, loc) "layout(location = " loc ") out vec4 n" n ";\n"
 #define BC_WGL_ACC2(n)    "  vec4 a" n " = vec4(0.0), b" n " = vec4(0.0);\n"

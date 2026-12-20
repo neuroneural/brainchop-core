@@ -150,7 +150,7 @@ brainchop --list
 brainchop-mindmap -a -1
 ```
 
-> **Unified output space:** Every interface — the Python `brainchop` CLI, `import brainchop`, standalone native executables (`brainchop-mindmap`, etc.), and `@brainchop/core` — writes outputs in the **original input voxel grid by default**. Pass `--save-conform` (`save_conform=True` in Python, `saveConform: true` in JS) to keep conformed 256³ outputs. (`--inverse-conform` is still accepted as a no-op compatibility flag.) `mindgrab` always writes in input space.
+> **Unified output space:** Every interface — the Python `brainchop` CLI, `import brainchop`, standalone native executables (`brainchop-mindmap`, etc.), and `@brainchop/core` — writes outputs in the **original input voxel grid by default**. Pass `--save-conform` (`save_conform=True` in Python, `saveConform: true` in JS) to keep conformed 256³ outputs. (`--inverse-conform` is still accepted as a no-op compatibility flag.) `mindgrab` and `mindgrab-fast` always write in input space.
 
 ### Python API
 
@@ -208,7 +208,7 @@ Install `@brainchop/core` via npm (`npm install @brainchop/core`) — see [js/RE
   brainchop <version> <model>/<sha256[:8]> <backend>[ <mode>]
   ```
   where `<sha256[:8]>` is the first 8 lowercase hex characters of the shipped `model.bin` SHA-256 digest (matching [Weight Provenance](#weight-provenance-sha-256) above), so outputs uniquely identify both the exact weights and execution backend even when checkpoints are updated between version bumps (e.g., `brainchop 1.1.7 mindmap/58006d19 metal turbo`, `brainchop 1.1.7 mindsnap/995cdb52 cpu exact`, `brainchop 1.1.7 mindmap/58006d19 metal pve`, `brainchop 1.1.7 mindmap/58006d19 webgpu`).
-- Output `intent_code` follows NIfTI-1 conventions: categorical label volumes (`mindmap`, `mindsnap`, `mindmap-fast`) and `mindgrab --mask` set `NIFTI_INTENT_LABEL` (`1002`); continuous partial-volume maps (`--pve`) and raw `--export-classes` maps set `NIFTI_INTENT_NONE` (`0`); `mindgrab` skull-stripped intensity outputs preserve the input volume's intent and datatype.
+- Output `intent_code` follows NIfTI-1 conventions: categorical label volumes (`mindmap`, `mindsnap`, `mindmap-fast`) and `mindgrab`/`mindgrab-fast` `--mask` set `NIFTI_INTENT_LABEL` (`1002`); continuous partial-volume maps (`--pve`) and raw `--export-classes` maps set `NIFTI_INTENT_NONE` (`0`); skull-stripped intensity outputs preserve the input volume's intent and datatype.
 
 ## Documentation
 

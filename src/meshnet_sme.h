@@ -24,7 +24,11 @@ static int mn_sme_available(const char *feature) {
 __attribute__((target("sme"))) __arm_locally_streaming __arm_new("za") static void mn_sme_segment(
 	const float *src, int x0, int x1, const ptrdiff_t *tap_voxel, const float *const *tap_w, int ntap,
 	float *out) {
-	svbool_t all = svptrue_b32();
+#if MN_CS == 8
+	svbool_t cols = svwhilelt_b32((uint64_t)0, (uint64_t)8); /* ZA rows and weights are 8 wide */
+#else
+	svbool_t cols = svptrue_b32();
+#endif
 #if MN_CS == 24
 	svbool_t tail = svwhilelt_b32((uint64_t)0, (uint64_t)8);
 #endif
@@ -39,9 +43,9 @@ __attribute__((target("sme"))) __arm_locally_streaming __arm_new("za") static vo
 			const float *tw = tap_w[t];
 			for (int ic = 0; ic < BC_MODEL_CHAN; ic++) {
 				svfloat32_t a = svld1_f32(p0, in + ic * MN_DIM), b = svld1_f32(p1, in + ic * MN_DIM + second);
-				svfloat32_t w = svld1_f32(all, tw + ic * MN_CS);
-				svmopa_za32_f32_m(0, p0, all, a, w);
-				svmopa_za32_f32_m(2, p1, all, b, w);
+				svfloat32_t w = svld1_f32(cols, tw + ic * MN_CS);
+				svmopa_za32_f32_m(0, p0, cols, a, w);
+				svmopa_za32_f32_m(2, p1, cols, b, w);
 #if MN_CS == 24
 				w = svld1_f32(tail, tw + ic * MN_CS + 16);
 				svmopa_za32_f32_m(1, p0, tail, a, w);
@@ -50,13 +54,13 @@ __attribute__((target("sme"))) __arm_locally_streaming __arm_new("za") static vo
 			}
 		}
 		for (int b = 0; b < (n < 16 ? n : 16); b++) {
-			svst1_hor_za32(0, b, all, out + (x + b) * MN_CS);
+			svst1_hor_za32(0, b, cols, out + (x + b) * MN_CS);
 #if MN_CS == 24
 			svst1_hor_za32(1, b, tail, out + (x + b) * MN_CS + 16);
 #endif
 		}
 		for (int b = 16; b < n; b++) {
-			svst1_hor_za32(2, b - 16, all, out + (x + b) * MN_CS);
+			svst1_hor_za32(2, b - 16, cols, out + (x + b) * MN_CS);
 #if MN_CS == 24
 			svst1_hor_za32(3, b - 16, tail, out + (x + b) * MN_CS + 16);
 #endif

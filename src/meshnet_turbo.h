@@ -114,35 +114,24 @@ MT_DEFINE_SCALAR(2)
 		} \
 	}
 #if MN_CS == 8
-#define MT_NEON_BODY(NB) \
-		for (int b = 0; b < NB; b++) { \
-			a[b] = vcombine_u8(vld1_u8(in + b * MT_AS), vdup_n_u8(0)); \
-			r[b] = vcombine_u8(vld1_u8(in + b * MT_AS + MN_CS), vdup_n_u8(0)); \
-		} \
-		MT_NEON_STEP(NB, 0, 0) MT_NEON_STEP(NB, 1, 1)
-#elif MN_CS == 16
-#define MT_NEON_BODY(NB) \
-		for (int b = 0; b < NB; b++) { \
-			a[b] = vld1q_u8(in + b * MT_AS); \
-			r[b] = vld1q_u8(in + b * MT_AS + MN_CS); \
-		} \
-		MT_NEON_STEP(NB, 0, 0) MT_NEON_STEP(NB, 1, 1) MT_NEON_STEP(NB, 2, 2) MT_NEON_STEP(NB, 3, 3)
+/* 8-byte loads: a 16-byte load of r would read past the voxel. */
+#define MT_LD(p) vcombine_u8(vld1_u8(p), vdup_n_u8(0))
+#define MT_HEAD(S, NB) S(NB, 0, 0) S(NB, 1, 1)
+#else
+#define MT_LD(p) vld1q_u8(p)
+#define MT_HEAD(S, NB) S(NB, 0, 0) S(NB, 1, 1) S(NB, 2, 2) S(NB, 3, 3)
+#endif
+#if MN_CS <= 16
+#define MT_NEON_TAIL(NB)
 #elif MN_CS == 24
 /* Keep tail loads after the first 16 channels so the accumulators stay in registers. */
-#define MT_NEON_BODY(NB) \
-		for (int b = 0; b < NB; b++) { \
-			a[b] = vld1q_u8(in + b * MT_AS); \
-			r[b] = vld1q_u8(in + b * MT_AS + MN_CS); \
-		} \
-		MT_NEON_STEP(NB, 0, 0) MT_NEON_STEP(NB, 1, 1) MT_NEON_STEP(NB, 2, 2) MT_NEON_STEP(NB, 3, 3) \
-		__asm__ volatile("" ::: "memory"); \
-		for (int b = 0; b < NB; b++) { \
-			a[b] = vld1q_u8(in + b * MT_AS + 16); \
-			r[b] = vld1q_u8(in + b * MT_AS + MN_CS + 16); \
-		} \
-		MT_NEON_STEP(NB, 4, 0) MT_NEON_STEP(NB, 5, 1)
-#else
-#error "MT_NEON_BODY requires MN_CS == 8, 16, or 24"
+#define MT_NEON_TAIL(NB) \
+	__asm__ volatile("" ::: "memory"); \
+	for (int b = 0; b < NB; b++) { \
+		a[b] = vld1q_u8(in + b * MT_AS + 16); \
+		r[b] = vld1q_u8(in + b * MT_AS + MN_CS + 16); \
+	} \
+	MT_NEON_STEP(NB, 4, 0) MT_NEON_STEP(NB, 5, 1)
 #endif
 #define MT_DEFINE_NEON(NB) \
 __attribute__((target("+i8mm"))) /* GCC needs the "+" */ \
@@ -154,7 +143,12 @@ static void mt_neon_block##NB(const uint8_t *src, size_t x, const ptrdiff_t *tap
 		const uint8_t *in = src + (x + tap_voxel[t]) * MT_AS; \
 		const int8_t *tw = tap_w[t]; \
 		uint8x16_t a[NB], r[NB]; \
-		MT_NEON_BODY(NB) \
+		for (int b = 0; b < NB; b++) { \
+			a[b] = MT_LD(in + b * MT_AS); \
+			r[b] = MT_LD(in + b * MT_AS + MN_CS); \
+		} \
+		MT_HEAD(MT_NEON_STEP, NB) \
+		MT_NEON_TAIL(NB) \
 	} \
 	for (int b = 0; b < NB; b++) for (int o = 0; o < MT_G; o++) { \
 		float32x4_t h = vcvtq_f32_s32(vsubq_s32(hi[b][o], vld1q_s32(corr + 4 * o))); \
@@ -184,35 +178,16 @@ MT_DEFINE_NEON(2)
 			lo[b][o] = vdotq_laneq_s32(lo[b][o], wh, r[b], lane); \
 		} \
 	}
-#if MN_CS == 8
-#define MT_SDOT_BODY(NB) \
-		for (int b = 0; b < NB; b++) { \
-			a[b] = vreinterpretq_s8_u8(veorq_u8(vcombine_u8(vld1_u8(in + b * MT_AS), vdup_n_u8(0)), bias80)); \
-			r[b] = vreinterpretq_s8_u8(vcombine_u8(vld1_u8(in + b * MT_AS + MN_CS), vdup_n_u8(0))); \
-		} \
-		MT_SDOT_STEP(NB, 0, 0) MT_SDOT_STEP(NB, 1, 1)
-#elif MN_CS == 16
-#define MT_SDOT_BODY(NB) \
-		for (int b = 0; b < NB; b++) { \
-			a[b] = vreinterpretq_s8_u8(veorq_u8(vld1q_u8(in + b * MT_AS), bias80)); \
-			r[b] = vreinterpretq_s8_u8(vld1q_u8(in + b * MT_AS + MN_CS)); \
-		} \
-		MT_SDOT_STEP(NB, 0, 0) MT_SDOT_STEP(NB, 1, 1) MT_SDOT_STEP(NB, 2, 2) MT_SDOT_STEP(NB, 3, 3)
+#if MN_CS <= 16
+#define MT_SDOT_TAIL(NB)
 #elif MN_CS == 24
-#define MT_SDOT_BODY(NB) \
-		for (int b = 0; b < NB; b++) { \
-			a[b] = vreinterpretq_s8_u8(veorq_u8(vld1q_u8(in + b * MT_AS), bias80)); \
-			r[b] = vreinterpretq_s8_u8(vld1q_u8(in + b * MT_AS + MN_CS)); \
-		} \
-		MT_SDOT_STEP(NB, 0, 0) MT_SDOT_STEP(NB, 1, 1) MT_SDOT_STEP(NB, 2, 2) MT_SDOT_STEP(NB, 3, 3) \
-		__asm__ volatile("" ::: "memory"); \
-		for (int b = 0; b < NB; b++) { \
-			a[b] = vreinterpretq_s8_u8(veorq_u8(vld1q_u8(in + b * MT_AS + 16), bias80)); \
-			r[b] = vreinterpretq_s8_u8(vld1q_u8(in + b * MT_AS + MN_CS + 16)); \
-		} \
-		MT_SDOT_STEP(NB, 4, 0) MT_SDOT_STEP(NB, 5, 1)
-#else
-#error "MT_SDOT_BODY requires MN_CS == 8, 16, or 24"
+#define MT_SDOT_TAIL(NB) \
+	__asm__ volatile("" ::: "memory"); \
+	for (int b = 0; b < NB; b++) { \
+		a[b] = vreinterpretq_s8_u8(veorq_u8(vld1q_u8(in + b * MT_AS + 16), bias80)); \
+		r[b] = vreinterpretq_s8_u8(vld1q_u8(in + b * MT_AS + MN_CS + 16)); \
+	} \
+	MT_SDOT_STEP(NB, 4, 0) MT_SDOT_STEP(NB, 5, 1)
 #endif
 #define MT_DEFINE_SDOT(NB) \
 __attribute__((target("+dotprod"))) \
@@ -225,7 +200,12 @@ static void mt_sdot_block##NB(const uint8_t *src, size_t x, const ptrdiff_t *tap
 		const uint8_t *in = src + (x + tap_voxel[t]) * MT_AS; \
 		const int8_t *tw = tap_w[t]; \
 		int8x16_t a[NB], r[NB]; \
-		MT_SDOT_BODY(NB) \
+		for (int b = 0; b < NB; b++) { \
+			a[b] = vreinterpretq_s8_u8(veorq_u8(MT_LD(in + b * MT_AS), bias80)); \
+			r[b] = vreinterpretq_s8_u8(MT_LD(in + b * MT_AS + MN_CS)); \
+		} \
+		MT_HEAD(MT_SDOT_STEP, NB) \
+		MT_SDOT_TAIL(NB) \
 	} \
 	int32_t adj_hi[MN_CS], adj_lo[MN_CS]; \
 	for (int oc = 0; oc < MN_CS; oc++) { \

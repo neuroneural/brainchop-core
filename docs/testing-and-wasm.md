@@ -312,7 +312,7 @@ A host running one model can import
 serve `dist/` themselves can still point `assetPath` at it. See
 [js/README.md](../js/README.md).
 
-The package carries **all four** models on all three backends, and
+The package carries **all five** models on all three backends, and
 `js/test/segment.test.mjs` gates seven fixtures on each of them. The
 one thing 24 channels changed on the JavaScript side is the WebGPU device
 request: it is now `max(1 GiB, 2 x one activation)` per model rather than a flat

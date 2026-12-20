@@ -455,13 +455,13 @@ def segment(
         )
     if save_conform and inverse_conform is True:
         raise ValueError("save_conform and inverse_conform cannot both be True.")
-    if save_conform and canonical in ("mindgrab", "mindgrab-fast"):
+    if save_conform and canonical in native.SKULL_STRIP_MODELS:
         raise ValueError(f"{canonical} always writes in input space; omit save_conform=True.")
     if pve and canonical != "mindmap":
         raise ValueError("pve=True is supported only for model='mindmap'.")
     if pve and return_raw:
         raise ValueError("pve=True cannot be combined with return_raw=True.")
-    if (mask or border) and canonical not in ("mindgrab", "mindgrab-fast"):
+    if (mask or border) and canonical not in native.SKULL_STRIP_MODELS:
         raise ValueError("mask and border options are supported only for model='mindgrab' or 'mindgrab-fast'.")
     if threads is not None and threads < 0:
         raise ValueError("threads must be nonnegative (0 selects automatically).")
@@ -521,7 +521,7 @@ def segment(
         for in_path, out_path, mask_path, use_ct, use_comply, use_crop in launches:
             cmd = [executable, "--batch", str(manifest_path)] if batch else [executable, "-o", str(out_path)]
             cmd.extend(native.flags(
-                save_conform=canonical not in ("mindgrab", "mindgrab-fast") and save_conform, ct=use_ct,
+                save_conform=canonical not in native.SKULL_STRIP_MODELS and save_conform, ct=use_ct,
                 comply=use_comply, export_classes=return_raw, pve=pve, no_turbo=no_turbo,
                 crop=use_crop, mask=(True if batch else mask_path) if mask else None,
                 border=border, threads=threads, backend=backend,
@@ -552,7 +552,7 @@ def segment(
                     data=None,
                     header=out_bytes[:352],
                     _raw_nii=out_bytes,
-                    _is_label=(canonical not in ("mindgrab", "mindgrab-fast")),
+                    _is_label=(canonical not in native.SKULL_STRIP_MODELS),
                 )
                 if mask:
                     mask_bytes = mask_path.read_bytes()

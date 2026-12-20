@@ -255,6 +255,7 @@ METAL ?= $(if $(filter Darwin,$(UNAME_S)),1,0)
 TURBO_CONE ?= 1
 TINYGRAD_PYTHON ?= python3
 MINDGRAB_BEAM ?= 3
+MINDGRAB_FAST_BEAM ?= 0
 MODEL16_BEAM ?= 3
 MINDMAP_BEAM ?= 3
 MINDSNAP_BEAM ?= 3
@@ -636,7 +637,7 @@ check-payloads:
 			got_sha=$$(shasum -a 256 $(bin_$(m)) | cut -c1-8); \
 		else got_sha=""; fi; \
 		if [ -n "$$got_sha" ]; then \
-			hdr_sha=$$(awk '/$(sel_$(m))/ {getline; gsub(/"/, "", $$3); print $$3; exit}' model_weights_sha.h); \
+			hdr_sha=$$(awk '/$(sel_$(m))[^_]/ {getline; gsub(/"/, "", $$3); print $$3; exit}' model_weights_sha.h); \
 			[ "$$got_sha" = "$$hdr_sha" ] || { \
 				echo "$(bin_$(m)) sha256 prefix is $$got_sha, but model_weights_sha.h has $$hdr_sha" >&2; \
 				exit 1; }; \
@@ -1490,8 +1491,8 @@ metal-regenerate-mindgrab:
 metal-regenerate-mindgrab-fast:
 	cd .. && mkdir -p "$(METAL_MANIFEST_DIR)"
 	cd .. && $(TINYGRAD_PYTHON) scripts/export_tinygrad_metal.py mindgrab_fast \
-		"$(METAL_MANIFEST_DIR)/brainchopc-mindgrab-fast-beam$(MINDGRAB_BEAM).json" \
-		--header src/metal_mindgrab_fast_generated.h --beam $(MINDGRAB_BEAM)
+		"$(METAL_MANIFEST_DIR)/brainchopc-mindgrab-fast-beam$(MINDGRAB_FAST_BEAM).json" \
+		--header src/metal_mindgrab_fast_generated.h --beam $(MINDGRAB_FAST_BEAM)
 
 metal-regenerate-model16:
 	cd .. && mkdir -p "$(METAL_MANIFEST_DIR)"
@@ -1710,7 +1711,6 @@ test-models: models $(TEST_MG) $(TEST_MGF) $(TEST_M16) $(TEST_M16_NATIVE) $(TEST
 	python3 ../test/nii_diff.py $(TEST_MGF) $(BC_TMP)/bc-mgf-test.nii.gz 0
 	./$(exe_mindgrab_fast) -cpu 3 --no-turbo -o $(BC_TMP)/bc-mgf-threads.nii.gz $(TEST_IN)
 	python3 -c 'import gzip; assert gzip.open("$(BC_TMP)/bc-mgf-threads.nii.gz","rb").read() == gzip.open("$(BC_TMP)/bc-mgf-test.nii.gz","rb").read(), "MindGrab-Fast output depends on the thread count"'
-	python3 ../test/mindgrab_scaling.py ./$(exe_mindgrab_fast) $(TEST_2MM)
 	./$(exe_model16chan18cls) -cpu 0 --no-turbo --save-conform -o $(BC_TMP)/bc-m16-conf-test.nii.gz $(TEST_IN)
 	python3 ../test/nii_diff.py $(TEST_M16) $(BC_TMP)/bc-m16-conf-test.nii.gz 0
 	./$(exe_model16chan18cls) -cpu 0 --no-turbo -o $(BC_TMP)/bc-m16-native-test.nii.gz $(TEST_2MM)

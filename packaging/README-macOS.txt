@@ -28,7 +28,8 @@ Examples:
   brainchop-mindsnap -o parcels.nii.gz input.nii.gz
 
 Run any with --help for its option list. Each advertises only the options
-its own model supports: brainchop-mindgrab offers --mask, --border and --crop;
+its own model supports: brainchop-mindgrab offers --mask, --border and --crop,
+brainchop-mindgrab-fast --mask and --border;
 the label models offer --save-conform, and brainchop-mindmap also --pve.
 Passing an option a sibling has produces a message explaining why it is
 unavailable.

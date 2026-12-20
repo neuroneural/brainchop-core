@@ -70,8 +70,8 @@ function withBoundedTimeout<T>(
 /** Largest single activation buffer used by V4 standard layout before LowMem128 kicks in. */
 export function v4StdBufferBytes(model: ModelName = 'mindmap-fast'): number {
   const cs = MODEL_CHANNELS[model] ?? 16
-  // DIM * DIM * (cs / 2) * X4_PAD(80) * 4 bytes: 160 MiB for 16ch, 240 MiB for 24ch.
-  return 256 * 256 * (cs / 2) * 80 * 4
+  // DIM * DIM * planes * X4_PAD(80) * 4 bytes; the runner halves only cs >= 16: 160 MiB for 8ch and 16ch, 240 MiB for 24ch.
+  return 256 * 256 * (cs >= 16 ? cs / 2 : cs) * 80 * 4
 }
 
 /** 256^3 voxels x the model's channel stride x 2 bytes: one f16 activation (used by WebGL2). */

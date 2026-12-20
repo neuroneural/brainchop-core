@@ -315,15 +315,7 @@ for (const [i, testCase] of CASES.entries()) {
 }
 
 // --- WebGPU turbo (the default): src/Makefile's TURBO_GATE, as test-wasm-gpu --
-function diceGate(ref, got, binaryMask = false) {
-  if (binaryMask) {
-    let inter = 0, nr = 0, ng = 0
-    for (let j = 352; j < ref.length; j++) {
-      const r = ref[j] > 0 ? 1 : 0, g = got[j] > 0 ? 1 : 0
-      if (r) nr++; if (g) ng++; if (r && g) inter++
-    }
-    return { dice: 2 * inter / Math.max(1, nr + ng), fg: 100 * inter / Math.max(1, nr + ng - inter) }
-  }
+function diceGate(ref, got) {
   const n = 256 * 256, inter = new Float64Array(n), nr = new Float64Array(n), ng = new Float64Array(n)
   let union = 0, same = 0
   for (let j = 352; j < ref.length; j++) {
@@ -348,9 +340,8 @@ for (const [i, testCase] of CASES.entries()) {
   }, { origin: `http://127.0.0.1:${port}`, input: testCase.input, opts: testCase.opts, key })
   const got = gunzipSync(received.get(key))
   const want = gunzipSync(readFileSync(join(repo, 'test', testCase.expect)))
-  const isMask = testCase.name === 'mindgrab' || testCase.name === 'mindgrab-fast'
-  const [minDice, minFg] = isMask ? [0.995, 99.5] : [0.988, 98.8]
-  const { dice, fg } = got.length === want.length ? diceGate(want, got, isMask) : { dice: 0, fg: 0 }
+  const [minDice, minFg] = testCase.name.startsWith('mindgrab') ? [0.995, 99.5] : [0.988, 98.8]
+  const { dice, fg } = got.length === want.length ? diceGate(want, got) : { dice: 0, fg: 0 }
   check(dice >= minDice && fg >= minFg,
     `webgpu V4 ${testCase.name}: Dice ${dice.toFixed(5)}, foreground agreement ${fg.toFixed(3)}%`,
     `gate ${minDice} / ${minFg}%, ${ms} ms`)

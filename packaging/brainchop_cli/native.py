@@ -1,6 +1,6 @@
 """Compatibility adapter for brainchop-core's embedded model executables.
 
-Only the four embedded checkpoints are supported. Legacy names with different
+Only the five embedded checkpoints are supported. Legacy names with different
 weights are rejected rather than mapped to a different checkpoint.
 """
 
@@ -20,6 +20,7 @@ NATIVE_MODELS = {
     "mindsnap": "104-class Desikan-Killiany cortical and subcortical parcellation (native)",
     "mindmap-fast": "Fast lightweight 18-class segmentation (native)",
 }
+SKULL_STRIP_MODELS = ("mindgrab", "mindgrab-fast")
 MODEL_ALIASES = {
     "16chan18cls": "mindmap-fast",
     "model16chan18cls": "mindmap-fast",
@@ -76,7 +77,7 @@ def validate_options(args, model_name):
         raise ValueError("--batch-size must be positive.")
     # Model/backend/flag conflicts are rejected by the native CLI before any
     # output is written; check here only what the adapter itself translates.
-    if args.save_conform and model_name in ("mindgrab", "mindgrab-fast"):
+    if args.save_conform and model_name in SKULL_STRIP_MODELS:
         raise ValueError("MindGrab always writes in input space; omit --save-conform.")
     if args.threads is not None and args.threads < 0:
         raise ValueError("--threads must be nonnegative (0 selects automatically).")
@@ -125,7 +126,7 @@ def flags(*, save_conform, ct, comply, export_classes, pve, no_turbo, crop, mask
 
 def _cli_flags(args, model_name, mask, batch=False):
     return flags(
-        save_conform=model_name not in ("mindgrab", "mindgrab-fast") and args.save_conform, ct=args.ct,
+        save_conform=model_name not in SKULL_STRIP_MODELS and args.save_conform, ct=args.ct,
         comply=args.comply, export_classes=args.export_classes, pve=args.pve,
         no_turbo=args.no_turbo, crop=args.crop, border=args.border, threads=args.threads,
         backend=args.native_backend, mask=mask,

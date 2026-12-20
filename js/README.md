@@ -67,7 +67,7 @@ const { tissues, backend } = await segmentTissues(input, {
 
 `segmentTissues` computes experimental GM/WM/CSF/Brain partial-volume tissue
 fractions from `mindmap` across WebGPU, WebGL2, and CPU (`mindmap-fast` /
-`'16chan18cls'`, `mindsnap`, and `mindgrab` do not support `segmentTissues`).
+`'16chan18cls'`, `mindsnap`, `mindgrab` and `mindgrab-fast` do not support `segmentTissues`).
 `saveConform`, `gzipOutput`, `onProgress`, and `webgpuMode` work as for
 `segment`; mask, border, and legacy categorical cleanup options are refused.
 

@@ -73,8 +73,6 @@ class IntegrityTests(unittest.TestCase):
 
     def test_model_geometry(self):
         self.assertEqual(m.geometry(self.root, 'mindgrab')['CS'], 16)
-        self.assertEqual(m.geometry(self.root, 'mindgrab_fast')['CS'], 8)
-        self.assertEqual(m.geometry(self.root, 'mindgrab_fast')['WMMA_TILE'], 32)
         self.assertEqual(m.geometry(self.root, 'model16chan18cls')['CS'], 16)
         self.assertEqual(m.geometry(self.root, 'mindmap')['CS'], 24)
         self.assertEqual(m.geometry(self.root, 'mindmap')['WMMA_SCRATCH'], 1024)

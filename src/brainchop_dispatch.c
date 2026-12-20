@@ -85,6 +85,7 @@ static const char *resolve_model(const char *raw) {
 	if (!raw || !raw[0]) return NULL;
 	if (strcmp(raw, "16chan18cls") == 0 || strcmp(raw, "model16chan18cls") == 0)
 		return "mindmap-fast";
+	if (strcmp(raw, "mindgrab_fast") == 0) return "mindgrab-fast";
 	for (size_t i = 0; i < BC_MODEL_COUNT; i++) {
 		if (strcmp(raw, BC_MODELS[i].name) == 0)
 			return BC_MODELS[i].name;

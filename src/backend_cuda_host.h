@@ -186,9 +186,7 @@ static int cuda_parse_schedule(const char *text, int layers, int wmma_available,
 			int found = 0;
 			for (int i = 0; i < CUDA_WMMA_CANDIDATE_COUNT; i++)
 				if (cuda_wmma_candidates[i].first == w) found = 1;
-			size_t w_shared = (CUDA_CS == 24) ? 0
-				: (CUDA_CS == 8 ? (size_t)27 * 16 * 16 * sizeof(bc_act)
-				                : (size_t)27 * CUDA_CS * CUDA_CS * sizeof(bc_act));
+			size_t w_shared = (CUDA_CS == 24) ? 0 : (size_t)27 * 16 * 16 * sizeof(bc_act); /* CS 8 stages diag(W, W) as 16x16 */
 			if (!found || w_shared + (size_t)w * CUDA_WMMA_SCRATCH > 48 * 1024) return 1;
 			choice.warps = w;
 		}

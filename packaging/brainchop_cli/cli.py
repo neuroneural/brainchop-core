@@ -111,7 +111,7 @@ def main():
         parser.print_help()
         return
     if args.custom and not args.skull_strip:
-        parser.error("--custom is unavailable: this release supports only the four embedded models")
+        parser.error("--custom is unavailable: this release supports only the five embedded models")
     model_name = "mindgrab" if args.skull_strip else args.model
     canonical = native.MODEL_ALIASES.get(model_name, model_name)
     if args.beam is not None or args.no_optimize or args.batch_size != 1:

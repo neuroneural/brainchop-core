@@ -2,7 +2,7 @@
 
 `brainchop` distributes prebuilt portable wheels (`win_amd64`, `macosx_arm64`,
 `linux_x86_64`) plus a zero-dependency PEP 517 source package (`sdist`) that
-builds the four native runtimes locally on any supported platform. Prebuilt
+builds the five native runtimes locally on any supported platform. Prebuilt
 wheels deliver full native GPU performance (`Metal`, `CUDA`, `HIP`) while
 compiling CPU kernels for portable ISAs (`AVX2+FMA` on x86-64, baseline `arm64`
 on macOS); on CPU-only hosts with newer SIMD extensions (e.g., Apple SME or
@@ -203,7 +203,7 @@ without installing its retired ML dependencies. Pip does not automatically
 remove orphaned dependencies already installed by an older release.
 
 The sdist includes source and candidate artifacts for different build hosts.
-The wheel contains the compressed source capsule, four selected model
+The wheel contains the compressed source capsule, five selected model
 executables, baseline hardware probe, adapter, build record and licenses.
 Runtime cache entries contain only selected binaries and the build record.
 Build records contain hashes, sizes, exact selections and diagnostics.

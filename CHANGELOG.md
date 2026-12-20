@@ -2,6 +2,21 @@
 
 All notable changes to BrainChop Core are documented in this file.
 
+## [1.2.0] - 2026-12-20
+
+Adds the new **`mindgrab-fast`** (8-channel DEEP13, 87.6 kB) fast omnimodal skull-stripping model across every native, GPU, Python, and browser backend alongside major I/O, batching, Metal, CUDA, and WebGPU V4 speedups.
+
+### New Model: `mindgrab-fast`
+- **8-Channel DEEP13 Fast Omnimodal Skull Stripping (`#22`):** Ships canonical model `mindgrab-fast` (`87.6 kB` weights, `6.7×` smaller than `mindgrab`) across CPU (FP32 exact + ARM64 I8MM/SDOT/SME + x86-64 AVX2/F16C), Apple Metal, NVIDIA CUDA Driver API (`sm_60..90` + `compute_90` PTX block-diagonal `WMMA_TILE=32` kernel), AMD ROCm/HIP (`gfx1151`, `1.11 GiB` VRAM, `177 ms` GPU), opt-in OpenCL, Browser WebGPU V4 / WebGL2 / Threaded CPU WASM (`@brainchop/core/mindgrab-fast`), and Python CLI/API, while keeping published `mindgrab` intact (`--crop` disabled on `mindgrab-fast`).
+
+### Performance & Architecture Across Native and Browser Backends
+- **Fast Zero-Copy `.nii.gz` I/O (`#15`):** Vendored static `libdeflate` v1.27 for significantly faster NIfTI gzip decompression and compression with FIFO and zlib compatibility.
+- **Persistent Pipelined `--batch` Mode & Unified Sessions (`#16`, `#20`):** Added `--batch MANIFEST`, `--output-dir`, and `--continue-on-error` across native C, the unified `brainchop` dispatcher, and Python CLI/API, routing single scans through persistent backend sessions with minimal peak memory.
+- **Apple Metal & Turbo Accuracy/Speed Pareto (`#17`, `#19`):** Added decode-once threadgroup row staging in M1–M4 Metal simdgroup conv, per-block u8 scales, final-layer cone acceleration, and WebGPU V4 square-law GELU.
+- **Parallelized `--pve` Post-Processing (`#18`):** Parallelized CAT-Lite tissue-fraction post-processing with zero-diff parity.
+- **Faster Pure-JS WebGPU V4 Non-Inference I/O Pipeline (`#21`):** Fused decode/LUT/256-bin histogram (`O(256)` quantiles), row-clipped/axis-aligned JS conform, run-based `BWLabeler` CCL, and fast reslice — bringing `mindgrab-fast` under `700 ms` E2E on Apple M1 Chrome WebGPU.
+- **Unified WebGL2 & Coalesced/Aligned CUDA WMMA (`#23`):** Unified WebGL2 `CS=8`/`CS=16` two-slice shaders, folded CUDA `CS=8` WMMA into the generic path with contiguous 64-byte coalesced warp stores (`3.1–3.3%` faster on `mindgrab`), and enforced strict 256-bit `wmma::load_matrix_sync` pointer alignment for forward compatibility on `compute_90` PTX / Blackwell.
+
 ## [1.1.7] - 2026-12-03
 
 Fixes the iOS/iPadOS WebGPU crash on 24-channel models, post-crash tab freezes, and `pve` (`segmentTissues`) Jetsam tab reloads on iPhone/iPad while preserving desktop macOS Apple Silicon performance and bit-exact outputs.

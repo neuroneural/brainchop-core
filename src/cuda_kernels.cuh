@@ -9,7 +9,8 @@
  * Key performance properties (ABI 3):
  *  - Pre-padded 24-ch WMMA weights ([27][2][2][16][16], ldm=16, 54 KiB in L1/L2)
  *    eliminate per-warp shared-memory tile_b re-copies and direct-load k=0 from
- *    16-byte-aligned global rows while vectorizing k=1 via uint4.
+ *    32-byte-aligned (even-voxel) global rows while vectorizing k=1 via uint4;
+ *    odd-voxel taps stage first, as load_matrix_sync requires 256-bit pointers.
  *  - GroupNorm moments are fused into the conv epilogue (FP32 warp sum -> FP64
  *    block sum -> 256-stripe FP64 atomicAdd), eliminating reduce_channels_kernel's
  *    full-volume HBM re-read while keeping 53-bit FP64 invariance across WARPS.
@@ -240,6 +241,12 @@ BC_CUDA_GLOBAL __global__ void wmma_probe_kernel(int *out) {
 #define CUDA_WMMA_WARPS BC_CUDA_GEOMETRY_WMMA_WARPS
 #endif
 #define CUDA_WMMA_SCRATCH (16 * 16 * sizeof(float))
+/* wmma::load_matrix_sync requires a 256-bit (32 B) aligned pointer. Rows
+   start on a CUDA_DIM-voxel (even) boundary, so a direct load from voxel ix is
+   aligned whenever the voxel stride is a multiple of 32 B or ix is even.
+   CS=8 (16 B) and CS=24 (48 B) voxels at odd ix take the staging path. */
+#define CUDA_WMMA_DIRECT_ALIGNED(ix) \
+	((CUDA_CS * sizeof(bc_act)) % 32 == 0 || ((ix) & 1) == 0)
 
 template <int WARPS>
 __global__ __launch_bounds__(WARPS * 32) BC_CUDA_TEMPLATE void conv3d_wmma_kernel(
@@ -259,8 +266,9 @@ __global__ __launch_bounds__(WARPS * 32) BC_CUDA_TEMPLATE void conv3d_wmma_kerne
 	char *scratch_base = wmma_shared;
 #elif CUDA_CS == 8
 	/* Stage 8x8 weights as block-diagonal diag(W, W) in [27][16][16] (13.5 KiB)
-	   so one m16n16k16 WMMA computes 32 consecutive voxels (16 pairs) at once
-	   with zero interior staging and zero inner-loop __syncwarp(). */
+	   so one m16n16k16 WMMA computes 32 consecutive voxels (16 pairs) at once.
+	   Interior taps at even ix load directly; odd-ix taps (any odd dilation)
+	   are staged so load_matrix_sync sees a 32-byte aligned pointer. */
 	bc_act *staged = (bc_act *)wmma_shared;
 	const int padded_count = 27 * 16 * 16;
 	char *scratch_base = wmma_shared + (size_t)padded_count * sizeof(bc_act);
@@ -337,8 +345,8 @@ __global__ __launch_bounds__(WARPS * 32) BC_CUDA_TEMPLATE void conv3d_wmma_kerne
 					const bc_act *tap_w = weights + (size_t)(tap_zy + tx + 1) * 1024;
 					wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a0, a1;
 					wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b0, b1;
-					if (ix >= 0 && ix + CUDA_WMMA_TILE <= CUDA_DIM) {
-						/* Each 24-half voxel is 48 bytes (multiple of 16), so k=0
+					if (ix >= 0 && ix + CUDA_WMMA_TILE <= CUDA_DIM && CUDA_WMMA_DIRECT_ALIGNED(ix)) {
+						/* Even-ix 24-half voxels start 32-byte aligned, so k=0
 						   loads directly with ldm=24 without staging. */
 						wmma::load_matrix_sync(a0, source + (row + (size_t)ix) * 24, 24);
 						wmma::load_matrix_sync(b0, tap_w, 16);
@@ -434,9 +442,9 @@ __global__ __launch_bounds__(WARPS * 32) BC_CUDA_TEMPLATE void conv3d_wmma_kerne
 					const bc_act *tap = staged + (size_t)(tap_zy + tx + 1) * 256;
 					wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
 					wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b;
-					if (ix >= 0 && ix + CUDA_WMMA_TILE <= CUDA_DIM) {
-						/* Each voxel is CUDA_CS*2 bytes (16 B at CS=8, 32 B at CS=16),
-						   so every ix is 16-byte aligned for ldm=16 direct loads. */
+					if (ix >= 0 && ix + CUDA_WMMA_TILE <= CUDA_DIM && CUDA_WMMA_DIRECT_ALIGNED(ix)) {
+						/* 32 B voxels (CS=16) are aligned at every ix; 16 B voxels
+						   (CS=8) only at even ix, else the staging path below. */
 						wmma::load_matrix_sync(a, source + (row + (size_t)ix) * CUDA_CS, 16);
 						wmma::load_matrix_sync(b, tap, 16);
 						wmma::mma_sync(acc, a, b, acc);

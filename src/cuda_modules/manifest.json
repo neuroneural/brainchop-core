@@ -646,28 +646,28 @@
   "models": {
     "mindgrab": {
       "file": "mindgrab.fatbin",
-      "sha256": "bebf8eb1895629f8e06307994c4224f52a408caa6e8bf7e6530740302c96b049",
-      "size": 6340680
+      "sha256": "397529e81c6a53cb1cdde1f16077cffa9effd450eac9f37947e0c43e1d746b9c",
+      "size": 6487720
     },
     "mindgrab_fast": {
       "file": "mindgrab_fast.fatbin",
-      "sha256": "5495efe2a89b52789e38c4f43336584a8d6a19697380a25e21298b050153dddd",
-      "size": 4529568
+      "sha256": "4742dbc1f40b91d0730bca2d1dffad827561113a84f10aa4eb6d669408c39293",
+      "size": 4534696
     },
     "mindmap": {
       "file": "mindmap.fatbin",
-      "sha256": "b74a0912438319986d6f6b181346aa72e5370e3a4420bfd4f23322a85d480579",
-      "size": 9586144
+      "sha256": "70a5942f6acaa3d8612fc1a139c600b347d267b2c4809fe92d1dc20ed2de21ed",
+      "size": 9589712
     },
     "mindsnap": {
       "file": "mindsnap.fatbin",
-      "sha256": "49c481f623c72cc474360cd867e9067aa8e81bfcb1c072cf025c2871464bff13",
-      "size": 9192024
+      "sha256": "0b5acd103a19718292108e6636271e927241043c9a1fff964969c2ff68a85b81",
+      "size": 9195472
     },
     "model16chan18cls": {
       "file": "model16chan18cls.fatbin",
-      "sha256": "f311a4904b33a56db3ce70d7144f2922dcc13ec04fb328f88fb0142c5a291480",
-      "size": 6592832
+      "sha256": "e425520fb715a52e2a32b43668efb7cfadfe4d4515b5b0fdf2e1b18bad73bfa6",
+      "size": 6740136
     }
   },
   "nvcc_version": "12.8.93",
@@ -679,7 +679,7 @@
     "src/cuda_geometry.h": "16ffeeac4ec7de875d760d4475bcb4dd1aefe4d2ffd07c54021d5e8125100d7c",
     "src/cuda_geometry_mindgrab_fast.h": "e57b0e3f8fd4999d388f2d7f6941ad1881c11fb3c2c486259e3d4428db4dd763",
     "src/cuda_geometry_mindmap.h": "29655b4e0a7c485b2c37d7b9d7102515fbd103ae81040a1da912c142d2d36d67",
-    "src/cuda_kernels.cuh": "8dfc3977c0c33400a9ace2e923d23fbd1245d6f19709d1776650412620e1809d",
+    "src/cuda_kernels.cuh": "b696344590ff1a947cf94806560f5bb99d6fad31ff1325f2eaf47db28cc52294",
     "src/cuda_module.cu": "902f762a2aa311c38c79939cdbfae7cc4cccc7671807ab5ad5bc505b1aa20f68",
     "src/cuda_variants.h": "f03411c527b7c515475ede78f96c0b6cf03dd57537a11477030304ab27a94c26",
     "src/model_specs.h": "dc81cafa71cad49378e853030d6ce9294531c74d999ccf2ebc7647de0a059190",

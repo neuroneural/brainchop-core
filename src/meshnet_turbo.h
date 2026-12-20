@@ -113,7 +113,15 @@ MT_DEFINE_SCALAR(2)
 			lo[b][o] = vsudotq_laneq_s32(lo[b][o], wh, r[b], lane); \
 		} \
 	}
-#if MN_CS == 16
+#if MN_CS == 8
+/* 8-byte loads: a 16-byte load of r would read past the voxel. */
+#define MT_LD(p) vcombine_u8(vld1_u8(p), vdup_n_u8(0))
+#define MT_HEAD(S, NB) S(NB, 0, 0) S(NB, 1, 1)
+#else
+#define MT_LD(p) vld1q_u8(p)
+#define MT_HEAD(S, NB) S(NB, 0, 0) S(NB, 1, 1) S(NB, 2, 2) S(NB, 3, 3)
+#endif
+#if MN_CS <= 16
 #define MT_NEON_TAIL(NB)
 #elif MN_CS == 24
 /* Keep tail loads after the first 16 channels so the accumulators stay in registers. */
@@ -136,10 +144,10 @@ static void mt_neon_block##NB(const uint8_t *src, size_t x, const ptrdiff_t *tap
 		const int8_t *tw = tap_w[t]; \
 		uint8x16_t a[NB], r[NB]; \
 		for (int b = 0; b < NB; b++) { \
-			a[b] = vld1q_u8(in + b * MT_AS); \
-			r[b] = vld1q_u8(in + b * MT_AS + MN_CS); \
+			a[b] = MT_LD(in + b * MT_AS); \
+			r[b] = MT_LD(in + b * MT_AS + MN_CS); \
 		} \
-		MT_NEON_STEP(NB, 0, 0) MT_NEON_STEP(NB, 1, 1) MT_NEON_STEP(NB, 2, 2) MT_NEON_STEP(NB, 3, 3) \
+		MT_HEAD(MT_NEON_STEP, NB) \
 		MT_NEON_TAIL(NB) \
 	} \
 	for (int b = 0; b < NB; b++) for (int o = 0; o < MT_G; o++) { \
@@ -170,7 +178,7 @@ MT_DEFINE_NEON(2)
 			lo[b][o] = vdotq_laneq_s32(lo[b][o], wh, r[b], lane); \
 		} \
 	}
-#if MN_CS == 16
+#if MN_CS <= 16
 #define MT_SDOT_TAIL(NB)
 #elif MN_CS == 24
 #define MT_SDOT_TAIL(NB) \
@@ -193,10 +201,10 @@ static void mt_sdot_block##NB(const uint8_t *src, size_t x, const ptrdiff_t *tap
 		const int8_t *tw = tap_w[t]; \
 		int8x16_t a[NB], r[NB]; \
 		for (int b = 0; b < NB; b++) { \
-			a[b] = vreinterpretq_s8_u8(veorq_u8(vld1q_u8(in + b * MT_AS), bias80)); \
-			r[b] = vreinterpretq_s8_u8(vld1q_u8(in + b * MT_AS + MN_CS)); \
+			a[b] = vreinterpretq_s8_u8(veorq_u8(MT_LD(in + b * MT_AS), bias80)); \
+			r[b] = vreinterpretq_s8_u8(MT_LD(in + b * MT_AS + MN_CS)); \
 		} \
-		MT_SDOT_STEP(NB, 0, 0) MT_SDOT_STEP(NB, 1, 1) MT_SDOT_STEP(NB, 2, 2) MT_SDOT_STEP(NB, 3, 3) \
+		MT_HEAD(MT_SDOT_STEP, NB) \
 		MT_SDOT_TAIL(NB) \
 	} \
 	int32_t adj_hi[MN_CS], adj_lo[MN_CS]; \
@@ -373,7 +381,7 @@ static void mt_f16_avx2_segment(const uint8_t *src, int x0, int x1,
 	}
 }
 
-#if MN_CS == 24 || defined(BC_CPU_TURBO_CHECK)
+#if MN_CS == 24 || (defined(BC_CPU_TURBO_CHECK) && MN_CS >= 16)
 __attribute__((target("avx512f,fma,f16c")))
 static void mt_f16_avx512_segment(const uint8_t *src, int x0, int x1,
 		const ptrdiff_t *tap_voxel, const float *const *tap_wf, int ntap, float *out) {
@@ -549,7 +557,14 @@ static const char *mt_select_ex(mt_block_fn *block2, mt_block_fn *block1, int *m
 __attribute__((target("sme"))) __arm_locally_streaming __arm_new("za")
 static void mt_sme_row(const uint8_t *src, const ptrdiff_t *row_offset, const int *row_tap, int rows,
 		int d, const int8_t *weights, float *out) {
-	svbool_t all = svptrue_b16(), floats = svptrue_b32();
+	svbool_t all = svptrue_b16();
+#if MN_CS == 8
+	svbool_t wpred = svwhilelt_b16((uint64_t)0, (uint64_t)16);
+	svbool_t fpred = svwhilelt_b32((uint64_t)0, (uint64_t)8);
+#else
+	svbool_t wpred = all;
+	svbool_t fpred = svptrue_b32();
+#endif
 #if MN_CS == 24
 	svbool_t tail = svwhilelt_b16((uint64_t)0, (uint64_t)16);
 	svbool_t ftail = svwhilelt_b32((uint64_t)0, (uint64_t)8);
@@ -574,9 +589,9 @@ static void mt_sme_row(const uint8_t *src, const ptrdiff_t *row_offset, const in
 				for (int g = 0; g < MN_CS / 2; g++) {
 					svfloat16_t a = svld1_f16(p0, in + g * MN_DIM * 2);
 					svfloat16_t b = svld1_f16(p1, in + g * MN_DIM * 2 + 32);
-					svfloat16_t w = svld1_f16(all, tw + g * MN_CS * 2);
-					svmopa_za32_f16_m(0, all, all, a, w);
-					svmopa_za32_f16_m(2, all, all, b, w);
+					svfloat16_t w = svld1_f16(wpred, tw + g * MN_CS * 2);
+					svmopa_za32_f16_m(0, all, wpred, a, w);
+					svmopa_za32_f16_m(2, all, wpred, b, w);
 #if MN_CS == 24
 					w = svld1_f16(tail, tw + g * MN_CS * 2 + 32);
 					svmopa_za32_f16_m(1, all, tail, a, w);
@@ -586,8 +601,8 @@ static void mt_sme_row(const uint8_t *src, const ptrdiff_t *row_offset, const in
 			}
 		}
 		for (int b = 0; b < 16; b++) {
-			svst1_hor_za32(0, b, floats, out + (x + b) * MN_CS);
-			svst1_hor_za32(2, b, floats, out + (x + 16 + b) * MN_CS);
+			svst1_hor_za32(0, b, fpred, out + (x + b) * MN_CS);
+			svst1_hor_za32(2, b, fpred, out + (x + 16 + b) * MN_CS);
 #if MN_CS == 24
 			svst1_hor_za32(1, b, ftail, out + (x + b) * MN_CS + 16);
 			svst1_hor_za32(3, b, ftail, out + (x + 16 + b) * MN_CS + 16);
@@ -894,7 +909,7 @@ static void mt_conv_row_compute(const uint8_t *source, int z, int y, int d,
 					for (int k = 0; k < 2 * MN_CS; k++) corr[k] += tap_sum[tap * 2 * MN_CS + k];
 			}
 #if defined(__x86_64__) || defined(_M_X64)
-#if MN_CS == 24 || defined(BC_CPU_TURBO_CHECK)
+#if MN_CS == 24 || (defined(BC_CPU_TURBO_CHECK) && MN_CS >= 16)
 		if (mode == MT_MODE_X86_F16_AVX512) {
 			mt_f16_avx512_segment(source, segment_x[segment], segment_x[segment + 1],
 				tap_voxel, tap_wf, ntap, dst_row);

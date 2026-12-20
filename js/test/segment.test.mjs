@@ -37,6 +37,8 @@ const browserName = process.env.BC_TEST_BROWSER || 'chromium'
 const CASES = [
   { name: 'mindgrab', opts: { model: 'mindgrab' },
     input: 't1_crop.nii.gz', expect: 'bet.nii.gz', budget: 64 },
+  { name: 'mindgrab-fast', opts: { model: 'mindgrab-fast' },
+    input: 't1_crop.nii.gz', expect: 'bet_fast.nii.gz', budget: 256 },
   { name: 'model16 --save-conform', opts: { model: '16chan18cls', saveConform: true },
     input: 't1_crop.nii.gz', expect: 'labels16.nii.gz', budget: 1024 },
   { name: 'model16 native 2mm', opts: { model: '16chan18cls' },
@@ -72,15 +74,16 @@ const BACKENDS = (process.env.BC_TEST_BACKENDS || 'webgpu,webgl2,cpu').split(','
 
 const stageFiles = [
   'index.js', 'worker.js', 'mindgrab.js', 'worker-mindgrab.js',
+  'mindgrab-fast.js', 'worker-mindgrab-fast.js',
   'mindmap-fast.js', 'worker-mindmap-fast.js', '16chan18cls.js', 'worker-16chan18cls.js',
   'mindmap.js', 'worker-mindmap.js', 'mindsnap.js', 'worker-mindsnap.js',
-  ...['mindgrab', 'mindmap-fast', 'mindmap', 'mindsnap'].map((m) => join('models', `${m}.bin`)),
+  ...['mindgrab', 'mindgrab-fast', 'mindmap-fast', 'mindmap', 'mindsnap'].map((m) => join('models', `${m}.bin`)),
   ...(BACKENDS.includes('webgl2')
-    ? ['mindgrab', 'mindmap-fast', 'mindmap', 'mindsnap'].flatMap((m) =>
+    ? ['mindgrab', 'mindgrab-fast', 'mindmap-fast', 'mindmap', 'mindsnap'].flatMap((m) =>
         ['.js', '.wasm'].map((e) => `brainchop-${m}-gl${e}`))
     : []),
   ...(BACKENDS.includes('cpu')
-    ? ['mindgrab', 'mindmap-fast', 'mindmap', 'mindsnap'].flatMap((m) =>
+    ? ['mindgrab', 'mindgrab-fast', 'mindmap-fast', 'mindmap', 'mindsnap'].flatMap((m) =>
         ['.js', '.wasm'].map((e) => `brainchop-${m}${e}`))
     : []),
 ]
@@ -245,6 +248,7 @@ const refusals = await page.evaluate(async ({ origin }) => {
   }
   return {
     conformOnMindgrab: await probe({ model: 'mindgrab', saveConform: true }),
+    conformOnMindgrabFast: await probe({ model: 'mindgrab-fast', saveConform: true }),
     maskOnModel16: await probe({ model: '16chan18cls', mask: true }),
     borderOnModel16: await probe({ model: '16chan18cls', borderMm: 5 }),
     unknownModel: await probe({ model: 'nope' }),
@@ -254,6 +258,8 @@ const refusals = await page.evaluate(async ({ origin }) => {
 
 check(refusals.conformOnMindgrab.code === 'unsupported-option',
   'mindgrab refuses saveConform', refusals.conformOnMindgrab.message)
+check(refusals.conformOnMindgrabFast.code === 'unsupported-option',
+  'mindgrab-fast refuses saveConform', refusals.conformOnMindgrabFast.message)
 check(refusals.maskOnModel16.code === 'unsupported-option',
   'model16 refuses mask', refusals.maskOnModel16.message)
 check(refusals.borderOnModel16.code === 'unsupported-option',
@@ -334,7 +340,7 @@ for (const [i, testCase] of CASES.entries()) {
   }, { origin: `http://127.0.0.1:${port}`, input: testCase.input, opts: testCase.opts, key })
   const got = gunzipSync(received.get(key))
   const want = gunzipSync(readFileSync(join(repo, 'test', testCase.expect)))
-  const [minDice, minFg] = testCase.name === 'mindgrab' ? [0.995, 99.5] : [0.988, 98.8]
+  const [minDice, minFg] = testCase.name.startsWith('mindgrab') ? [0.995, 99.5] : [0.988, 98.8]
   const { dice, fg } = got.length === want.length ? diceGate(want, got) : { dice: 0, fg: 0 }
   check(dice >= minDice && fg >= minFg,
     `webgpu V4 ${testCase.name}: Dice ${dice.toFixed(5)}, foreground agreement ${fg.toFixed(3)}%`,

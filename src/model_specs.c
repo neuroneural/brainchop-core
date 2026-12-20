@@ -37,6 +37,26 @@ _Static_assert(BC_MODEL_CLASSIFIER_BIAS == 1,
 _Static_assert(BC_MODEL_HAS_AFFINE == 0, "MindGrab has no post-GroupNorm affine");
 #endif
 
+#if BC_MODEL_IS_MINDGRAB_FAST
+_Static_assert(BC_MINDGRAB_FAST_W_CONV3D_0_GN_KERNEL_OFF == 0,
+	"first layer must start at offset zero");
+_Static_assert(BC_MINDGRAB_FAST_W_CONV3D_1_GN_KERNEL_OFF ==
+		BC_MINDGRAB_FAST_W_CONV3D_0_GN_KERNEL_LEN +
+		BC_MINDGRAB_FAST_W_AFFINE_0_KERNEL_LEN + BC_MINDGRAB_FAST_W_AFFINE_0_BIAS_LEN,
+	"mindgrab-fast layer stride disagrees with the model.json manifest");
+_Static_assert(BC_MINDGRAB_FAST_W_AFFINE_0_KERNEL_LEN == BC_MODEL_CHAN * BC_MODEL_CHAN,
+	"affine is not a full CHAN x CHAN matrix");
+_Static_assert(BC_MINDGRAB_FAST_W_CONV3D_FINAL_KERNEL_LEN ==
+		BC_MODEL_CHAN * BC_MODEL_NCLASS,
+	"classifier kernel size disagrees with the model.json manifest");
+_Static_assert(BC_MINDGRAB_FAST_W_CONV3D_FINAL_BIAS_OFF +
+		BC_MINDGRAB_FAST_W_CONV3D_FINAL_BIAS_LEN == BC_MODEL_WEIGHT_FLOATS,
+	"weights do not end with the classifier bias");
+_Static_assert(BC_MODEL_HAS_AFFINE == 1,
+	"mindgrab-fast is expected to carry a post-GroupNorm affine");
+_Static_assert(BC_CHAN_STRIDE == 8, "mindgrab-fast must stride activations by 8");
+#endif
+
 #if BC_MODEL_IS_MODEL16CHAN18CLS
 _Static_assert(BC_MODEL16_W_CONV3D_0_GN_KERNEL_OFF == 0,
 	"first layer must start at offset zero");

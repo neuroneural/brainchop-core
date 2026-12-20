@@ -117,7 +117,7 @@ function flatToNested4x4(m) {
 // ---------------------------------------------------------------------------
 // 1. parseModelBin parity against model.safetensors for ALL 4 models
 // ---------------------------------------------------------------------------
-test('parseModelBin matches model.safetensors tensor names, shapes, and values for all 4 models', () => {
+test('parseModelBin matches model.safetensors tensor names, shapes, and values for all 5 models', () => {
   const models = [
     {
       canonical: 'mindgrab',
@@ -125,6 +125,11 @@ test('parseModelBin matches model.safetensors tensor names, shapes, and values f
       remoteSt: 'public/models/mindgrab/model.safetensors',
       expectedBias: [1.525439739227295, -1.5258055925369263],
       scaledRemoteHidden: true,
+    },
+    {
+      canonical: 'mindgrab-fast',
+      alias: 'mindgrab_fast',
+      srcDir: 'mindgrab_fast',
     },
     {
       canonical: 'mindmap-fast',

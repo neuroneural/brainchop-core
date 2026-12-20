@@ -105,7 +105,8 @@ def write_header(path: Path, data: dict, model_name: str) -> None:
                                  f"model.{3 * layer + 1}.weight",
                                  f"model.{3 * layer + 1}.bias"))
         weight_order.extend(("seq_conv_argmax.weight", "seq_conv_argmax.bias"))
-        symbol = model_name if model_name in ("mindmap", "mindsnap") else "model16"
+        symbol = (model_name if model_name in ("mindmap", "mindsnap", "mindgrab_fast")
+                  else "model16")
     weights = [data["weights"][name] for name in weight_order]
     # bc_metal_arg/bc_metal_weight offsets are uint32_t: past 4 GiB they would
     # truncate silently and alias live buffers.
@@ -290,8 +291,8 @@ def load_mindgrab_padded(MeshNet, load_state_dict, get_state_dict, Tensor):
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("model",
-                        choices=("mindgrab", "model16chan18cls", "mindmap",
-                                 "mindsnap"))
+                        choices=("mindgrab", "mindgrab_fast", "model16chan18cls",
+                                 "mindmap", "mindsnap"))
     parser.add_argument("output", type=Path)
     parser.add_argument("--header", type=Path)
     parser.add_argument(
@@ -327,8 +328,10 @@ def main() -> None:
     if Device.DEFAULT != "METAL":
         raise RuntimeError(f"expected METAL, got {Device.DEFAULT}")
 
-    chan = 24 if args.model in ("mindmap", "mindsnap") else 16
-    nclass = 104 if args.model == "mindsnap" else 18
+    chan = (8 if args.model == "mindgrab_fast" else
+            24 if args.model in ("mindmap", "mindsnap") else 16)
+    nclass = (2 if args.model == "mindgrab_fast" else
+              104 if args.model == "mindsnap" else 18)
     if args.model == "mindgrab":
         model = load_mindgrab_padded(
             MeshNet, load_state_dict, get_state_dict, Tensor)
@@ -366,7 +369,7 @@ def main() -> None:
     with Context(JIT=2):
         # 104 classes in one chunk materialise 104 fp16 logit volumes (3.5 GB
         # of arena); chunking the fused conv+argmax keeps FUSE_CHUNK of them.
-        forward = model if nclass == 18 else (
+        forward = model if nclass in (2, 18) else (
             lambda x: model(x, fuse_chunk=args.fuse_chunk))
         run, special_names = exporter.jit_model(forward, dummy)
 

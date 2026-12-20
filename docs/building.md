@@ -1,7 +1,7 @@
 # BrainChop Core — Building, Backends & Testing Reference
 
 Portable C reimplementation of the brainchop MeshNet models: MindGrab
-skull-stripping, `mindmap-fast` (`model16chan18cls`) 18-class segmentation, `mindmap`,
+skull-stripping (and the 8-channel `mindgrab-fast`), `mindmap-fast` (`model16chan18cls`) 18-class segmentation, `mindmap`,
 the same 18 classes from a wider 24-channel network, and `mindsnap`,
 a 104-class Desikan-Killiany parcellation. The inference core is lean
 C with optional platform GPU backends; no Python or machine-learning runtime is
@@ -12,6 +12,7 @@ cd src
 make models
 
 ./brainchop-mindgrab -o stripped.nii.gz input.nii.gz
+./brainchop-mindgrab-fast -o stripped.nii.gz input.nii.gz
 ./brainchop-mindmap-fast -o labels.nii.gz input.nii.gz
 ./brainchop-mindmap -o labels.nii.gz input.nii.gz
 ./brainchop-mindmap --pve -o brain.nii.gz input.nii.gz   # GM/WM/CSF fractions
@@ -37,7 +38,7 @@ There is one executable per model, and each contains its model's weights. There
 is no model to select, no models directory to install, and nothing to keep
 beside the binary. Default Linux and Windows builds also embed the CUDA kernels;
 default Linux builds embed gfx1151 HIP kernels for every model but
-mindsnap as well (CUDA covers all four).
+mindsnap as well (CUDA covers all five).
 NVIDIA execution needs a compatible driver, without the CUDA toolkit or runtime.
 AMD execution needs the ROCm HIP runtime, but no compiler, Python, MIGraphX or
 tinygrad.
@@ -47,6 +48,7 @@ system glibc and zlib. OpenCL loads its driver dynamically when used. Explicit l
 
 ```text
 brainchop-mindgrab       skull stripping in any modality
+brainchop-mindgrab-fast  skull stripping in any modality (8-channel DEEP13)
 brainchop-mindmap-fast   18-class brain segmentation (16-channel, MindMap-16 v4.1)
 brainchop-mindmap        18-class brain segmentation (24-channel, MindMap-18 v4.0 Gold)
 brainchop-mindsnap       104-class Desikan-Killiany parcellation (24-channel, MindSnap-104 v4.0 Gold)
@@ -69,12 +71,12 @@ back to the 4.0 GB fp16 engine). In the browser, `segmentTissues` on `t1_crop`
 takes ~2.75 s on WebGPU, 5.8 s on WebGL2 and 12.5 s on wasm CPU (Chrome).
 
 `--version` (or `-v`) prints just the version, e.g.
-`brainchop-mindgrab 1.1.7`. Any of the four with no arguments, or with
+`brainchop-mindgrab 1.1.7`. Any of the five with no arguments, or with
 `--help`, also prints it on the description line — `BrainChop mindgrab: skull stripping in any modality
 (v1.1.7)`. Every run also prints it beside the backend it selected, which
 is the line to quote in a bug report.
 
-Common to all four:
+Common to all five:
 
 ```text
 -h, --help
@@ -98,7 +100,7 @@ strictly bounded 3-stage pipeline overlaps next-scan read/conform (`i+1`) and
 previous-scan `bwlabel`/reslice/write (`i-1`) with GPU inference (`i`) at zero
 extra VRAM (`BRAINCHOPC_PIPELINE=0` disables overlap; CPU batches run
 sequentially by default). Manifest lines are tab-separated (`<input>\t<output>`,
-`<input>\t<output>\t<mask>` for `mindgrab`, or `<input>` with `--output-dir`);
+`<input>\t<output>\t<mask>` for `mindgrab`/`mindgrab-fast`, or `<input>` with `--output-dir`);
 blank lines and `#` comments are ignored. A bare `--mask` writes
 `<output stem>_mask<ext>` beside each output; `--mask PATH` is rejected in batch
 mode (use manifest column 3). A batch that would write one path twice, or over
@@ -118,6 +120,7 @@ otherwise, so an executable never advertises an option it would refuse:
 
 ```text
 brainchop-mindgrab       --crop [PCT]   --mask [PATH]   --border MM
+brainchop-mindgrab-fast  --mask [PATH]   --border MM
 brainchop-mindmap-fast   --save-conform   --legacy-cleanup
 brainchop-mindmap        --save-conform   --pve   --legacy-cleanup
 brainchop-mindsnap       --save-conform   --legacy-cleanup
@@ -392,17 +395,17 @@ Only modern Apple Silicon is targeted by the Metal implementation.
 
 The Metal backend runs fixed-shape MSL programs generated from tinygrad's
 reference model graphs. It embeds 15 unique MindGrab kernels, 17 unique
-kernels each for model16 and mindmap, and 43 for mindsnap (the
+kernels each for mindgrab-fast, model16 and mindmap, and 43 for mindsnap (the
 classifier's `--fuse-chunk` chunking materializes more distinct kernels for
 the 104-class head), plus compact dispatch tables; Python and tinygrad are not
 runtime or build dependencies. The checked-in generated headers use BEAM=3 for
-all four models, so a plain `make` builds every optimized model without
+all models but mindgrab-fast (BEAM=0), so a plain `make` builds every optimized model without
 invoking Python or tinygrad.
 `scripts/export_tinygrad_metal.py` is only needed to retune them after changing
 the model graph, tinygrad version, or target machine.
 
-With tinygrad and brainchop available in `python3`, regenerate all four headers
-at their default BEAM=3 settings, then rebuild:
+With tinygrad and brainchop available in `python3`, regenerate all five headers
+at their default settings (BEAM=3; `MINDGRAB_FAST_BEAM` defaults to 0), then rebuild:
 
 ```sh
 make metal-beam
@@ -579,7 +582,7 @@ make -C src cuda-modules-generate NVCC=/path/to/pinned/nvcc
 make -C src cuda-modules-check
 ```
 
-Regeneration uses pinned nvcc 12.8.93 for all four models and requires revalidation;
+Regeneration uses pinned nvcc 12.8.93 for all five models and requires revalidation;
 see [offline CUDA modules](cuda-modules.md). Ordinary builds never regenerate
 artifacts. CUDA 13 legacy builds have a narrower architecture floor; changing
 the local legacy compiler does not change the shipped module compatibility.
@@ -593,7 +596,7 @@ make -C src native-package VERSION=1.1.7 X86_ISA=
 ```
 
 Packaging includes the `CUDA_MODELS` executables — every model with a fatbin,
-currently all four — excludes OpenCL, and forces static support-library linkage
+currently all five — excludes OpenCL, and forces static support-library linkage
 on Windows. It checks the embedded
 modules and binary imports, then creates a tar.gz (Linux) or zip (Windows) in
 `dist/`, with notices, build flags, executable hashes and an archive checksum.

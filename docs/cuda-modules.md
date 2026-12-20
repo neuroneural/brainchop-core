@@ -73,7 +73,7 @@ hardware gate; hosted Windows CI has no NVIDIA GPU.
 ### Coverage
 
 ABI/schema 2 carries per-model geometry and a tissue-prior head; mindmap and
-mindsnap use stride 24, the 16-channel models stride 16. All four models run
+mindsnap use stride 24, the 16-channel models stride 16, mindgrab-fast stride 8. All five models run
 through the toolkit-free backend; CUDA PVE is mindmap-only.
 
 Native-code execution has been verified on sm70–sm90 (RTX 2080 Ti, A2000, V100,
@@ -87,7 +87,7 @@ make -C src cuda-modules-check
 ```
 
 Generation requires **nvcc V12.8.93** and the accompanying cuobjdump, but no GPU.
-All four models must compile and pass export validation before replacing checked-in
+All five models must compile and pass export validation before replacing checked-in
 artifacts. Ordinary builds never run the generator. `check` uses Python's
 standard library and needs neither CUDA headers, nvcc nor a driver. It checks
 source/model hashes, binary hashes, the catalog, compiler settings and ABI.
@@ -108,7 +108,7 @@ The artifact profile is fixed and fails rather than silently dropping targets:
   when testing deliberately restricted modules.
 
 Changing the pinned compiler, architecture profile, fast-math flags or kernel
-source requires regenerating and revalidating all four models. nvcc is used only on
+source requires regenerating and revalidating all five models. nvcc is used only on
 maintainer machines; the deployed module needs no NVRTC, nvJitLink, Python,
 libcudart or separate device-math library.
 

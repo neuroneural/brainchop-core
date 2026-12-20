@@ -1,0 +1,5054 @@
+{
+  "schema_version": 2,
+  "abi_version": 2,
+  "model": {
+    "name": "mindgrab_fast",
+    "dimension": 256,
+    "channels": 8,
+    "hidden_layers": 13,
+    "classes": 2,
+    "has_affine": true,
+    "classifier_bias": true,
+    "supports_pve": false,
+    "descriptor_sha256": "6227d8e92303e7266469ca778d0a82b28eedeb51d0dee0379e2aa7a1048150ed"
+  },
+  "target": {
+    "architecture": "gfx1151",
+    "num_compute_units": 40,
+    "num_chiplets": 1,
+    "wavefront_size": 32
+  },
+  "toolchain": {
+    "rocm": "7.2.2",
+    "migraphx": "MIGraphX Version: 2.15.0.20250912-17-201-g0c6368a2e",
+    "tinygrad": "0.14.0",
+    "compile_options": {
+      "fp16": true,
+      "exhaustive_tune": false,
+      "backend_options": "",
+      "beam": 2,
+      "cross_compiled": false,
+      "bounded_head": {
+        "layout": "NCDHW",
+        "weight_layout": "class-channel",
+        "accumulation": "f32",
+        "workspace_bytes": 0,
+        "channels": 8,
+        "classes": 2,
+        "classifier_bias": true
+      }
+    }
+  },
+  "sources": {
+    "scripts/build_hip_artifacts.py": "6c93dfca03108a5916a9a40a46b33e4e4e783afe5d2f8515c5b4690bb72ea936",
+    "scripts/export_hip_onnx.py": "355748cdebea9493edef904ab22275bbfa0e4315074c877cb936e8877633a15b",
+    "scripts/extract_hip_kernels.py": "a6af3197aaceaad069d82518781b26bb913774a4753198fb4f0117e33be28db4",
+    "scripts/hip_artifacts.py": "3a1510785fe57cebfd4d9c037af2945b958d6ed1debc3648378b9ed361dff90e",
+    "scripts/hip_memory.py": "b7202638d9f96dc8d195eb9a958fcf0d79a32d500001d9da3db5568a6d11fef4",
+    "scripts/gen_model_capabilities.py": "f71eed42b09845c7b73bd27d988643753666e360e7498ba767a604d01a58e077",
+    "src/model_capabilities.json": "5fde6d849c026e70300b258803da7a35b872bf9773421ed3f67af8f652c85e01",
+    "src/model_capabilities.h": "380b71638d8c94c2b8ebf32fecdccefc22aeca863fa862a5aef91dc4b132192f",
+    "src/models/mindgrab_fast/model_def.h": "6227d8e92303e7266469ca778d0a82b28eedeb51d0dee0379e2aa7a1048150ed",
+    "src/models/mindgrab_fast/model.json": "2e8ab5408d2f4f92a65e4f70c6d41fb320323ce8f21655b8dab0f2ff7ce4e838",
+    "src/models/mindgrab_fast/model_meta.json": "0a48f66b94f005944864a67989606ae2a057e53ed60710aa7a4d6ea224a78bd5",
+    "scripts/compile_hip_support.py": "9e472ceef5bbb53c113e9e2e555aa371d13c1542c17474391ce62844ce455ed6",
+    "scripts/hip_classify.hip": "e2412987cc830a78d09a85d0d8100ea6aa37f30b72ea7d7b43fca83b20ff4a5e"
+  },
+  "bundle": {
+    "file": "kernels.bin",
+    "size": 132088,
+    "sha256": "70666f4488c654654f608b2a8f1be7c0a01cd1232b1b155130cd9250b1f43520"
+  },
+  "buffers": [
+    {
+      "id": "arena",
+      "bytes": 1145135108,
+      "alignment": 4096,
+      "kind": "arena"
+    },
+    {
+      "id": "input",
+      "bytes": 33554432,
+      "alignment": 64,
+      "kind": "input"
+    },
+    {
+      "id": "output",
+      "bytes": 16777216,
+      "alignment": 64,
+      "kind": "output"
+    }
+  ],
+  "kernels": [
+    {
+      "id": "tinygrad.0",
+      "offset": 0,
+      "size": 3968,
+      "sha256": "4dd762cb92fcd78f228e04af4840a6cc86065a487e28ba148b63e52d26fe1702",
+      "entry": "E_262144_16_4",
+      "symbol": "E_262144_16_4.kd",
+      "producer": "tinygrad",
+      "target": "gfx1151",
+      "kernarg_segment_size": 16,
+      "static_lds_bytes": 0,
+      "arguments": [
+        {
+          "offset": 0,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 8,
+          "size": 8,
+          "value_kind": "global_buffer"
+        }
+      ]
+    },
+    {
+      "id": "rocmlir.1",
+      "offset": 3968,
+      "size": 8112,
+      "sha256": "0320c5b27d731622cde69cdc9a90aeb42fbeae0adc07c9b2fb1dc6bc6539a685",
+      "entry": "mlir_convert_convolution_reshape_convert",
+      "symbol": "mlir_convert_convolution_reshape_convert.kd",
+      "producer": "rocmlir",
+      "target": "gfx1151",
+      "kernarg_segment_size": 32,
+      "static_lds_bytes": 8192,
+      "arguments": [
+        {
+          "offset": 0,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 8,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 16,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 24,
+          "size": 8,
+          "value_kind": "global_buffer"
+        }
+      ]
+    },
+    {
+      "id": "tinygrad.2",
+      "offset": 12096,
+      "size": 4232,
+      "sha256": "7ddf3c15afd5e4687664f8f3a1ef0fcb5d0cf72fe8fb60714b4a628962580fb0",
+      "entry": "r_524288_16_16",
+      "symbol": "r_524288_16_16.kd",
+      "producer": "tinygrad",
+      "target": "gfx1151",
+      "kernarg_segment_size": 16,
+      "static_lds_bytes": 64,
+      "arguments": [
+        {
+          "offset": 0,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 8,
+          "size": 8,
+          "value_kind": "global_buffer"
+        }
+      ]
+    },
+    {
+      "id": "tinygrad.3",
+      "offset": 16384,
+      "size": 5024,
+      "sha256": "bd93ac0e2fa0f9b4c565c7b53b20afe36b36f01964d098753f4ec2ba8ce1b26e",
+      "entry": "r_32_16_4_16_4_4",
+      "symbol": "r_32_16_4_16_4_4.kd",
+      "producer": "tinygrad",
+      "target": "gfx1151",
+      "kernarg_segment_size": 16,
+      "static_lds_bytes": 0,
+      "arguments": [
+        {
+          "offset": 0,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 8,
+          "size": 8,
+          "value_kind": "global_buffer"
+        }
+      ]
+    },
+    {
+      "id": "tinygrad.4",
+      "offset": 21440,
+      "size": 4440,
+      "sha256": "f19be6b8792d06e92393691ca5e6f9d145b93dd699b62cbd7014337d799c6346",
+      "entry": "r_8_8_8_4",
+      "symbol": "r_8_8_8_4.kd",
+      "producer": "tinygrad",
+      "target": "gfx1151",
+      "kernarg_segment_size": 16,
+      "static_lds_bytes": 256,
+      "arguments": [
+        {
+          "offset": 0,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 8,
+          "size": 8,
+          "value_kind": "global_buffer"
+        }
+      ]
+    },
+    {
+      "id": "tinygrad.5",
+      "offset": 25920,
+      "size": 4384,
+      "sha256": "52dea74cb59b67e0d64a54bd010eeb0497712ae312cffd2b0b0c4540fea66741",
+      "entry": "r_8_65536_16_4_4",
+      "symbol": "r_8_65536_16_4_4.kd",
+      "producer": "tinygrad",
+      "target": "gfx1151",
+      "kernarg_segment_size": 24,
+      "static_lds_bytes": 64,
+      "arguments": [
+        {
+          "offset": 0,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 8,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 16,
+          "size": 8,
+          "value_kind": "global_buffer"
+        }
+      ]
+    },
+    {
+      "id": "tinygrad.6",
+      "offset": 30336,
+      "size": 4192,
+      "sha256": "742a2086ded1f71398440107003313456b3fa44a651440fcf11102cab8125f87",
+      "entry": "r_2_8_64_4",
+      "symbol": "r_2_8_64_4.kd",
+      "producer": "tinygrad",
+      "target": "gfx1151",
+      "kernarg_segment_size": 24,
+      "static_lds_bytes": 0,
+      "arguments": [
+        {
+          "offset": 0,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 8,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 16,
+          "size": 8,
+          "value_kind": "global_buffer"
+        }
+      ]
+    },
+    {
+      "id": "tinygrad.7",
+      "offset": 34560,
+      "size": 5160,
+      "sha256": "8042b4e09b5204474f9118b46b8f9645a8155936b9858431bdd200f5ac924af6",
+      "entry": "E_8_131072_16_2_4",
+      "symbol": "E_8_131072_16_2_4.kd",
+      "producer": "tinygrad",
+      "target": "gfx1151",
+      "kernarg_segment_size": 48,
+      "static_lds_bytes": 0,
+      "arguments": [
+        {
+          "offset": 0,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 8,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 16,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 24,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 32,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 40,
+          "size": 8,
+          "value_kind": "global_buffer"
+        }
+      ]
+    },
+    {
+      "id": "rocmlir.8",
+      "offset": 39744,
+      "size": 12368,
+      "sha256": "79a3e692ed19cbd09686c5b2fdfa66edb429ff12daa71282f65d17bff2dc1252",
+      "entry": "mlir_convolution_reshape_convert",
+      "symbol": "mlir_convolution_reshape_convert.kd",
+      "producer": "rocmlir",
+      "target": "gfx1151",
+      "kernarg_segment_size": 32,
+      "static_lds_bytes": 20480,
+      "arguments": [
+        {
+          "offset": 0,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 8,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 16,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 24,
+          "size": 8,
+          "value_kind": "global_buffer"
+        }
+      ]
+    },
+    {
+      "id": "rocmlir.9",
+      "offset": 52160,
+      "size": 12368,
+      "sha256": "86716f5f906943a4f0d0fc278f39f5244e01281c229575715427f6df5f8b2d10",
+      "entry": "mlir_convolution_reshape_convert",
+      "symbol": "mlir_convolution_reshape_convert.kd",
+      "producer": "rocmlir",
+      "target": "gfx1151",
+      "kernarg_segment_size": 32,
+      "static_lds_bytes": 20480,
+      "arguments": [
+        {
+          "offset": 0,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 8,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 16,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 24,
+          "size": 8,
+          "value_kind": "global_buffer"
+        }
+      ]
+    },
+    {
+      "id": "rocmlir.10",
+      "offset": 64576,
+      "size": 12368,
+      "sha256": "cc5b2551e1ac6dfb4dc5bb17bad13c295ea9ecfb746784448ce03391ea805baf",
+      "entry": "mlir_convolution_reshape_convert",
+      "symbol": "mlir_convolution_reshape_convert.kd",
+      "producer": "rocmlir",
+      "target": "gfx1151",
+      "kernarg_segment_size": 32,
+      "static_lds_bytes": 20480,
+      "arguments": [
+        {
+          "offset": 0,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 8,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 16,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 24,
+          "size": 8,
+          "value_kind": "global_buffer"
+        }
+      ]
+    },
+    {
+      "id": "rocmlir.11",
+      "offset": 76992,
+      "size": 12368,
+      "sha256": "b5489dc57c3bc011969cd781f7c38796ff154a924d6e75a4d12a9f26275bfd0c",
+      "entry": "mlir_convolution_reshape_convert",
+      "symbol": "mlir_convolution_reshape_convert.kd",
+      "producer": "rocmlir",
+      "target": "gfx1151",
+      "kernarg_segment_size": 32,
+      "static_lds_bytes": 20480,
+      "arguments": [
+        {
+          "offset": 0,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 8,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 16,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 24,
+          "size": 8,
+          "value_kind": "global_buffer"
+        }
+      ]
+    },
+    {
+      "id": "rocmlir.12",
+      "offset": 89408,
+      "size": 12368,
+      "sha256": "c1024a1fd588fd063abdb0952d4c62abf6e448010446f62406aaca872c8342b7",
+      "entry": "mlir_convolution_reshape_convert",
+      "symbol": "mlir_convolution_reshape_convert.kd",
+      "producer": "rocmlir",
+      "target": "gfx1151",
+      "kernarg_segment_size": 32,
+      "static_lds_bytes": 20480,
+      "arguments": [
+        {
+          "offset": 0,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 8,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 16,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 24,
+          "size": 8,
+          "value_kind": "global_buffer"
+        }
+      ]
+    },
+    {
+      "id": "rocmlir.13",
+      "offset": 101824,
+      "size": 12368,
+      "sha256": "695476dea634c482dced77ff90f2575416dacf025e2af9f0a1169879a856abd3",
+      "entry": "mlir_convolution_reshape_convert",
+      "symbol": "mlir_convolution_reshape_convert.kd",
+      "producer": "rocmlir",
+      "target": "gfx1151",
+      "kernarg_segment_size": 32,
+      "static_lds_bytes": 20480,
+      "arguments": [
+        {
+          "offset": 0,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 8,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 16,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 24,
+          "size": 8,
+          "value_kind": "global_buffer"
+        }
+      ]
+    },
+    {
+      "id": "rocmlir.14",
+      "offset": 114240,
+      "size": 12112,
+      "sha256": "b59c73d99c14de8ded9321bd5482b9e000db562ac893cee18b9994c7597deb66",
+      "entry": "mlir_convolution_reshape_convert",
+      "symbol": "mlir_convolution_reshape_convert.kd",
+      "producer": "rocmlir",
+      "target": "gfx1151",
+      "kernarg_segment_size": 32,
+      "static_lds_bytes": 20480,
+      "arguments": [
+        {
+          "offset": 0,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 8,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 16,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 24,
+          "size": 8,
+          "value_kind": "global_buffer"
+        }
+      ]
+    },
+    {
+      "id": "hipcc.15",
+      "offset": 126400,
+      "size": 5688,
+      "sha256": "04ab5db69b8b9f169962f2d43d26e37061849088dbcc692f9e55279ec26d56ed",
+      "entry": "bc_hip_classify",
+      "symbol": "bc_hip_classify.kd",
+      "producer": "hipcc",
+      "target": "gfx1151",
+      "kernarg_segment_size": 288,
+      "static_lds_bytes": 0,
+      "arguments": [
+        {
+          "offset": 0,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 8,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 16,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 24,
+          "size": 8,
+          "value_kind": "global_buffer"
+        },
+        {
+          "offset": 32,
+          "size": 4,
+          "value_kind": "hidden_block_count_x"
+        },
+        {
+          "offset": 36,
+          "size": 4,
+          "value_kind": "hidden_block_count_y"
+        },
+        {
+          "offset": 40,
+          "size": 4,
+          "value_kind": "hidden_block_count_z"
+        },
+        {
+          "offset": 44,
+          "size": 2,
+          "value_kind": "hidden_group_size_x"
+        },
+        {
+          "offset": 46,
+          "size": 2,
+          "value_kind": "hidden_group_size_y"
+        },
+        {
+          "offset": 48,
+          "size": 2,
+          "value_kind": "hidden_group_size_z"
+        },
+        {
+          "offset": 50,
+          "size": 2,
+          "value_kind": "hidden_remainder_x"
+        },
+        {
+          "offset": 52,
+          "size": 2,
+          "value_kind": "hidden_remainder_y"
+        },
+        {
+          "offset": 54,
+          "size": 2,
+          "value_kind": "hidden_remainder_z"
+        },
+        {
+          "offset": 72,
+          "size": 8,
+          "value_kind": "hidden_global_offset_x"
+        },
+        {
+          "offset": 80,
+          "size": 8,
+          "value_kind": "hidden_global_offset_y"
+        },
+        {
+          "offset": 88,
+          "size": 8,
+          "value_kind": "hidden_global_offset_z"
+        },
+        {
+          "offset": 96,
+          "size": 2,
+          "value_kind": "hidden_grid_dims"
+        }
+      ]
+    }
+  ],
+  "dispatches": [
+    {
+      "kernel": "tinygrad.0",
+      "grid": [
+        262144,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 0,
+          "bytes": 67108864,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "input",
+          "offset": 0,
+          "bytes": 33554432,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "rocmlir.1",
+      "grid": [
+        131072,
+        1,
+        1
+      ],
+      "block": [
+        256,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 0,
+          "bytes": 67108864,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145077760,
+          "bytes": 432,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 603979776,
+          "bytes": 536870912,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "write"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.2",
+      "grid": [
+        524288,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.4",
+      "grid": [
+        1,
+        1,
+        1
+      ],
+      "block": [
+        8,
+        8,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.5",
+      "grid": [
+        65536,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.6",
+      "grid": [
+        8,
+        2,
+        1
+      ],
+      "block": [
+        1,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 64,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.7",
+      "grid": [
+        131072,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        2,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065504,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145069568,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145073664,
+          "bytes": 32,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "rocmlir.8",
+      "grid": [
+        65536,
+        1,
+        1
+      ],
+      "block": [
+        128,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145081856,
+          "bytes": 3456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 603979776,
+          "bytes": 536870912,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "write"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.2",
+      "grid": [
+        524288,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.4",
+      "grid": [
+        1,
+        1,
+        1
+      ],
+      "block": [
+        8,
+        8,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.5",
+      "grid": [
+        65536,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.6",
+      "grid": [
+        8,
+        2,
+        1
+      ],
+      "block": [
+        1,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 64,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.7",
+      "grid": [
+        131072,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        2,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065504,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145069600,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145073696,
+          "bytes": 32,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "rocmlir.9",
+      "grid": [
+        65536,
+        1,
+        1
+      ],
+      "block": [
+        128,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145085952,
+          "bytes": 3456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 603979776,
+          "bytes": 536870912,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "write"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.2",
+      "grid": [
+        524288,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.4",
+      "grid": [
+        1,
+        1,
+        1
+      ],
+      "block": [
+        8,
+        8,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.5",
+      "grid": [
+        65536,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.6",
+      "grid": [
+        8,
+        2,
+        1
+      ],
+      "block": [
+        1,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 64,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.7",
+      "grid": [
+        131072,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        2,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065504,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145069632,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145073728,
+          "bytes": 32,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "rocmlir.10",
+      "grid": [
+        65536,
+        1,
+        1
+      ],
+      "block": [
+        128,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145090048,
+          "bytes": 3456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 603979776,
+          "bytes": 536870912,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "write"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.2",
+      "grid": [
+        524288,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.4",
+      "grid": [
+        1,
+        1,
+        1
+      ],
+      "block": [
+        8,
+        8,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.5",
+      "grid": [
+        65536,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.6",
+      "grid": [
+        8,
+        2,
+        1
+      ],
+      "block": [
+        1,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 64,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.7",
+      "grid": [
+        131072,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        2,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065504,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145069664,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145073760,
+          "bytes": 32,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "rocmlir.11",
+      "grid": [
+        65536,
+        1,
+        1
+      ],
+      "block": [
+        128,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145094144,
+          "bytes": 3456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 603979776,
+          "bytes": 536870912,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "write"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.2",
+      "grid": [
+        524288,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.4",
+      "grid": [
+        1,
+        1,
+        1
+      ],
+      "block": [
+        8,
+        8,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.5",
+      "grid": [
+        65536,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.6",
+      "grid": [
+        8,
+        2,
+        1
+      ],
+      "block": [
+        1,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 64,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.7",
+      "grid": [
+        131072,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        2,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065504,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145069696,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145073792,
+          "bytes": 32,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "rocmlir.12",
+      "grid": [
+        65536,
+        1,
+        1
+      ],
+      "block": [
+        128,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145098240,
+          "bytes": 3456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 603979776,
+          "bytes": 536870912,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "write"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.2",
+      "grid": [
+        524288,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.4",
+      "grid": [
+        1,
+        1,
+        1
+      ],
+      "block": [
+        8,
+        8,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.5",
+      "grid": [
+        65536,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.6",
+      "grid": [
+        8,
+        2,
+        1
+      ],
+      "block": [
+        1,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 64,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.7",
+      "grid": [
+        131072,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        2,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065504,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145069728,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145073824,
+          "bytes": 32,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "rocmlir.13",
+      "grid": [
+        65536,
+        1,
+        1
+      ],
+      "block": [
+        128,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145102336,
+          "bytes": 3456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 603979776,
+          "bytes": 536870912,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "write"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.2",
+      "grid": [
+        524288,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.4",
+      "grid": [
+        1,
+        1,
+        1
+      ],
+      "block": [
+        8,
+        8,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.5",
+      "grid": [
+        65536,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.6",
+      "grid": [
+        8,
+        2,
+        1
+      ],
+      "block": [
+        1,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 64,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.7",
+      "grid": [
+        131072,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        2,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065504,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145069760,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145073856,
+          "bytes": 32,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "rocmlir.12",
+      "grid": [
+        65536,
+        1,
+        1
+      ],
+      "block": [
+        128,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145106432,
+          "bytes": 3456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 603979776,
+          "bytes": 536870912,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "write"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.2",
+      "grid": [
+        524288,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.4",
+      "grid": [
+        1,
+        1,
+        1
+      ],
+      "block": [
+        8,
+        8,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.5",
+      "grid": [
+        65536,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.6",
+      "grid": [
+        8,
+        2,
+        1
+      ],
+      "block": [
+        1,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 64,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.7",
+      "grid": [
+        131072,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        2,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065504,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145069792,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145073888,
+          "bytes": 32,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "rocmlir.11",
+      "grid": [
+        65536,
+        1,
+        1
+      ],
+      "block": [
+        128,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145110528,
+          "bytes": 3456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 603979776,
+          "bytes": 536870912,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "write"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.2",
+      "grid": [
+        524288,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.4",
+      "grid": [
+        1,
+        1,
+        1
+      ],
+      "block": [
+        8,
+        8,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.5",
+      "grid": [
+        65536,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.6",
+      "grid": [
+        8,
+        2,
+        1
+      ],
+      "block": [
+        1,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 64,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.7",
+      "grid": [
+        131072,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        2,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065504,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145069824,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145073920,
+          "bytes": 32,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "rocmlir.10",
+      "grid": [
+        65536,
+        1,
+        1
+      ],
+      "block": [
+        128,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145114624,
+          "bytes": 3456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 603979776,
+          "bytes": 536870912,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "write"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.2",
+      "grid": [
+        524288,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.4",
+      "grid": [
+        1,
+        1,
+        1
+      ],
+      "block": [
+        8,
+        8,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.5",
+      "grid": [
+        65536,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.6",
+      "grid": [
+        8,
+        2,
+        1
+      ],
+      "block": [
+        1,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 64,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.7",
+      "grid": [
+        131072,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        2,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065504,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145069856,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145073952,
+          "bytes": 32,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "rocmlir.9",
+      "grid": [
+        65536,
+        1,
+        1
+      ],
+      "block": [
+        128,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145118720,
+          "bytes": 3456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 603979776,
+          "bytes": 536870912,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "write"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.2",
+      "grid": [
+        524288,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.4",
+      "grid": [
+        1,
+        1,
+        1
+      ],
+      "block": [
+        8,
+        8,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.5",
+      "grid": [
+        65536,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.6",
+      "grid": [
+        8,
+        2,
+        1
+      ],
+      "block": [
+        1,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 64,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.7",
+      "grid": [
+        131072,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        2,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065504,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145069888,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145073984,
+          "bytes": 32,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "rocmlir.8",
+      "grid": [
+        65536,
+        1,
+        1
+      ],
+      "block": [
+        128,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145122816,
+          "bytes": 3456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 603979776,
+          "bytes": 536870912,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "write"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.2",
+      "grid": [
+        524288,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.4",
+      "grid": [
+        1,
+        1,
+        1
+      ],
+      "block": [
+        8,
+        8,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.5",
+      "grid": [
+        65536,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.6",
+      "grid": [
+        8,
+        2,
+        1
+      ],
+      "block": [
+        1,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 64,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.7",
+      "grid": [
+        131072,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        2,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065504,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145069920,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145074016,
+          "bytes": 32,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "rocmlir.14",
+      "grid": [
+        65536,
+        1,
+        1
+      ],
+      "block": [
+        128,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145126912,
+          "bytes": 3456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 603979776,
+          "bytes": 536870912,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "write"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.2",
+      "grid": [
+        524288,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1140850688,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.4",
+      "grid": [
+        1,
+        1,
+        1
+      ],
+      "block": [
+        8,
+        8,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142947840,
+          "bytes": 8192,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.5",
+      "grid": [
+        65536,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.3",
+      "grid": [
+        32,
+        1,
+        1
+      ],
+      "block": [
+        16,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142960128,
+          "bytes": 2097152,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.6",
+      "grid": [
+        8,
+        2,
+        1
+      ],
+      "block": [
+        1,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 64,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145057280,
+          "bytes": 8192,
+          "access": "readwrite"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1142956032,
+          "bytes": 32,
+          "access": "readwrite"
+        }
+      ]
+    },
+    {
+      "kernel": "tinygrad.7",
+      "grid": [
+        131072,
+        8,
+        1
+      ],
+      "block": [
+        16,
+        2,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "always",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "write"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 67108864,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065472,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145065504,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145069952,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145074048,
+          "bytes": 32,
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kernel": "hipcc.15",
+      "grid": [
+        65536,
+        1,
+        1
+      ],
+      "block": [
+        256,
+        1,
+        1
+      ],
+      "dynamic_lds_bytes": 0,
+      "mode": "labels",
+      "args": [
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 335544320,
+          "bytes": 268435456,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145131008,
+          "bytes": 32,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "arena",
+          "offset": 1145135104,
+          "bytes": 4,
+          "access": "read"
+        },
+        {
+          "kind": "buffer",
+          "buffer": "output",
+          "offset": 0,
+          "bytes": 16777216,
+          "access": "write"
+        }
+      ]
+    }
+  ],
+  "weights": [
+    {
+      "tensor": "conv3d_0_gn.kernel",
+      "buffer": "arena",
+      "offset": 1145077760,
+      "bytes": 432,
+      "source_dtype": "f32",
+      "target_dtype": "f16",
+      "layout": "tfjs-kx-ky-kz-in-out_to_hip-out-in-kz-ky-kx"
+    },
+    {
+      "tensor": "affine_0.scale",
+      "buffer": "arena",
+      "offset": 1145069568,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "diagonal"
+    },
+    {
+      "tensor": "affine_0.bias",
+      "buffer": "arena",
+      "offset": 1145073664,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "contiguous"
+    },
+    {
+      "tensor": "conv3d_1_gn.kernel",
+      "buffer": "arena",
+      "offset": 1145081856,
+      "bytes": 3456,
+      "source_dtype": "f32",
+      "target_dtype": "f16",
+      "layout": "tfjs-kx-ky-kz-in-out_to_hip-out-in-kz-ky-kx"
+    },
+    {
+      "tensor": "affine_1.scale",
+      "buffer": "arena",
+      "offset": 1145069600,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "diagonal"
+    },
+    {
+      "tensor": "affine_1.bias",
+      "buffer": "arena",
+      "offset": 1145073696,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "contiguous"
+    },
+    {
+      "tensor": "conv3d_2_gn.kernel",
+      "buffer": "arena",
+      "offset": 1145085952,
+      "bytes": 3456,
+      "source_dtype": "f32",
+      "target_dtype": "f16",
+      "layout": "tfjs-kx-ky-kz-in-out_to_hip-out-in-kz-ky-kx"
+    },
+    {
+      "tensor": "affine_2.scale",
+      "buffer": "arena",
+      "offset": 1145069632,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "diagonal"
+    },
+    {
+      "tensor": "affine_2.bias",
+      "buffer": "arena",
+      "offset": 1145073728,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "contiguous"
+    },
+    {
+      "tensor": "conv3d_3_gn.kernel",
+      "buffer": "arena",
+      "offset": 1145090048,
+      "bytes": 3456,
+      "source_dtype": "f32",
+      "target_dtype": "f16",
+      "layout": "tfjs-kx-ky-kz-in-out_to_hip-out-in-kz-ky-kx"
+    },
+    {
+      "tensor": "affine_3.scale",
+      "buffer": "arena",
+      "offset": 1145069664,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "diagonal"
+    },
+    {
+      "tensor": "affine_3.bias",
+      "buffer": "arena",
+      "offset": 1145073760,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "contiguous"
+    },
+    {
+      "tensor": "conv3d_4_gn.kernel",
+      "buffer": "arena",
+      "offset": 1145094144,
+      "bytes": 3456,
+      "source_dtype": "f32",
+      "target_dtype": "f16",
+      "layout": "tfjs-kx-ky-kz-in-out_to_hip-out-in-kz-ky-kx"
+    },
+    {
+      "tensor": "affine_4.scale",
+      "buffer": "arena",
+      "offset": 1145069696,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "diagonal"
+    },
+    {
+      "tensor": "affine_4.bias",
+      "buffer": "arena",
+      "offset": 1145073792,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "contiguous"
+    },
+    {
+      "tensor": "conv3d_5_gn.kernel",
+      "buffer": "arena",
+      "offset": 1145098240,
+      "bytes": 3456,
+      "source_dtype": "f32",
+      "target_dtype": "f16",
+      "layout": "tfjs-kx-ky-kz-in-out_to_hip-out-in-kz-ky-kx"
+    },
+    {
+      "tensor": "affine_5.scale",
+      "buffer": "arena",
+      "offset": 1145069728,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "diagonal"
+    },
+    {
+      "tensor": "affine_5.bias",
+      "buffer": "arena",
+      "offset": 1145073824,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "contiguous"
+    },
+    {
+      "tensor": "conv3d_6_gn.kernel",
+      "buffer": "arena",
+      "offset": 1145102336,
+      "bytes": 3456,
+      "source_dtype": "f32",
+      "target_dtype": "f16",
+      "layout": "tfjs-kx-ky-kz-in-out_to_hip-out-in-kz-ky-kx"
+    },
+    {
+      "tensor": "affine_6.scale",
+      "buffer": "arena",
+      "offset": 1145069760,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "diagonal"
+    },
+    {
+      "tensor": "affine_6.bias",
+      "buffer": "arena",
+      "offset": 1145073856,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "contiguous"
+    },
+    {
+      "tensor": "conv3d_7_gn.kernel",
+      "buffer": "arena",
+      "offset": 1145106432,
+      "bytes": 3456,
+      "source_dtype": "f32",
+      "target_dtype": "f16",
+      "layout": "tfjs-kx-ky-kz-in-out_to_hip-out-in-kz-ky-kx"
+    },
+    {
+      "tensor": "affine_7.scale",
+      "buffer": "arena",
+      "offset": 1145069792,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "diagonal"
+    },
+    {
+      "tensor": "affine_7.bias",
+      "buffer": "arena",
+      "offset": 1145073888,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "contiguous"
+    },
+    {
+      "tensor": "conv3d_8_gn.kernel",
+      "buffer": "arena",
+      "offset": 1145110528,
+      "bytes": 3456,
+      "source_dtype": "f32",
+      "target_dtype": "f16",
+      "layout": "tfjs-kx-ky-kz-in-out_to_hip-out-in-kz-ky-kx"
+    },
+    {
+      "tensor": "affine_8.scale",
+      "buffer": "arena",
+      "offset": 1145069824,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "diagonal"
+    },
+    {
+      "tensor": "affine_8.bias",
+      "buffer": "arena",
+      "offset": 1145073920,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "contiguous"
+    },
+    {
+      "tensor": "conv3d_9_gn.kernel",
+      "buffer": "arena",
+      "offset": 1145114624,
+      "bytes": 3456,
+      "source_dtype": "f32",
+      "target_dtype": "f16",
+      "layout": "tfjs-kx-ky-kz-in-out_to_hip-out-in-kz-ky-kx"
+    },
+    {
+      "tensor": "affine_9.scale",
+      "buffer": "arena",
+      "offset": 1145069856,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "diagonal"
+    },
+    {
+      "tensor": "affine_9.bias",
+      "buffer": "arena",
+      "offset": 1145073952,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "contiguous"
+    },
+    {
+      "tensor": "conv3d_10_gn.kernel",
+      "buffer": "arena",
+      "offset": 1145118720,
+      "bytes": 3456,
+      "source_dtype": "f32",
+      "target_dtype": "f16",
+      "layout": "tfjs-kx-ky-kz-in-out_to_hip-out-in-kz-ky-kx"
+    },
+    {
+      "tensor": "affine_10.scale",
+      "buffer": "arena",
+      "offset": 1145069888,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "diagonal"
+    },
+    {
+      "tensor": "affine_10.bias",
+      "buffer": "arena",
+      "offset": 1145073984,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "contiguous"
+    },
+    {
+      "tensor": "conv3d_11_gn.kernel",
+      "buffer": "arena",
+      "offset": 1145122816,
+      "bytes": 3456,
+      "source_dtype": "f32",
+      "target_dtype": "f16",
+      "layout": "tfjs-kx-ky-kz-in-out_to_hip-out-in-kz-ky-kx"
+    },
+    {
+      "tensor": "affine_11.scale",
+      "buffer": "arena",
+      "offset": 1145069920,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "diagonal"
+    },
+    {
+      "tensor": "affine_11.bias",
+      "buffer": "arena",
+      "offset": 1145074016,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "contiguous"
+    },
+    {
+      "tensor": "conv3d_12_gn.kernel",
+      "buffer": "arena",
+      "offset": 1145126912,
+      "bytes": 3456,
+      "source_dtype": "f32",
+      "target_dtype": "f16",
+      "layout": "tfjs-kx-ky-kz-in-out_to_hip-out-in-kz-ky-kx"
+    },
+    {
+      "tensor": "affine_12.scale",
+      "buffer": "arena",
+      "offset": 1145069952,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "diagonal"
+    },
+    {
+      "tensor": "affine_12.bias",
+      "buffer": "arena",
+      "offset": 1145074048,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f32",
+      "layout": "contiguous"
+    },
+    {
+      "tensor": "conv3d_final.kernel",
+      "buffer": "arena",
+      "offset": 1145131008,
+      "bytes": 32,
+      "source_dtype": "f32",
+      "target_dtype": "f16",
+      "layout": "tfjs-in-out_to_hip-out-in"
+    },
+    {
+      "tensor": "conv3d_final.bias",
+      "buffer": "arena",
+      "offset": 1145135104,
+      "bytes": 4,
+      "source_dtype": "f32",
+      "target_dtype": "f16",
+      "layout": "contiguous"
+    }
+  ]
+}

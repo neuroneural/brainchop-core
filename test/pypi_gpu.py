@@ -27,14 +27,14 @@ if a.backend=='cuda':
     assert not (a.output/'cache').exists()
 native16='labels16_native_majority_wasm.nii.gz' if platform.machine().lower() in ('x86_64','amd64') else 'labels16_native_majority.nii.gz'
 
-for model,refs,budgets in [('mindgrab',('bet.nii.gz',None),(64,64)),('16chan18cls',('labels16.nii.gz',native16),(1024,256)),('mindmap',('labels24.nii.gz','labels24_native_majority.nii.gz'),(1024,256)),('mindsnap',('labels104.nii.gz','labels104_native_majority.nii.gz'),(2048,512))]:
+for model,refs,budgets in [('mindgrab',('bet.nii.gz',None),(64,64)),('mindgrab-fast',('bet_fast.nii.gz',None),(128,64)),('16chan18cls',('labels16.nii.gz',native16),(1024,256)),('mindmap',('labels24.nii.gz','labels24_native_majority.nii.gz'),(1024,256)),('mindsnap',('labels104.nii.gz','labels104_native_majority.nii.gz'),(2048,512))]:
     for index,fixture in enumerate(('t1_crop.nii.gz','t1_2mm.nii.gz')):
         label=model+'-'+str(index); output=a.output/(label+'.nii.gz')
         extra=['--legacy-cleanup'] if model=='mindmap' else []
         if a.adapter is not None: extra+=['-a',str(a.adapter)]
         # The budgets are fp16; Metal's default 8-bit path is gated after the loop body.
         if a.backend=='metal': extra+=['--no-turbo']
-        if index==0 and model!='mindgrab': extra+=['--save-conform']
+        if index==0 and model not in ('mindgrab','mindgrab-fast'): extra+=['--save-conform']
         cmd=[str(scripts/('brainchop-'+('mindmap-fast' if model=='16chan18cls' else model))),*extra,'-o',str(output),str(fixtures/fixture)]
         proc=subprocess.run(cmd+['-backend',a.backend],capture_output=True,text=True,env=env,timeout=600)
         log=proc.stdout+proc.stderr; (a.output/(label+'.log')).write_text(log)
@@ -62,9 +62,9 @@ for model,refs,budgets in [('mindgrab',('bet.nii.gz',None),(64,64)),('16chan18cl
             turbo=a.output/(label+'-turbo.nii.gz')
             exe=str(scripts/('brainchop-'+('mindmap-fast' if model=='16chan18cls' else model)))
             fast=[e for e in extra if e!='--no-turbo']
-            gate=['0.995','99.5'] if model=='mindgrab' else ['0.988','98.9']
+            gate=['0.995','99.5'] if model in ('mindgrab','mindgrab-fast') else ['0.988','98.9']
             ref,got=reference,turbo
-            if model=='mindgrab':
+            if model in ('mindgrab','mindgrab-fast'):
                 # Its image keeps the input datatype (int16 for t1_2mm); gate the uint8 masks.
                 ref,got=a.output/(label+'-cpu-mask.nii.gz'),a.output/(label+'-turbo-mask.nii.gz')
                 subprocess.run([exe,'-cpu','4','--no-turbo','--mask',str(ref),'-o',str(a.output/(label+'-cpu-img.nii.gz')),str(fixtures/fixture)],capture_output=True,env=env,check=True,timeout=600)

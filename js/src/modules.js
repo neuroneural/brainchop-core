@@ -7,6 +7,7 @@
 // WebGL2 and CPU fallbacks use Emscripten WASM modules.
 export const MODEL_BINS = {
   mindgrab: () => new URL('./models/mindgrab.bin', import.meta.url).href,
+  'mindgrab-fast': () => new URL('./models/mindgrab-fast.bin', import.meta.url).href,
   'mindmap-fast': () => new URL('./models/mindmap-fast.bin', import.meta.url).href,
   '16chan18cls': () => new URL('./models/mindmap-fast.bin', import.meta.url).href,
   mindmap: () => new URL('./models/mindmap.bin', import.meta.url).href,
@@ -16,6 +17,7 @@ export const MODEL_BINS = {
 export const MODULES = {
   webgl2: {
     mindgrab: () => import('./brainchop-mindgrab-gl.js'),
+    'mindgrab-fast': () => import('./brainchop-mindgrab-fast-gl.js'),
     'mindmap-fast': () => import('./brainchop-mindmap-fast-gl.js'),
     '16chan18cls': () => import('./brainchop-mindmap-fast-gl.js'),
     mindmap: () => import('./brainchop-mindmap-gl.js'),
@@ -23,6 +25,7 @@ export const MODULES = {
   },
   cpu: {
     mindgrab: () => import('./brainchop-mindgrab.js'),
+    'mindgrab-fast': () => import('./brainchop-mindgrab-fast.js'),
     'mindmap-fast': () => import('./brainchop-mindmap-fast.js'),
     '16chan18cls': () => import('./brainchop-mindmap-fast.js'),
     mindmap: () => import('./brainchop-mindmap.js'),

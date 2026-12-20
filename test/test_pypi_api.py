@@ -73,7 +73,7 @@ class BrainchopApiTests(unittest.TestCase):
                     "export", "optimize", "export_classes", "__version__"):
             self.assertTrue(hasattr(brainchop, sym), f"missing export {sym}")
         models = list_models()
-        self.assertEqual(set(models), {"mindgrab", "mindmap-fast", "mindmap", "mindsnap"})
+        self.assertEqual(set(models), {"mindgrab", "mindgrab-fast", "mindmap-fast", "mindmap", "mindsnap"})
 
     def test_load_and_save_without_numpy(self):
         with patch.dict(sys.modules, {"numpy": None}):
@@ -187,7 +187,13 @@ class BrainchopApiTests(unittest.TestCase):
                 self.assertIsInstance(stripped_v, Volume)
                 self.assertIsInstance(mask_v, Volume)
 
-            # MindGrab with mask + return_raw + export_classes
+            # MindGrab-Fast with mask + border
+            stripped_f, mask_f = segment(self.in_gz, "mindgrab-fast", mask=True, border=2)
+            self.assertIsInstance(stripped_f, Volume)
+            self.assertIsInstance(mask_f, Volume)
+            self.assertNotIn("--save-conform", captured_cmds[-1])
+            with self.assertRaises(ValueError):
+                segment(self.in_gz, "mindgrab-fast", save_conform=True)
             (stripped, mask_vol), raw = segment(
                 self.in_gz, "mindgrab", mask=True, border=2, return_raw=True
             )

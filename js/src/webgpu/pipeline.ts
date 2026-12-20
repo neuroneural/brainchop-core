@@ -82,7 +82,7 @@ const CAT_LITE_OPTIONS = {
   catLiteBiasSmoothPasses: 3,
 }
 
-const MODEL_BIN_CACHE_MAX = 4
+const MODEL_BIN_CACHE_MAX = 5
 const rawModelBinCache = new Map<string, Uint8Array>()
 const inflightModelBin = new Map<string, Promise<Uint8Array>>()
 
@@ -710,7 +710,7 @@ export async function runWebGpuSegment(request: WebGpuSegmentRequest): Promise<W
   let normOffset: number
   let normRange: number
   let normClamp: boolean
-  if (canonical === 'mindgrab') {
+  if (canonical === 'mindgrab' || canonical === 'mindgrab-fast') {
     const { qmin, qmax } = computeLinearQuantiles(conformedImg, 0.02, 0.98, conformed.hist)
     normOffset = qmin
     const denom = qmax - qmin + 0.001
@@ -763,9 +763,9 @@ export async function runWebGpuSegment(request: WebGpuSegmentRequest): Promise<W
       orig.header.dims[3],
     ]
 
-    if (canonical === 'mindgrab') {
+    if (canonical === 'mindgrab' || canonical === 'mindgrab-fast') {
       if (!hasNonZeroU8(rawLabels)) {
-        const msg = 'mindgrab: the network found no brain; check the input contrast'
+        const msg = `${canonical}: the network found no brain; check the input contrast`
         record(msg)
         throw new BrainchopError('inference-failed', msg, log)
       }

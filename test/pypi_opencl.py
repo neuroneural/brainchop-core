@@ -13,12 +13,12 @@ a.output.mkdir(parents=True,exist_ok=False)
 fixtures=Path(__file__).resolve().parent; scripts=Path(sysconfig.get_path('scripts'))
 env=dict(os.environ,XDG_CACHE_HOME=str(a.output/'calibration-cache'),BC_NUM_THREADS='4')
 rows=[]
-for model,fixture,limit in [('mindgrab','bet.nii.gz',64),('16chan18cls','labels16.nii.gz',1024)]:
+for model,fixture,limit in [('mindgrab','bet.nii.gz',64),('mindgrab-fast','bet_fast.nii.gz',64),('16chan18cls','labels16.nii.gz',1024)]:
     outputs=[]
     for iteration in range(2):
         label=f'{model}-{iteration}'; output=a.output/(label+'.nii.gz')
         command=[str(scripts/('brainchop-'+('mindmap-fast' if model=='16chan18cls' else model))),'-backend','opencl','-o',str(output)]
-        if model!='mindgrab': command+=['--save-conform']
+        if model not in ('mindgrab','mindgrab-fast'): command+=['--save-conform']
         result=subprocess.run(command+[str(fixtures/'t1_crop.nii.gz')],env=env,capture_output=True,text=True,timeout=600)
         log=result.stdout+result.stderr; (a.output/(label+'.log')).write_text(log)
         assert result.returncode==0 and 'using opencl backend' in log and 'falling back' not in log,log

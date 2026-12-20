@@ -286,7 +286,12 @@
  * literal a0..a3, which is what a fifth accumulator used to have no way to
  * reach -- the kernel silently computed the first 16 of 24 channels.
  */
-#if BC_WG_CS == 16
+#if BC_WG_CS == 8
+#define BC_WG_ACC_N(M)        M("0","0")  M("1","4")
+#define BC_WG_ACC_NV(M, v)    M("0","0",v) M("1","4",v)
+#define BC_WG_ACC_NVC(M, v, c) \
+	M("0",v,c) M("1",v,c)
+#elif BC_WG_CS == 16
 #define BC_WG_ACC_N(M)        M("0","0")  M("1","4")  M("2","8")  M("3","12")
 #define BC_WG_ACC_NV(M, v)    M("0","0",v) M("1","4",v) M("2","8",v) M("3","12",v)
 #define BC_WG_ACC_NVC(M, v, c) \
@@ -299,7 +304,7 @@
 #define BC_WG_ACC_NVC(M, v, c) \
 	M("0",v,c) M("1",v,c) M("2",v,c) M("3",v,c) M("4",v,c) M("5",v,c)
 #else
-#error "BC_WG_CS must be 16 or 24; add an accumulator list for a new width"
+#error "BC_WG_CS must be 8, 16 or 24; add an accumulator list for a new width"
 #endif
 
 #define BC_WG_ACCW(n, b) \

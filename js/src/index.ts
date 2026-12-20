@@ -74,6 +74,15 @@ export const MODELS: Record<ModelName, ModelInfo> = {
       ct: true, comply: true, saveConform: false, mask: true, border: true,
     },
   },
+  'mindgrab-fast': {
+    name: 'mindgrab-fast',
+    colormap: COLORMAPS['mindgrab-fast'],
+    description: 'fast lightweight skull stripping in any modality',
+    outputKind: 'mask',
+    capabilities: {
+      ct: true, comply: true, saveConform: false, mask: true, border: true,
+    },
+  },
   'mindmap-fast': {
     name: 'mindmap-fast',
     colormap: COLORMAPS['mindmap-fast'],
@@ -116,7 +125,7 @@ export const MODELS: Record<ModelName, ModelInfo> = {
 declare const __BC_WORKER__: string
 
 /**
- * The models this entry point can run: all four canonical models on the full
+ * The models this entry point can run: all five canonical models on the full
  * entry, or one model for a per-model subpath import.
  */
 export function listModels(): ModelInfo[] {

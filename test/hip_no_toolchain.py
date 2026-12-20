@@ -64,7 +64,7 @@ sys.meta_path.insert(0, Guard())
     assert 'hip:' in listing, listing
     assert not calls.exists(), calls.read_text() if calls.exists() else ''
     rows = []
-    for name in ('mindgrab', 'mindmap-fast', 'mindmap', 'mindsnap'):
+    for name in ('mindgrab', 'mindgrab-fast', 'mindmap-fast', 'mindmap', 'mindsnap'):
         binary = source / 'src' / ('brainchop-' + name)
         links = subprocess.check_output(['ldd', str(binary)], env=env, text=True)
         assert not any(word in links.lower() for word in ('python', 'torch', 'tinygrad', 'migraphx', 'amdhip', 'cuda'))

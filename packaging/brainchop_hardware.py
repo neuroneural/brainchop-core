@@ -10,7 +10,7 @@ import subprocess
 
 from brainchop_cli.adaptive import cuda_choice, parse_probe
 
-MODELS = ('mindgrab', 'model16chan18cls', 'mindmap', 'mindsnap')
+MODELS = ('mindgrab', 'mindgrab_fast', 'model16chan18cls', 'mindmap', 'mindsnap')
 
 def fatbin_images(blob):
     """Read the pinned CUDA 12.8 container; preserve each image byte for byte.

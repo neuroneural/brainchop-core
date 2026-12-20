@@ -18,7 +18,7 @@
   <a href="https://github.com/neuroneural/brainchop-core/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT" /></a>
 </p>
 
-Powered by four embedded 3D MeshNet models with **no PyTorch, TensorFlow, tinygrad, CUDA Toolkit, or Python ML stack required at runtime**.
+Powered by five embedded 3D MeshNet models with **no PyTorch, TensorFlow, tinygrad, CUDA Toolkit, or Python ML stack required at runtime**.
 
 - **Web App:** [brainchop.org](https://brainchop.org)
 - **Repository:** [github.com/neuroneural/brainchop-core](https://github.com/neuroneural/brainchop-core)
@@ -27,11 +27,12 @@ Powered by four embedded 3D MeshNet models with **no PyTorch, TensorFlow, tinygr
 
 ## Embedded Models & Model Cards
 
-All four models are compiled directly into self-contained binaries (no separate weight downloads or cache directories):
+All five models are compiled directly into self-contained binaries (no separate weight downloads or cache directories):
 
 | CLI / API name | Paper name | Executable | Params | Classes | Intended Input | Purpose & Notes |
 | --- | --- | --- | ---: | ---: | --- | --- |
 | `mindgrab` (`--skull-strip`) | MindGrab | `brainchop-mindgrab` | 145K | 2 | T1, T2, FLAIR, DWI, EPI, MRA, PDw, qT1, CT, PET | Modality-agnostic skull stripping & brain masking (`--mask`, `--border`, `--crop`) |
+| `mindgrab-fast` | MindGrab-8 | `brainchop-mindgrab-fast` | 21K | 2 | T1, T2, FLAIR, DWI, EPI, MRA, PDw, qT1, CT, PET | Fast lightweight omnimodal skull stripping (`--mask`, `--border`); 8-channel `DEEP13`, 4–5× faster in browser WebGPU/Metal |
 | `mindmap` *(default)* | MindMap-24 | `brainchop-mindmap` | 188K | 18 | 3D T1w MRI | Primary cortical & subcortical segmentation; optional experimental GM/WM/CSF tissue fractions (`--pve`) |
 | `mindsnap` | MindSnap-104 | `brainchop-mindsnap` | 190K | 104 | 3D T1w MRI | Desikan-Killiany cortical + subcortical + 5-part corpus callosum parcellation |
 | `mindmap-fast` | MindMap-16 (v4.1) | `brainchop-mindmap-fast` | 84K | 18 | 3D T1w MRI | Fast lightweight 18-class cortical & subcortical segmentation (`16chan18cls` alias); atrophy-repaired and clinical-scan-hardened |
@@ -71,6 +72,7 @@ Every binary and npm asset in this repository is built directly from the verifie
 | Model | Paper Checkpoint | Shipped `model.bin` (SHA-256) | Shipped `model.safetensors` FP16 (SHA-256) | Locked `.pth` (SHA-256) |
 | --- | --- | --- | --- | --- |
 | `mindgrab` | MindGrab (NeuroImage 2026) | `c9a01490fe2d13acc1515fd019b69db176ebe6f40c9b84aeb77f25acbc2ee0f3` | `21bf4c811a4790fa2498a49f2aa9042f9108964111b54a006fde1194b0e0e7b9` | — |
+| `mindgrab-fast` | MindGrab-8 (v1) | `68dc2342919f1d3d6d8d3580766650a6d8dedc4528160aad2212d1a160fc04ef` | `fb5203c28da41a67269ec6a4a36e4db6fbf85ace5bd70cc15a801709acbb7cb2` | `97fa088f5cf61732bc2fbbc5b5eb590707327a416dad0050c82e7d8ad1b5eedd` |
 | `mindmap` | MindMap-24 | `58006d1951212bf33695a8f4409823e872902a6e060b21e87d3fd65c1eb7c4e5` | `b86e11e7884061b81c2ac6d253c90933a3651e0accb7657b9c90f98afcee76ef` | `f6b60026daccabc689ff56bbadd5c1141a5645529f75eb998fe58426ac7f1b48` |
 | `mindsnap` | MindSnap-104 | `995cdb522ba941b41ba7ab61d0484e8700f6c3d6084398ce28c6ce75d1ca2a1a` | `e485cac1ffc5bfc55a9cbca848d4fdae4a99a9f06cdec7e5d55e7801b9e44540` | `6b713d9d995bcce0ad5dd6c129f022aeb0241812f5acf64610f4a43ea6544bbc` |
 | `mindmap-fast` | MindMap-16 (v4.1) | `f6ea86f9836d60a08b04b358ef5bc278c2f5f204f33fa12295e550333cf0afb3` | `cfc06473c083108de1df8b0d9f5ab2993753efeb4e90f1684060cbda64420591` | `a255782088a5843b8ae10433fb8d487dd36774f852e2427bb7c86b560d1a054c` |
@@ -104,7 +106,7 @@ Pure-JS WebGPU engine with automatic low-memory staging, plus WebGL2 and multi-t
 
 ### Standalone Native Binaries (Zero Python)
 
-Download signed macOS Apple Silicon `.pkg` installers (macOS 13.2+) or self-contained Linux / Windows archives from [GitHub Releases](https://github.com/neuroneural/brainchop-core/releases). Each archive includes the `brainchop` dispatcher plus all four standalone executables.
+Download signed macOS Apple Silicon `.pkg` installers (macOS 13.2+) or self-contained Linux / Windows archives from [GitHub Releases](https://github.com/neuroneural/brainchop-core/releases). Each archive includes the `brainchop` dispatcher plus all five standalone executables.
 
 ### Build from Source
 
@@ -112,7 +114,7 @@ Download signed macOS Apple Silicon `.pkg` installers (macOS 13.2+) or self-cont
 make -C src -j4
 ```
 
-Requires only a C11 compiler (`clang` or `gcc`) and system `zlib`. Builds all four model executables and the zero-dependency `brainchop` dispatcher.
+Requires only a C11 compiler (`clang` or `gcc`) and system `zlib`. Builds all five model executables and the zero-dependency `brainchop` dispatcher.
 
 ## Usage
 
@@ -148,7 +150,7 @@ brainchop --list
 brainchop-mindmap -a -1
 ```
 
-> **Unified output space:** Every interface — the Python `brainchop` CLI, `import brainchop`, standalone native executables (`brainchop-mindmap`, etc.), and `@brainchop/core` — writes outputs in the **original input voxel grid by default**. Pass `--save-conform` (`save_conform=True` in Python, `saveConform: true` in JS) to keep conformed 256³ outputs. (`--inverse-conform` is still accepted as a no-op compatibility flag.) `mindgrab` always writes in input space.
+> **Unified output space:** Every interface — the Python `brainchop` CLI, `import brainchop`, standalone native executables (`brainchop-mindmap`, etc.), and `@brainchop/core` — writes outputs in the **original input voxel grid by default**. Pass `--save-conform` (`save_conform=True` in Python, `saveConform: true` in JS) to keep conformed 256³ outputs. (`--inverse-conform` is still accepted as a no-op compatibility flag.) `mindgrab` and `mindgrab-fast` always write in input space.
 
 ### Python API
 
@@ -206,7 +208,7 @@ Install `@brainchop/core` via npm (`npm install @brainchop/core`) — see [js/RE
   brainchop <version> <model>/<sha256[:8]> <backend>[ <mode>]
   ```
   where `<sha256[:8]>` is the first 8 lowercase hex characters of the shipped `model.bin` SHA-256 digest (matching [Weight Provenance](#weight-provenance-sha-256) above), so outputs uniquely identify both the exact weights and execution backend even when checkpoints are updated between version bumps (e.g., `brainchop 1.1.7 mindmap/58006d19 metal turbo`, `brainchop 1.1.7 mindsnap/995cdb52 cpu exact`, `brainchop 1.1.7 mindmap/58006d19 metal pve`, `brainchop 1.1.7 mindmap/58006d19 webgpu`).
-- Output `intent_code` follows NIfTI-1 conventions: categorical label volumes (`mindmap`, `mindsnap`, `mindmap-fast`) and `mindgrab --mask` set `NIFTI_INTENT_LABEL` (`1002`); continuous partial-volume maps (`--pve`) and raw `--export-classes` maps set `NIFTI_INTENT_NONE` (`0`); `mindgrab` skull-stripped intensity outputs preserve the input volume's intent and datatype.
+- Output `intent_code` follows NIfTI-1 conventions: categorical label volumes (`mindmap`, `mindsnap`, `mindmap-fast`) and `mindgrab`/`mindgrab-fast` `--mask` set `NIFTI_INTENT_LABEL` (`1002`); continuous partial-volume maps (`--pve`) and raw `--export-classes` maps set `NIFTI_INTENT_NONE` (`0`); skull-stripped intensity outputs preserve the input volume's intent and datatype.
 
 ## Documentation
 

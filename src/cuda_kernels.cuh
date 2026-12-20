@@ -239,7 +239,7 @@ BC_CUDA_GLOBAL __global__ void wmma_probe_kernel(int *out) {
 #ifndef CUDA_WMMA_WARPS
 #define CUDA_WMMA_WARPS BC_CUDA_GEOMETRY_WMMA_WARPS
 #endif
-#define CUDA_WMMA_SCRATCH (CUDA_WMMA_TILE * 16 * sizeof(float))
+#define CUDA_WMMA_SCRATCH (16 * 16 * sizeof(float))
 
 template <int WARPS>
 __global__ __launch_bounds__(WARPS * 32) BC_CUDA_TEMPLATE void conv3d_wmma_kernel(
@@ -257,6 +257,23 @@ __global__ __launch_bounds__(WARPS * 32) BC_CUDA_TEMPLATE void conv3d_wmma_kerne
 	/* Pre-padded [27][2][2][16][16] weights (54 KiB) stay in L1/L2 cache with
 	   ldm=16, removing 108 shared tile_b copies/tile and quadrupling SM occupancy. */
 	char *scratch_base = wmma_shared;
+#elif CUDA_CS == 8
+	/* Stage 8x8 weights as block-diagonal diag(W, W) in [27][16][16] (13.5 KiB)
+	   so one m16n16k16 WMMA computes 32 consecutive voxels (16 pairs) at once
+	   with zero interior staging and zero inner-loop __syncwarp(). */
+	bc_act *staged = (bc_act *)wmma_shared;
+	const int padded_count = 27 * 16 * 16;
+	char *scratch_base = wmma_shared + (size_t)padded_count * sizeof(bc_act);
+	for (int i = (int)threadIdx.x; i < padded_count; i += WARPS * 32) {
+		int tap = i >> 8;
+		int rem = i & 255;
+		int r = rem >> 4;
+		int c = rem & 15;
+		staged[i] = ((r < 8 && c < 8) || (r >= 8 && c >= 8))
+			? weights[(tap * 8 + (r & 7)) * 8 + (c & 7)]
+			: __float2half(0.0f);
+	}
+	__syncthreads();
 #else
 	bc_act *staged = (bc_act *)wmma_shared;
 	const int weight_count = 27 * CUDA_CS * CUDA_CS;
@@ -279,9 +296,10 @@ __global__ __launch_bounds__(WARPS * 32) BC_CUDA_TEMPLATE void conv3d_wmma_kerne
 	float rw = 0.0f;
 	if (active) {
 		if (row_list) {
-			size_t ridx = tile >> 4;
+			const size_t tiles_per_row = CUDA_DIM / CUDA_WMMA_TILE;
+			size_t ridx = tile / tiles_per_row;
 			unsigned int row = row_list[ridx];
-			x0 = (int)((tile & 15) * CUDA_WMMA_TILE);
+			x0 = (int)((tile % tiles_per_row) * CUDA_WMMA_TILE);
 			y0 = (int)(row & (CUDA_DIM - 1));
 			z0 = (int)(row >> 8);
 			base = (size_t)row * CUDA_DIM + (size_t)x0;
@@ -397,6 +415,68 @@ __global__ __launch_bounds__(WARPS * 32) BC_CUDA_TEMPLATE void conv3d_wmma_kerne
 			__syncwarp();
 		}
 	}
+#elif CUDA_CS == 8
+	if (active) {
+		wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+		wmma::fill_fragment(acc, 0.0f);
+		uint4 *stg4 = (uint4 *)tile_staging;
+		const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+		for (int tz = -1; tz <= 1; tz++) {
+			int iz = z0 + tz * dilation;
+			if ((unsigned)iz >= CUDA_DIM) continue;
+			for (int ty = -1; ty <= 1; ty++) {
+				int iy = y0 + ty * dilation;
+				if ((unsigned)iy >= CUDA_DIM) continue;
+				size_t row = ((size_t)iz * CUDA_DIM + (size_t)iy) * CUDA_DIM;
+				int tap_zy = (tz + 1) * 9 + (ty + 1) * 3;
+				for (int tx = -1; tx <= 1; tx++) {
+					int ix = x0 + tx * dilation;
+					const bc_act *tap = staged + (size_t)(tap_zy + tx + 1) * 256;
+					wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
+					wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b;
+					if (ix >= 0 && ix + CUDA_WMMA_TILE <= CUDA_DIM) {
+						/* Each 8-half voxel is 16 bytes: load 32 voxels directly as [16][16] with ldm=16. */
+						wmma::load_matrix_sync(a, source + (row + (size_t)ix) * 8, 16);
+						wmma::load_matrix_sync(b, tap, 16);
+						wmma::mma_sync(acc, a, b, acc);
+					} else {
+						int xx = ix + lane;
+						stg4[lane] = ((unsigned)xx < CUDA_DIM)
+							? *(const uint4 *)(source + (row + (size_t)xx) * 8)
+							: z4;
+						__syncwarp();
+						wmma::load_matrix_sync(a, tile_staging, 16);
+						wmma::load_matrix_sync(b, tap, 16);
+						wmma::mma_sync(acc, a, b, acc);
+						__syncwarp();
+					}
+				}
+			}
+		}
+		wmma::store_matrix_sync(tile_output, acc, 16, wmma::mem_row_major);
+		__syncwarp();
+		/* tile_output[16][16] is directly contiguous [32 voxels][8 channels]. */
+		int oc8 = lane & 7;
+		int vgrp = lane >> 3;
+		float ls = 0.0f, lq = 0.0f;
+#pragma unroll
+		for (int v = 0; v < 8; v++) {
+			int vi = v * 4 + vgrp;
+			bc_act h = __float2half(tile_output[vi * 8 + oc8]);
+			destination[(base + (size_t)vi) * 8 + oc8] = h;
+			float hv = __half2float(h);
+			ls += hv;
+			lq = fmaf(hv, hv, lq);
+		}
+		ls += __shfl_xor_sync(0xffffffffu, ls, 8);
+		lq += __shfl_xor_sync(0xffffffffu, lq, 8);
+		ls += __shfl_xor_sync(0xffffffffu, ls, 16);
+		lq += __shfl_xor_sync(0xffffffffu, lq, 16);
+		if (lane < 8) {
+			wsum[0] = (double)ls * (double)rw;
+			wsq[0] = (double)lq * (double)rw;
+		}
+	}
 #else
 	if (active) {
 		wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
@@ -465,6 +545,11 @@ __global__ __launch_bounds__(WARPS * 32) BC_CUDA_TEMPLATE void conv3d_wmma_kerne
 				sm_sum[warp * CUDA_CS + 16 + lane] = wsum[1];
 				sm_sq[warp * CUDA_CS + 16 + lane] = wsq[1];
 			}
+		}
+#elif CUDA_CS == 8
+		if (lane < 8) {
+			sm_sum[warp * CUDA_CS + lane] = wsum[0];
+			sm_sq[warp * CUDA_CS + lane] = wsq[0];
 		}
 #else
 		if (lane < 16) {

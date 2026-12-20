@@ -54,7 +54,7 @@ def main():
     if a.real_hip:
         audit = a.output / 'oom-audit.so'
         subprocess.run(['gcc', '-shared', '-fPIC', str(ROOT / 'test/hip_oom_audit.c'), '-o', str(audit)], check=True)
-        for name in ('mindgrab', 'mindmap-fast', 'mindmap', 'mindsnap'):
+        for name in ('mindgrab', 'mindgrab-fast', 'mindmap-fast', 'mindmap', 'mindsnap'):
             for mode in (('labels', 'pve') if name == 'mindmap' else ('labels',)):
                 output = a.output / (name + '-' + mode + '.nii.gz')
                 command = [str(ROOT / 'src' / ('brainchop-' + name)), '-backend', 'hip', '-o', str(output)]

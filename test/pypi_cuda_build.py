@@ -42,7 +42,7 @@ for model in build.EXES:
     output=a.output/(model+'-refused.nii.gz')
     forced=subprocess.run([str(binary),'-backend','cuda','-o',str(output),str(ROOT/'test/t1_crop.nii.gz')],capture_output=True,text=True)
     assert forced.returncode!=0 and not output.exists(),forced
-    if model in ('mindgrab','16chan18cls'):
+    if model in ('mindgrab','mindgrab-fast','16chan18cls','mindmap-fast'):
         missing=subprocess.run([str(binary),'-backend','opencl','-o',str(output),str(ROOT/'test/t1_crop.nii.gz')],capture_output=True,text=True)
         assert missing.returncode!=0 and not output.exists(),missing
 output=a.output/'auto-cpu.nii.gz'

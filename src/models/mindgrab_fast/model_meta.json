@@ -1,0 +1,28 @@
+{
+  "cli_name": "mindgrab-fast",
+  "description": "fast lightweight skull stripping in any modality",
+  "output_kind": "mask",
+  "c_prefix": "MINDGRAB_FAST",
+  "_comment_gelu": "Trained with PyTorch GELU(approximate='tanh'), matching MindGrab's rational tanh approximation (mn_mindgrab_gelu).",
+  "gelu": "tanh_rational",
+  "loader_transposes_kernel": false,
+  "classifier_bias": true,
+  "_comment_norm": "Quantile normalization at 2/98 with a 1e-3 denominator guard and [0,1] clamping, matching MindGrab.",
+  "norm": {
+    "q_low": 0.02,
+    "q_high": 0.98,
+    "denom_eps": 0.001,
+    "clamp": true,
+    "quantile_mode": "linear"
+  },
+  "_comment_capabilities": "Mask model (--mask, --border). --crop is disabled: DEEP13 receptive field is 255 on a 256^3 volume (d_max=31) and full-volume 8ch inference already runs sub-second.",
+  "capabilities": {
+    "crop": false,
+    "mask": true,
+    "border": true,
+    "save_conform": false,
+    "ct": true,
+    "comply": true,
+    "export_classes": true
+  }
+}

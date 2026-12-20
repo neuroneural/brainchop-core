@@ -8,6 +8,7 @@ The installer places the `brainchop` dispatcher and one executable per model in
 
   brainchop                unified CLI dispatcher (`brainchop -m <model> ...`, default: mindmap)
   brainchop-mindgrab       skull stripping in any modality
+  brainchop-mindgrab-fast  fast lightweight skull stripping in any modality
   brainchop-mindmap        18-class cortical and subcortical segmentation
   brainchop-mindsnap       104-class Desikan-Killiany parcellation
   brainchop-mindmap-fast   fast lightweight 18-class segmentation
@@ -27,7 +28,8 @@ Examples:
   brainchop-mindsnap -o parcels.nii.gz input.nii.gz
 
 Run any with --help for its option list. Each advertises only the options
-its own model supports: brainchop-mindgrab offers --mask, --border and --crop;
+its own model supports: brainchop-mindgrab offers --mask, --border and --crop,
+brainchop-mindgrab-fast --mask and --border;
 the label models offer --save-conform, and brainchop-mindmap also --pve.
 Passing an option a sibling has produces a message explaining why it is
 unavailable.
@@ -43,5 +45,5 @@ program choose, which means this machine's core count.
 To uninstall, delete the executables:
 
   sudo rm /usr/local/bin/brainchop /usr/local/bin/brainchop-mindgrab \
-    /usr/local/bin/brainchop-mindmap-fast /usr/local/bin/brainchop-mindmap \
-    /usr/local/bin/brainchop-mindsnap
+    /usr/local/bin/brainchop-mindgrab-fast /usr/local/bin/brainchop-mindmap-fast \
+    /usr/local/bin/brainchop-mindmap /usr/local/bin/brainchop-mindsnap

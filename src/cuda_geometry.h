@@ -8,6 +8,8 @@
 #if (defined(BC_MODEL_IS_MINDMAP) && BC_MODEL_IS_MINDMAP) || \
     (defined(BC_MODEL_IS_MINDSNAP) && BC_MODEL_IS_MINDSNAP)
 #include "cuda_geometry_mindmap.h"
+#elif defined(BC_MODEL_IS_MINDGRAB_FAST) && BC_MODEL_IS_MINDGRAB_FAST
+#include "cuda_geometry_mindgrab_fast.h"
 #else
 #define BC_CUDA_GEOMETRY_DIM 256
 #define BC_CUDA_GEOMETRY_MAX_CHANNELS 16

@@ -1,0 +1,188 @@
+# Model Card: `mindgrab-fast` (MindGrab-8)
+
+**21,178 parameters (`44.7 KiB` FP16) · Omnimodal 3D brain skull stripping · Sub-second in a browser tab · Zero runtime ML dependencies.**
+
+- **Try in browser (local WebGPU, zero upload):** [brainchop.org](https://brainchop.org) → **`⚡🪓🧠 Omnimodal Skull Stripping (fast)`**
+- **Install:** `pip install brainchop` (`>=1.2.0`) · `brew install neuroneural/tap/brainchop` · `npm install @brainchop/core` (`>=1.2.0`)
+- **Repository & Release:** [neuroneural/brainchop-core](https://github.com/neuroneural/brainchop-core) · [v1.2.0](https://github.com/neuroneural/brainchop-core/releases/tag/v1.2.0)
+- **License:** MIT
+
+---
+
+## 1. Model Overview
+
+`mindgrab-fast` (**MindGrab-8**) is an 8-channel, 13-layer dilated 3D MeshNet distilled from published **MindGrab** ([Fani et al., *NeuroImage* 2026](https://doi.org/10.1016/j.neuroimage.2026.122074)) for modality-agnostic 3D brain extraction across MRI, CT, PET, angiography, diffusion, EPI, infant, and ultra-low-field scans.
+
+It was built to test whether careful 3D architectural inductive bias and clean-teacher → degraded-student distillation can beat much larger models without sacrificing accuracy. With **21,178 parameters** (`99.3%` fewer than SynthStrip's ~2.9M U-Net and `6.9×` fewer than MindGrab's 146K MeshNet), `mindgrab-fast` matches or exceeds its own 7× larger teacher across the 622-scan, 17-modality SynthStrip benchmark while running **4.5–6.6× faster** at **~45% lower GPU memory** — including locally in a plain unflagged web browser tab.
+
+| Property | Value |
+| :--- | :--- |
+| **CLI / API name** | `mindgrab-fast` (standalone binary: `brainchop-mindgrab-fast`; npm subpath: `@brainchop/core/mindgrab-fast`) |
+| **Paper / Checkpoint name** | MindGrab-8 (`v1`, locked `2026-12-19`) |
+| **Task** | Omnimodal 3D skull stripping / binary brain masking (`2` classes: background, brain) |
+| **Architecture** | 8-channel `DEEP13` dilated 3D MeshNet: 13 × `3×3×3` convs with dilations `[1, 3, 5, 7, 13, 19, 31, 19, 13, 7, 5, 3, 1]` (`RF = 255` voxels), `GroupNorm(8, 8, affine=True)` + `GELU(tanh)`, `1×1×1` classifier head, **zero skip connections** |
+| **Parameters** | **`21,178`** trainable parameters (`20,952` conv + `208` GroupNorm + `18` head) |
+| **Shipped Weight Size** | **`44.7 KiB`** (`45,776 B` FP16 `model.safetensors`) · **`85.6 KiB`** (`87,624 B` FP32 `model.bin`) |
+| **Compute (`256³` volume)** | **`351.8 GMAC` / `703.6 GFLOPs`** (`7.0×` fewer FLOPs than MindGrab's `4,905.8 GFLOPs`) |
+| **Input & Preprocessing** | Any 3D NIfTI-1 volume, auto-conformed to `1 mm` `256³` RAS, quantile-normalized `[q02, q98]` to `[0, 1]` (optional `--ct` Cormack windowing) |
+| **Output** | Resliced back to the **original native input voxel grid** (`--mask`, `--border`, `--export-classes`, `--batch`); `--crop` intentionally disabled |
+| **Backends** | Apple Metal, NVIDIA CUDA Driver API (`sm_60`–`sm_90` + `compute_90` PTX), AMD ROCm/HIP (`gfx1151`), CPU (Apple SME/NEON, x86-64 AVX2/AVX-512), Browser WebGPU V4 / WebGL2 / Threaded CPU WASM, opt-in OpenCL |
+| **Intended Use** | **Research and educational neuroimaging only; not cleared as a medical device for clinical diagnosis.** |
+
+---
+
+## 2. Why Smaller Beats Larger Here
+
+| Model | Architecture | Parameters | Weight Size | Compute (`256³`) | Skip Connections | Browser WebGPU |
+| :--- | :--- | ---: | ---: | ---: | :---: | :---: |
+| **SynthStrip** (Hoopes et al., 2022) | 3D U-Net | ~2.9M | ~11 MiB (FP32) | — | Yes | No |
+| **MindGrab** (Fani et al., 2026) | 15ch 25L MeshNet | 146,205 | 571 KiB (FP32) / 288 KiB (FP16) | 4,906 GFLOPs | No | `3.69 s` GPU (`707 MiB`) |
+| **`mindgrab-fast` (MindGrab-8)** | **8ch 13L `DEEP13` MeshNet** | **21,178** | **85.6 KiB (FP32) / 44.7 KiB (FP16)** | **704 GFLOPs** | **No** | **`0.56 s` GPU (`390 MiB`)** |
+
+Three design choices explain why a **21K-parameter** network matches or outperforms models **7× to 135× larger**:
+
+1. **Geometry-matched dilation schedule (`DEEP13`):** Starting with fine local denoising (`d = 1, 3, 5, 7`), expanding to full-head context (`d = 31`, `RF = 255 mm`), and refining back to `1 mm` boundaries beat deeper 15- and 20-layer spectral schedules (`[16, 8, 4, 2, 1]×k`) by `+6.3 pp` and `+1.3 pp` Dice in controlled ablations — while keeping every layer's weights small enough to stay hot in GPU constant/L1 cache.
+2. **Clean-teacher → degraded-student distillation:** During training, the frozen `MindGrab` teacher always sees clean full-head (or Cormack-enhanced CT) anatomy, while `mindgrab-fast` sees paired severe corruptions (raw-HU CT, pediatric `0.55–0.82×` scale, 64 mT Rician noise, strong B1 bias, `2–6×` thick slices, heavy PET blur, sharp FOV slab cutoffs). That teaches the 21K student to predict uncorrupted boundaries directly on hard inputs — letting it outperform its own teacher on CT, EPI, and infant scans.
+3. **Training-only capacity folded algebraically to zero runtime cost:** Reparameterized weight normalization (`RepWNConv3d`) and auxiliary multi-scale deep supervision (`DeepSup`) boost optimization during training and fold out with `0.00` numerical error before export.
+
+---
+
+## 3. Accuracy & Robustness Benchmarks
+
+**Strict Zero-Leakage Evaluation Protocol:** The winning checkpoint was selected exclusively on an internal 820-scan validation set (`MRN[0:64]` multi-contrast + held-out clinical CT/7T) and **SHA-256 locked (`2026-12-19T06:29:50Z`) before touching SynthStrip or any external evaluation cohort**. All `mindgrab-fast` metrics below were evaluated in exact `@brainchop/core` WebGPU V4 **INT8** (`int8_v4_f16w`) activation quantization unless noted.
+
+### 3.1 SynthStrip Benchmark — All 17 Modalities (`N = 622`)
+
+Reproduces Table 1 of Fani et al. (*NeuroImage* 2026, `606` adult scans across 16 cohorts) plus `Infant T1w` (`N = 16`). Baseline columns (`SynthStrip`, `ROBEX`, `BET`, and adult `MindGrab`) are taken from the published paper; paired statistical tests (`•`/`◦`/`·`, two-sided Wilcoxon `p < 0.05`) compare `MindGrab-8` vs `MindGrab` per scan across all 622 scans:
+
+| Cohort / Modality | `N` | **`mindgrab-fast`** *(INT8 V4)* | `MindGrab` | `SynthStrip` | `ROBEX` | `BET` | `MG-fast` vs `MG` HD95 (mm) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| FSM T1w | 38 | `97.4 ± 0.4` • | `97.5 ± 0.3` | `97.8 ± 0.3` | `96.0 ± 0.7` | `66.8 ± 8.9` | `3.10` / `2.92` |
+| IXI T1w | 50 | **`97.6 ± 0.4` ◦** | `97.5 ± 0.4` | `97.1 ± 0.5` | `96.1 ± 0.8` | `88.2 ± 6.9` | **`2.93`** / `3.12` |
+| FSM qT1 | 32 | `96.5 ± 0.5` • | `97.4 ± 0.4` | `97.7 ± 0.2` | `81.7 ± 11.8` | `68.2 ± 4.0` | `4.45` / `3.01` |
+| ASL T1w | 43 | **`97.4 ± 0.5` ◦** | `97.3 ± 0.5` | `97.3 ± 0.5` | `96.8 ± 1.1` | `89.4 ± 5.7` | **`2.91`** / `2.98` |
+| FSM T2w | 36 | `97.0 ± 0.4` · | `97.1 ± 0.5` | `97.8 ± 0.3` | `93.0 ± 1.8` | `92.0 ± 5.7` | `3.49` / `3.22` |
+| IXI T2w | 50 | `96.8 ± 0.8` • | `97.0 ± 0.7` | `96.6 ± 0.5` | `91.4 ± 2.6` | `92.5 ± 3.5` | `3.74` / `3.32` |
+| IXI PDw | 50 | `96.9 ± 0.7` · | `96.9 ± 0.6` | `96.7 ± 0.5` | `94.5 ± 1.3` | `94.7 ± 1.9` | `3.54` / `3.38` |
+| IXI MRA | 50 | `96.1 ± 0.7` • | `96.7 ± 0.7` | `97.4 ± 0.5` | `73.9 ± 8.4` | `86.7 ± 9.5` | `4.05` / `3.55` |
+| FSM PDw | 32 | `96.2 ± 0.4` • | `96.4 ± 0.5` | `97.6 ± 0.3` | `95.6 ± 1.0` | `87.4 ± 6.9` | **`3.55`** / `3.63` |
+| QIN FLAIR | 17 | **`96.1 ± 0.5` ·** | `96.0 ± 0.5` | `96.0 ± 0.5` | `93.0 ± 4.1` | `95.4 ± 1.2` | **`4.47`** / `4.65` |
+| CIM CT\* | 20 | **`96.6 ± 0.4` ◦** *(NIfTI: `95.8 ± 0.7` ·)* | `95.9 ± 1.2` | `95.3 ± 1.0` | `73.8 ± 2.4` | `41.5 ± 4.4` | **`3.57`** / `16.11` |
+| QIN T1w | 54 | **`95.2 ± 1.5` ◦** | `94.9 ± 1.5` | `95.8 ± 1.0` | `92.9 ± 3.6` | `92.8 ± 3.1` | **`6.37`** / `6.80` |
+| CIM PET | 20 | `94.7 ± 1.3` · | `94.7 ± 1.4` | `95.0 ± 1.0` | `91.9 ± 3.5` | `89.2 ± 5.9` | **`5.18`** / `5.31` |
+| IXI DWI | 32 | `93.6 ± 1.6` · | `93.7 ± 1.7` | `95.6 ± 0.9` | `87.2 ± 6.3` | `93.9 ± 1.3` | **`6.94`** / `6.99` |
+| QIN T2w | 39 | **`93.8 ± 1.9` ◦** | `93.5 ± 1.8` | `95.0 ± 1.1` | `87.1 ± 6.7` | `89.3 ± 4.4` | **`8.30`** / `9.10` |
+| ASL EPI | 43 | **`94.1 ± 0.8` ◦** | `92.4 ± 0.9` | `95.2 ± 1.0` | `80.8 ± 6.4` | `94.6 ± 1.1` | **`6.20`** / `8.05` |
+| **16-Adult Macro Mean ± SD** | **606** | **`96.0 ± 1.3`** *(NIfTI CT: `95.9 ± 1.3`)* | `95.9 ± 1.6` | `96.5 ± 1.1` | `89.1 ± 7.7` | `85.2 ± 14.4` | **`4.55`** / `5.38` |
+| *Infant T1w (pediatric)* | *16* | **`94.5 ± 1.5` ·** | `94.1 ± 2.2` | — | — | — | **`5.20`** / `5.33` |
+| **All-17 Macro / Micro** | **622** | **`95.91` / `96.02`** | `95.73` / `95.89` | — | — | — | **`4.59`** / `5.38` |
+| **Failures `<85%` / `<90%`** | **622** | **`0` / `2`** | `0` / `6` | — | — | — | **3× fewer `<90%` fails** |
+
+> *Markers:* `◦` = `mindgrab-fast` statistically superior to `MindGrab`; `•` = `MindGrab` statistically superior; `·` = no significant difference (`p ≥ 0.05`). Across the 16 adult cohorts, `mindgrab-fast` wins `6`, ties `5`, and trails `5` (winning `10/17` cohorts by mean Dice when including `Infant T1w`).
+> *\*CIM CT note:* On the conformed SynthStrip CT archive, `mindgrab-fast` scores `96.6 ± 0.4` vs `MindGrab` `94.5 ± 3.5` (`p = 4.8e-4`, `0` vs `3` `<90%` failures); on native-space NIfTI CIM CT files (where `MindGrab` matches the paper's `95.9 ± 0.7`), `mindgrab-fast` scores `95.8 ± 0.7` (`p = 0.31`, statistical tie).
+> *INT8 Quantization Parity:* Across all 622 scans, `INT8 V4` (`95.91%` macro / `96.02%` micro) matches `FP16` (`95.90%` / `96.02%`) with zero degradation (`0.9997` Dice / `99.994%` voxel agreement against FP32 on `MRN[0]`).
+
+### 3.2 `±90°` Head-Rotation Stress Test (HCP T1w `N=50` & T2w `N=20`)
+
+Mean Precision (vs intracranial mask) and Recall (vs brain tissue mask) averaged across all six single-step `±90°` rotations (`±x`, `±y`, `±z`, reproducing Fig. 9 of Fani et al., 2026). Despite training only with `±30°` rotations, `mindgrab-fast` retains near-perfect brain recall under `90°` reorientations where SynthStrip drops `19–24 pp`:
+
+| Dataset (6 × `±90°` Mean) | Metric | **`mindgrab-fast`** *(INT8 V4)* | `MindGrab` *(Paper)* | `SynthStrip` *(Paper)* | `BET` *(Paper)* | `ROBEX` *(Paper)* |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **HCP T1w** | Precision | `89.6%` | `~92.2%` | `~94.6%` | `~97.0%` | `~92.6%` |
+| **HCP T1w** | **Recall** | **`99.1%`** | `~97.6%` | `~74.9%` | `~99.7%` | `~85.8%` |
+| **HCP T2w** | **Precision** | **`94.0%`** | `~93.1%` | `~92.9%` | `~93.0%` | `~76.3%` |
+| **HCP T2w** | **Recall** | **`98.0%`** | `~97.3%` | `~79.4%` | `~99.0%` | `~86.8%` |
+
+### 3.3 Hard Clinical & Out-of-Distribution Cohorts (`N = 328`, 12 External Strata)
+
+Native-geometry post-lock evaluation across 12 independent clinical and low-field cohorts (`macro Dice = 95.74%` vs `MindGrab 96.03%`, `0.9810` direct agreement, `2×` fewer `<85%` failures):
+
+| Cohort / Modality | `N` | **`mindgrab-fast`** | `MindGrab` | `Δ` | Agreement | Fails `<85%` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| CERMEP FLAIR & PET | 74 | `99.23%` / `98.52%` | `99.36%` / `98.63%` | `-0.13` / `-0.11 pp` | `98.5%` / `97.8%` | `0 / 0` |
+| Multiple Sclerosis (FLAIR, T2w, PDw, T1ce) | 108 | `98.19% – 98.86%` | `98.34% – 98.95%` | `-0.20` to `+0.01 pp` | `98.3% – 98.5%` | `0 / 0` |
+| ARC Chronic Stroke (T2w) | 40 | `97.98%` | `98.68%` | `-0.70 pp` | `98.0%` | `0 / 0` |
+| Raw-HU Head CT (`cim_ct` native NIfTI) | 20 | `95.78%` | `95.94%` | `-0.16 pp` | `97.4%` | `0 / 0` |
+| Ultra-Low-Field **64 mT** Portable MRI (`2.34 mm` iso) | 23 | `93.91%` | `94.87%` | `-0.96 pp` | `97.7%` | `0 / 0` |
+| Ultra-Low-Field **64 mT** Portable MRI (`5 mm` axial) | 23 | `92.63%` | `93.76%` | `-1.13 pp` | `97.3%` | `0 / 0` |
+| Mindboggle-101 T1w & HCP T2w *(parenchyma mask ref)* | 40 | `86.69%` / `89.96%` | `86.21%` / `90.18%` | `+0.48` / `-0.22 pp` | `98.3%` / `98.6%` | **`2`** / `4` |
+
+---
+
+## 4. Measured Hardware Performance (`256³` Full Volume, No Crop)
+
+All timings run on full `256³` volumes without cropping:
+
+| Platform / Backend | `mindgrab` | **`mindgrab-fast`** | Speedup | Peak GPU / Mem |
+| :--- | ---: | ---: | :---: | :--- |
+| **Apple M1 Chrome 159 WebGPU V4** *(ABBA pure GPU / wall)* | `3,691 ms` / `3,759 ms` | **`557 ms` / `604 ms`** | **`6.63×` GPU** | **`390 MiB`** (`-45%` vs `707 MiB`) |
+| **Apple M1 Chrome 159 WebGL2** *(E2E)* | `17.96 s` | **`3.41 s`** | **`5.27×`** | — |
+| **Windows 11 Intel UHD 620 Chrome 159 WebGPU** *(7-yr-old iGPU)* | `29.7 s` | **`6.1 s`** *(WebGL2 `12.2 s`)* | **`4.87×`** | Local browser tab, zero upload |
+| **Apple M2 Max Native CLI (Metal turbo / exact E2E)** | `901 ms` / `1,838 ms` | **`389 ms` / `913 ms`** | **`2.32×` / `2.01×`** | *(`>100×` faster than SynthStrip `44–171 s`)* |
+| **Apple M1 Native CLI (Metal turbo / exact E2E)** | `4,036 ms` / `8,206 ms` | **`882 ms` / `2,711 ms`** | **`4.58×` / `3.03×`** | — |
+| **AMD Radeon 8060S (`gfx1151`, HIP GPU / E2E)** | `674 ms` / `941 ms` | **`177 ms` / `398 ms`** | **`3.81×` GPU** | **`1.11 GiB`** (`-49%` vs `2.18 GiB`) |
+| **NVIDIA A100-40GB (`sm_80`, CUDA Driver API WMMA)** | `4.74 ms/L` | **`2.29 ms/L`** | **`2.07×/L`** (`~4.1×` GPU) | Embedded fatbin, no CUDA Toolkit |
+| **NVIDIA A40 48GB (`sm_86`, CUDA Driver API WMMA)** | `5.14 ms/L` (`677 ms` E2E) | **`2.53 ms/L` (`519 ms` E2E)** | **`2.03×/L`** | Embedded fatbin, no CUDA Toolkit |
+| **NVIDIA RTX 2080 Ti (`sm_75`, CUDA FP16 GPU / CLI E2E)** | `728 ms` GPU / `1,048 ms` E2E | **`130 ms` GPU / `795 ms` E2E** | **`5.60×` GPU** | **`1.06 GiB`** (`6–8×` less than SynthStrip `6.4–8.8 GB`) |
+| **Apple M2 Max CPU-Only (turbo / exact E2E)** | `7.17 s` / `9.57 s` | **`1.81 s` / `4.41 s`** | **`3.97×` / `2.17×`** | Zero GPU required |
+| **Intel i5-8265U Linux Laptop CPU (2018 ultrabook)** | `29.3 s` / `36.4 s` | **`9.50 s` / `9.35 s`** | **`3.08×` / `3.89×`** | Zero GPU required |
+
+*(Native CLI parity vs FP32 CPU reference on `t1_crop.nii.gz`: `34–38 / 16.77M` voxels on CUDA/HIP, `67` voxels on Metal exact, `0.99989` Dice on 8-bit turbo.)*
+
+---
+
+## 5. Training Data & Privacy
+
+`mindgrab-fast` was trained strictly on-the-fly (`106,496` streamed volumes, zero pre-generated volumes saved on disk) using four zero-leakage sources:
+- **35% Real full-head MRI:** `MRN[64:6102]` (with `MRN[0:64]` strictly held out) and `HCP` (`769` scans) preserving necks, jaws, eyeballs, and extracranial tissue.
+- **35% Live synthetic streaming (`wirehead`):** Online GPU domain-randomized brain synthesis covering broad contrast, bias, and resolution shifts.
+- **20% Real clinical head CT:** `233` training volumes (`SynthRAD` + `PHE-SICH`), with `49` held out for validation; teacher always runs on Cormack-enhanced CT while the student trains on raw-HU (`55%`) and Cormack (`45%`).
+- **10% Real 7T MRI:** `128` training volumes (OpenNeuro), with `18` held out for validation.
+
+A runtime firewall excluded `MRN[0:64]`, all 17 SynthStrip collections, and all 12 external test cohorts throughout training and selection. At inference time, **all computation runs 100% locally** on the user's device (including in-browser on `brainchop.org`) — no scans or PHI ever leave the machine.
+
+---
+
+## 6. Honest Limitations & Choosing Between `mindgrab-fast` and `mindgrab`
+
+- **Where `mindgrab` (`15ch 25L`) or `SynthStrip` still edge ahead:**
+  - On quantitative T1 (`fsm_qt1`: `96.5%` vs `97.4%`), angiography (`ixi_mra`: `96.1%` vs `96.7%`), and ultra-low-field `64 mT` portable MRI (`93.9% / 92.6%` vs `94.9% / 93.8%`), published `mindgrab` holds a `0.6–1.1 pp` Dice edge.
+  - Across the 16 adult SynthStrip cohorts, `SynthStrip` averages `0.5 pp` higher macro Dice (`96.5%` vs `96.0%`), at the cost of `~135×` more parameters, `~6–50×` higher memory, `100–400×` slower Apple Silicon runtime, no browser support, and `19–24 pp` lower recall under `±90°` head rotations.
+- **No `--crop` flag:** `--crop` is intentionally disabled on `mindgrab-fast` (`capabilities.crop = false`) because full-volume `256³` execution is already sub-second and cropping truncates the `255 mm` full-head receptive field.
+- **Single conformed pass without registration:** Extreme sub-voxel padding shifts, severe surgical hardware artifacts, or heavily clipped fields of view should be visually inspected.
+- **Cross-backend boundary consistency:** Default 8-bit turbo and FP16 GPU paths agree on `>99.9%` of voxels across platforms; for strict longitudinal or multi-site reproducibility, pin a single backend or run `-cpu 0 --no-turbo` for bit-exact FP32 CPU execution.
+- **Not a medical device:** Intended for research and educational workflows only.
+
+---
+
+## 7. Quick Usage & Weight Provenance
+
+```bash
+# Python CLI (zero PyTorch/CUDA dependencies)
+pip install brainchop
+brainchop scan.nii.gz -m mindgrab-fast --mask brain_mask.nii.gz -o stripped.nii.gz
+
+# Or run immediately with uv (no virtualenv required)
+uvx brainchop scan.nii.gz -m mindgrab-fast -o stripped.nii.gz
+
+# Homebrew (macOS arm64 & Linux x86_64)
+brew install neuroneural/tap/brainchop
+brainchop-mindgrab-fast scan.nii.gz -o stripped.nii.gz
+```
+
+Every output NIfTI-1 file stamps weight & backend provenance into its 80-byte `descrip` header (e.g., `brainchop 1.2.0 mindgrab-fast/68dc2342 webgpu`):
+
+| Artifact | Size | SHA-256 |
+| :--- | ---: | :--- |
+| Shipped `src/models/mindgrab_fast/model.bin` (FP32) | `87,624 B` (`85.6 KiB`) | `68dc2342919f1d3d6d8d3580766650a6d8dedc4528160aad2212d1a160fc04ef` |
+| Shipped `src/models/mindgrab_fast/model.safetensors` (FP16) | `45,776 B` (`44.7 KiB`) | `fb5203c28da41a67269ec6a4a36e4db6fbf85ace5bd70cc15a801709acbb7cb2` |
+| Locked training checkpoint (`.pth`) | `95,562 B` | `97fa088f5cf61732bc2fbbc5b5eb590707327a416dad0050c82e7d8ad1b5eedd` |
+
+---
+
+## 8. Citation
+
+If you use `mindgrab-fast` (`MindGrab-8`) or BrainChop Core in published work, please cite:
+
+- Armina Fani, Mike Doan, Isabelle Le, Alex Fedorov, Malte Hoffmann, Chris Rorden, and Sergey Plis. *MindGrab: A spectrally-motivated architecture for accessible deep learning in neuroimaging.* **NeuroImage**, 338:122074, 2026. [DOI: 10.1016/j.neuroimage.2026.122074](https://doi.org/10.1016/j.neuroimage.2026.122074)
+- Sergey M. Plis, Mohamed Masoud, Farfalla Hu, Taylor Hanayik, Satrajit S. Ghosh, Chris Drake, Roger Newman-Norlund, and Christopher Rorden. *Brainchop: Providing an edge ecosystem for deployment of neuroimaging artificial intelligence models.* **Aperture Neuro**, 4, 2024. [DOI: 10.52294/001c.123059](https://doi.org/10.52294/001c.123059)

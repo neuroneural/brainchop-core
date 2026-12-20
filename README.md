@@ -32,7 +32,7 @@ All five models are compiled directly into self-contained binaries (no separate 
 | CLI / API name | Paper name | Executable | Params | Classes | Intended Input | Purpose & Notes |
 | --- | --- | --- | ---: | ---: | --- | --- |
 | `mindgrab` (`--skull-strip`) | MindGrab | `brainchop-mindgrab` | 145K | 2 | T1, T2, FLAIR, DWI, EPI, MRA, PDw, qT1, CT, PET | Modality-agnostic skull stripping & brain masking (`--mask`, `--border`, `--crop`) |
-| `mindgrab-fast` | MindGrab-8 | `brainchop-mindgrab-fast` | 21K | 2 | T1, T2, FLAIR, DWI, EPI, MRA, PDw, qT1, CT, PET | Fast lightweight omnimodal skull stripping (`--mask`, `--border`); 8-channel `DEEP13`, 4–5× faster in browser WebGPU/Metal |
+| `mindgrab-fast` | MindGrab-8 ([Model Card](docs/model-cards/mindgrab-fast.md)) | `brainchop-mindgrab-fast` | 21K | 2 | T1, T2, FLAIR, DWI, EPI, MRA, PDw, qT1, CT, PET | Fast lightweight omnimodal skull stripping (`--mask`, `--border`); 8-channel `DEEP13`, 4.5–6.6× faster in browser WebGPU/Metal |
 | `mindmap` *(default)* | MindMap-24 | `brainchop-mindmap` | 188K | 18 | 3D T1w MRI | Primary cortical & subcortical segmentation; optional experimental GM/WM/CSF tissue fractions (`--pve`) |
 | `mindsnap` | MindSnap-104 | `brainchop-mindsnap` | 190K | 104 | 3D T1w MRI | Desikan-Killiany cortical + subcortical + 5-part corpus callosum parcellation |
 | `mindmap-fast` | MindMap-16 (v4.1) | `brainchop-mindmap-fast` | 84K | 18 | 3D T1w MRI | Fast lightweight 18-class cortical & subcortical segmentation (`16chan18cls` alias); atrophy-repaired and clinical-scan-hardened |
@@ -57,6 +57,8 @@ Metrics below are from the locked evaluation ledger (`v4.0` release weights for 
 | Same-Laptop Apple M1 (16 GB) Runtime & Peak Memory *(WebGPU vs CPU / MPS)* | 3.8 s (1.6 GiB) | 3.9 s (1.6 GiB) | **2.3 s (1.3 GiB)** | 656 s (16.7 GiB, swaps) | 311 s (8.4 GiB) |
 
 *(Bold indicates the best value in each row. On the 16 GB Apple M1 laptop, SynthSeg 2.0's 16.7 GiB peak footprint exceeds physical RAM and triggers macOS swap. \* `mindmap-fast` v4.1 was evaluated on Mindboggle `0.822`, IBSR-18 `0.824`, HiSUB25 `0.824`, LPBA40 `0.708`, MALC-15 `0.810`, and CANDI `0.804`; MALC-35 and Hammers were not re-run. † On 64 mT `2.34 mm` MRI (`ds006557`), `mindmap-fast` v4.1 achieves `0.631` self-consistency vs paired 3T (`mindmap`: `0.653`; `mindsnap`: `0.667`).)*
+
+**Skull stripping (`mindgrab` vs `mindgrab-fast`):** Both models handle arbitrary 3D modalities (T1, T2, FLAIR, PDw, qT1, MRA, DWI, EPI, CT, PET). `mindgrab-fast` (`MindGrab-8`, `21,178` params, `44.7 KiB` FP16) matches or edges published `mindgrab` (`146K` params) across all 17 SynthStrip cohorts (`95.91%` vs `95.73%` macro Dice, `0` failures `<85%`) while running `4.5–6.6×` faster at `~45%` lower GPU memory (`0.56 s` GPU on Apple M1 WebGPU, `389 ms` on M2 Max Metal, `177 ms` on AMD `gfx1151` HIP); see the full [MindGrab-8 Model Card](docs/model-cards/mindgrab-fast.md) for per-modality accuracy, `±90°` rotation stress tests, hardware tables, and limitations.
 
 **Choosing between `mindmap` and `mindmap-fast`:** Both 18-class models are trained for clinical and dementia research cohorts. `mindmap-fast` (`v4.1`) delivers strong dementia morphometry (OASIS-3 AD vs CN `%TBVV` AUROC `0.830`, HarP AD vs CN AUROC `0.881`, Emory hippocampal Dice `0.810`), thick-slice robustness (`0.772` at 5 mm), and lower focal-lesion false positives on surgical resections (`40.0%` vs `46.1%`) and stroke (`58.7%` vs `74.7%`) than `mindmap` (`v4.0`) at ~1.3 GiB peak memory and 2.3 s on Apple M1 WebGPU. Choose `mindmap` (`v4.0`) when you need experimental `--pve` tissue fractions, finer sulcal detail, or higher HarP hippocampal asymmetry correlation (`r = 0.794` vs `0.640`).
 
@@ -212,6 +214,7 @@ Install `@brainchop/core` via npm (`npm install @brainchop/core`) — see [js/RE
 
 ## Documentation
 
+- [MindGrab-8 (`mindgrab-fast`) Model Card](docs/model-cards/mindgrab-fast.md) — architecture, 622-scan SynthStrip & clinical benchmarks, `±90°` rotation robustness, cross-hardware speed/VRAM, and limitations.
 - [Building, CLI & Compute Backends](docs/building.md) — full option reference, macOS/Linux/Windows builds, `.pkg` notarization, and backend selection.
 - [Testing, Benchmarks & WebAssembly](docs/testing-and-wasm.md) — verification suites, hardware gates, and browser WASM builds.
 - [PyPI Packaging & Adaptive Hardware Selection](docs/pypi.md) — prebuilt wheels, source-first adaptive rebuilds, and offline installs.

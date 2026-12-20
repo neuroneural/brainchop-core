@@ -118,7 +118,8 @@ native-space reslicing) runs in pure JavaScript + WGSL directly from
 
 Non-conformed trilinear inputs conform in a WGSL compute shader (Q20.44
 fixed-point coordinates; the CPU's double-precision row clip decides the source
-bounds). It falls back to JS for `comply`, same-grid inputs, GPU errors,
+bounds). Its f32 arithmetic can differ from JS by 1 at voxels within ~2e-5 of a
+.5 rounding tie (tens per oblique volume; 0 on axis-aligned 2 mm). It falls back to JS for `comply`, same-grid inputs, GPU errors,
 timeouts, or when the device still holds a pooled inference workspace (keeps
 peak GPU memory flat on warm calls).
 

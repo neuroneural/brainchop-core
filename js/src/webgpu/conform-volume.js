@@ -1934,7 +1934,8 @@ function getConformGpuPipeline(device) {
           });
       return { pipe, bgl };
     })().catch((err) => {
-      conformPipelineCache.delete(device);
+      // A newer compile may have replaced this one after a timeout eviction.
+      if (conformPipelineCache.get(device) === cached) conformPipelineCache.delete(device);
       throw err;
     });
     conformPipelineCache.set(device, cached);

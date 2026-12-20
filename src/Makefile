@@ -1250,7 +1250,7 @@ $(1)_SRCS := $$(COMMON_SOURCES)
 $(1)_OBJS := $$(patsubst %.c,build/$(1)/%.o,$$($(1)_SRCS))
 $(1)_OBJS += build/$(1)/payload.o
 ifeq ($$(METAL),1)
-$(1)_OBJS += build/$(1)/backend_metal.o
+$(1)_OBJS += build/$(1)/backend_metal.o build/$(1)/metal_io.o
 endif
 # A model with no offline module gets no CUDA backend at all, and must not be
 # compiled with -DHAVE_CUDA either: backend.c would reference bc_cuda_backend
@@ -1335,6 +1335,9 @@ build/$(1)/backend_metal.o: backend_metal.mm $$(metal_hdr_$(1)) | build/$(1)
 		-DBC_METAL_HEADER='"$$(metal_hdr_$(1))"' \
 		-DBC_METAL_SYM=$$(metal_sym_$(1)) -DBC_METAL_SYM_UC=$$(metal_uc_$(1)) \
 		-O3 -std=c++17 -fobjc-arc -ffast-math -flto -Wall -Wextra -c $$< -o $$@
+
+build/$(1)/metal_io.o: metal_io.mm metal_io.h | build/$(1)
+	$$(CXX) $$(CPPFLAGS) $$(BC_DEPFLAGS) -O3 -std=c++17 -fobjc-arc -flto -Wall -Wextra -c $$< -o $$@
 
 build/$(1)/backend_cuda.o: backend_cuda.cu backend_cuda_host.h cuda_kernels.cuh cuda_variants.h cuda_geometry.h cuda_geometry_mindmap.h pve_constants.h | build/$(1)
 	$$(NVCC) $$(CPPFLAGS) $$(BC_NVCC_DEPFLAGS) -D$$(sel_$(1))=1 -Imodels/$(1) \

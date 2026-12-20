@@ -1,5 +1,8 @@
 #include "brainchopc.h"
 #include "bc_threads.h"
+#ifdef HAVE_METAL
+#include "metal_io.h"
+#endif
 #include <limits.h>
 #include <math.h>
 #include <stdbool.h>
@@ -480,7 +483,7 @@ static void reslice_rows(void *context, int z_low, int z_high) {
 
 static int do_reslice(nifti_image *nim, const int out_dim[3], const float out_mm[3],
                       mat44 out_affine, mat44 out_to_in, int linear,
-                      const nifti_dmat44 *dst_dmat) {
+                      const nifti_dmat44 *dst_dmat, int to_u8) {
 	if (nim->datatype != DT_FLOAT32 || nim->nx < 1 || nim->ny < 1 || nim->nz < 1)
 		return 1;
 	size_t in_xy, in_n, out_xy, out_n;
@@ -504,6 +507,22 @@ static int do_reslice(nifti_image *nim, const int out_dim[3], const float out_mm
 	}
 	if (same_grid) goto header;
 	float *in = nim->data;
+#ifdef HAVE_METAL
+	/* Experimental, opt-in: fused trilinear + uint8 conform on the GPU. */
+	if (to_u8 && getenv("BRAINCHOPC_METAL_IO") && linear == BC_RESAMPLE_LINEAR && out_n == (size_t)256*256*256) {
+		uint8_t *out8 = nii_malloc(out_n, 1);
+		int in_dim[3] = { (int)nim->nx, (int)nim->ny, (int)nim->nz };
+		if (out8 && !bc_metal_conform_u8(in, in_dim, (const float (*)[4])out_to_in.m, out8)) {
+			free(nim->data);
+			nim->data = out8;
+			nim->datatype = DT_UINT8;
+			nim->nbyper = 1;
+			goto header;
+		}
+		free(out8);
+	}
+#endif
+	(void)to_u8;
 	float *out = nii_malloc(out_n, sizeof(*out));
 	if (!out) return 1;
 	if (linear != BC_RESAMPLE_LABELS) {
@@ -615,7 +634,7 @@ header:
 	return 0;
 }
 
-static int conform_reslice(nifti_image *nim, int ras) {
+static int conform_reslice(nifti_image *nim, int ras, int to_u8) {
 	mat44 primary = dmat_to_mat(nim->qform_code > nim->sform_code ? &nim->qto_xyz : &nim->sto_xyz);
 	mat44 secondary = dmat_to_mat(nim->qform_code > nim->sform_code ? &nim->sto_xyz : &nim->qto_xyz);
 	mat44 in_affine = valid_mat(primary) ? primary : secondary;
@@ -626,19 +645,19 @@ static int conform_reslice(nifti_image *nim, int ras) {
 	conform_xform(in_dim, in_affine, ras, &out_affine);
 	mat44 in_to_out = nifti_mat44_mul(nifti_mat44_inverse(out_affine), in_affine);
 	mat44 out_to_in = nifti_mat44_inverse(in_to_out);
-	return do_reslice(nim, out_dim, out_mm, out_affine, out_to_in, 1, NULL);
+	return do_reslice(nim, out_dim, out_mm, out_affine, out_to_in, 1, NULL, to_u8);
 }
 
 int brainchopc_comply(nifti_image *nim) {
 	if (!nim || nim->datatype != DT_FLOAT32) return 1;
 	scale_intensity_full_range(nim->data, (size_t)nim->nvox);
-	return conform_reslice(nim, 1);
+	return conform_reslice(nim, 1, 0);
 }
 
 int brainchopc_conform(nifti_image *nim) {
 	if (!nim || nim->datatype != DT_FLOAT32) return 1;
 	if (scale_intensity(nim->data, (size_t)nim->nvox)) return 1;
-	return conform_reslice(nim, 0);
+	return conform_reslice(nim, 0, 1);
 }
 
 int brainchopc_reslice(nifti_image *source, const nifti_image *target, int linear) {
@@ -663,7 +682,7 @@ int brainchopc_reslice(nifti_image *source, const nifti_image *target, int linea
 	mat44 out_to_in=nifti_mat44_inverse(in_to_out);
 	int dim[3]={(int)target->nx,(int)target->ny,(int)target->nz};
 	float mm[3]={(float)target->dx,(float)target->dy,(float)target->dz};
-	int status=do_reslice(source,dim,mm,out_affine,out_to_in,linear,&target->sto_xyz);
+	int status=do_reslice(source,dim,mm,out_affine,out_to_in,linear,&target->sto_xyz,0);
 	if(!status) {
 		/* niimath's reference-grid reslice preserves the target header's stored
 		   voxel sizes instead of round-tripping them through the affine. */

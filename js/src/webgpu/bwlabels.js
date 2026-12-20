@@ -108,7 +108,13 @@ export class BWLabeler {
         const prevRuns = scratch.runs
         const prevLen = scratch.runLen
         for (let k = 0; k < prevLen; k += 2) {
-          il.fill(0, prevRuns[k], prevRuns[k + 1])
+          const s = prevRuns[k]
+          let e = prevRuns[k + 1]
+          while (k + 2 < prevLen && prevRuns[k + 2] === e) {
+            k += 2
+            e = prevRuns[k + 1]
+          }
+          il.fill(0, s, e)
         }
       }
     } else {
@@ -130,12 +136,9 @@ export class BWLabeler {
         bw.length >= nvox
           ? new Uint32Array(bw.buffer, bw.byteOffset, nvox >> 2)
           : null
-      let runs = scratch && scratch.runs ? scratch.runs : new Uint32Array(8192)
+      let runs = scratch && scratch.runs ? scratch.runs : new Uint32Array(16384)
       let runsCap = runs.length
       let runLen = 0
-      let n0 = 0
-      let n1 = 0
-      let n2 = 0
       let fgStart = -1
       let fgEnd = -1
       let minSl = nz
@@ -152,58 +155,91 @@ export class BWLabeler {
             if (q === qRowEnd) continue
             r = (q << 2) - rowOff
           }
-          let inRun = false
-          for (; r < nx; r++) {
-            const i = rowOff + r
-            if (u32 && !inRun && (r & 3) === 0 && u32[i >> 2] === 0) {
-              r += 3
-              continue
+          while (r < nx) {
+            if (u32) {
+              while ((r & 3) === 0 && r + 4 <= nx && u32[(rowOff + r) >> 2] === 0) r += 4
             }
-            const val = bw[i]
-            if (val === 0) {
-              if (inRun) {
-                runs[runLen++] = i
-                inRun = false
-              }
-              continue
+            while (r < nx && bw[rowOff + r] === 0) r++
+            if (r >= nx) break
+
+            const s = rowOff + r
+            const val = bw[s]
+            r++
+            while (r < nx && bw[rowOff + r] === val) r++
+            const e = rowOff + r
+
+            if (runLen + 2 > runsCap) {
+              runsCap <<= 1
+              const ext = new Uint32Array(runsCap)
+              ext.set(runs)
+              runs = ext
             }
-            if (!inRun) {
-              if (runLen + 2 > runsCap) {
-                runsCap <<= 1
-                const ext = new Uint32Array(runsCap)
-                ext.set(runs)
-                runs = ext
-              }
-              runs[runLen++] = i
-              inRun = true
-            }
+            runs[runLen++] = s
+            runs[runLen++] = e
+
             if (fgStart < 0) {
-              fgStart = i
+              fgStart = s
               minSl = sl
             }
-            fgEnd = i
+            fgEnd = e - 1
             maxSl = sl
-            let nr_set = 0
-            if (sl > 0 && bw[i - plane] === val) {
-              n0 = il[i - plane]
-              nr_set = 1
+
+            let root = 0
+            if (sl > 0) {
+              let lastLbl = 0
+              for (let i = s - plane, iEnd = e - plane; i < iEnd; i++) {
+                if (bw[i] === val) {
+                  const lbl = il[i]
+                  if (lbl !== lastLbl) {
+                    lastLbl = lbl
+                    let rl = lbl
+                    while (tt[rl - 1] !== rl) {
+                      tt[rl - 1] = tt[tt[rl - 1] - 1]
+                      rl = tt[rl - 1]
+                    }
+                    if (root === 0) {
+                      root = rl
+                    } else if (rl !== root) {
+                      if (rl < root) {
+                        tt[root - 1] = rl
+                        root = rl
+                      } else {
+                        tt[rl - 1] = root
+                      }
+                    }
+                  }
+                }
+              }
             }
-            if (r > 0 && bw[i - 1] === val) {
-              const lbl = il[i - 1]
-              if (nr_set === 0) n0 = lbl
-              else if (nr_set === 1) n1 = lbl
-              else n2 = lbl
-              nr_set++
+            if (c > 0) {
+              let lastLbl = 0
+              for (let i = s - nx, iEnd = e - nx; i < iEnd; i++) {
+                if (bw[i] === val) {
+                  const lbl = il[i]
+                  if (lbl !== lastLbl) {
+                    lastLbl = lbl
+                    let rl = lbl
+                    while (tt[rl - 1] !== rl) {
+                      tt[rl - 1] = tt[tt[rl - 1] - 1]
+                      rl = tt[rl - 1]
+                    }
+                    if (root === 0) {
+                      root = rl
+                    } else if (rl !== root) {
+                      if (rl < root) {
+                        tt[root - 1] = rl
+                        root = rl
+                      } else {
+                        tt[rl - 1] = root
+                      }
+                    }
+                  }
+                }
+              }
             }
-            if (c > 0 && bw[i - nx] === val) {
-              const lbl = il[i - nx]
-              if (nr_set === 0) n0 = lbl
-              else if (nr_set === 1) n1 = lbl
-              else n2 = lbl
-              nr_set++
-            }
-            if (nr_set === 0) {
-              il[i] = label
+
+            if (root === 0) {
+              root = label
               if (label >= ttn) {
                 ttn += kGrowArrayBy
                 const ext = new Uint32Array(ttn)
@@ -212,42 +248,14 @@ export class BWLabeler {
               }
               tt[label - 1] = label
               label++
-            } else {
-              il[i] = n0
-              if (nr_set === 2 && n1 !== n0) {
-                let r0 = n0
-                while (tt[r0 - 1] !== r0) r0 = tt[r0 - 1]
-                let r1 = n1
-                while (tt[r1 - 1] !== r1) r1 = tt[r1 - 1]
-                const ltn = r0 < r1 ? r0 : r1
-                tt[r0 - 1] = ltn
-                tt[r1 - 1] = ltn
-              } else if (nr_set === 3 && (n1 !== n0 || n2 !== n0)) {
-                let r0 = n0
-                while (tt[r0 - 1] !== r0) r0 = tt[r0 - 1]
-                let r1 = n1
-                while (tt[r1 - 1] !== r1) r1 = tt[r1 - 1]
-                let r2 = n2
-                while (tt[r2 - 1] !== r2) r2 = tt[r2 - 1]
-                let ltn = r0 < r1 ? r0 : r1
-                if (r2 < ltn) ltn = r2
-                tt[r0 - 1] = ltn
-                tt[r1 - 1] = ltn
-                tt[r2 - 1] = ltn
-              }
             }
-          }
-          if (inRun) {
-            runs[runLen++] = rowOff + nx
+            il.fill(root, s, e)
           }
         }
       }
       for (let i = 0; i < label - 1; i++) {
-        let j = i
-        while (tt[j] !== j + 1) {
-          j = tt[j] - 1
-        }
-        tt[i] = j + 1
+        const p = tt[i]
+        tt[i] = p === i + 1 ? p : tt[p - 1]
       }
       if (scratch) {
         scratch.tt = tt
@@ -391,18 +399,16 @@ export class BWLabeler {
       for (let rk = 0; rk < runLen; rk += 2) {
         const s = runs[rk]
         const e = runs[rk + 1]
-        for (let i = s; i < e; i++) {
-          const root = tt[il[i] - 1]
-          let mapped = fl[root]
-          if (!mapped) {
-            cl += 1
-            mapped = cl
-            fl[root] = mapped
-            if (ls2bwTmp) ls2bwTmp[mapped] = bw[i]
-          }
-          il[i] = mapped
-          if (sumlsTmp) sumlsTmp[mapped]++
+        const root = tt[il[s] - 1]
+        let mapped = fl[root]
+        if (!mapped) {
+          cl += 1
+          mapped = cl
+          fl[root] = mapped
+          if (ls2bwTmp) ls2bwTmp[mapped] = bw[s]
         }
+        il.fill(mapped, s, e)
+        if (sumlsTmp) sumlsTmp[mapped] += e - s
       }
     } else {
       for (let i = start; i <= end; i++) {
@@ -489,14 +495,14 @@ export class BWLabeler {
     const sliceXY = nx * ny
     // Per-suppressed-component family id (-1 = not yet seen, 0 = unrestricted).
     const useFamily = !!(familyOf && bw)
-    let anySuppressed = false
+    let nSuppressed = 0
+    let maxKept = 0
     for (let c = 1; c <= cl; c++) {
-      if (!kept[c]) {
-        anySuppressed = true
-        break
-      }
+      const kv = kept[c]
+      if (!kv) nSuppressed++
+      else if (kv > maxKept) maxKept = kv
     }
-    if (!anySuppressed) {
+    if (nSuppressed === 0) {
       if (useFamily) {
         console.log(
           `[relabel] 0/0 suppressed components resolved within their own class family` +
@@ -505,6 +511,101 @@ export class BWLabeler {
       }
       return new Uint32Array(cl + 1)
     }
+
+    const meta = labelMetaMap.get(ls)
+    const hasMeta = meta && meta.cl === cl && ls.length === sliceXY * nz
+
+    // Fast flat Uint32Array vote table + O(1) run-level skip for kept components.
+    if (
+      hasMeta &&
+      meta.runs &&
+      maxKept > 0 &&
+      maxKept <= 255 &&
+      nSuppressed * (maxKept + 1) <= 4_194_304
+    ) {
+      const stride = maxKept + 1
+      const supSlot = new Uint32Array(cl + 1)
+      let slotCount = 0
+      for (let c = 1; c <= cl; c++) {
+        if (!kept[c]) supSlot[c] = ++slotCount
+      }
+      const votes = new Uint32Array(slotCount * stride)
+      const compFam = useFamily ? new Int32Array(cl + 1).fill(-1) : null
+      const runs = meta.runs
+      const runLen = meta.runLen
+      for (let rk = 0; rk < runLen; rk += 2) {
+        const s = runs[rk]
+        const c = ls[s]
+        const slot = supSlot[c]
+        if (slot === 0) continue
+        const e = runs[rk + 1]
+        if (useFamily && compFam[c] < 0) {
+          compFam[c] = familyOf(bw[s])
+        }
+        const vBase = (slot - 1) * stride
+        const z = (s / sliceXY) | 0
+        const rem = s - z * sliceXY
+        const y = (rem / nx) | 0
+        let x = rem - y * nx
+        for (let i = s; i < e; i++, x++) {
+          let k
+          if (x > 0 && (k = kept[ls[i - 1]])) votes[vBase + k]++
+          if (x < nx - 1 && (k = kept[ls[i + 1]])) votes[vBase + k]++
+          if (y > 0 && (k = kept[ls[i - nx]])) votes[vBase + k]++
+          if (y < ny - 1 && (k = kept[ls[i + nx]])) votes[vBase + k]++
+          if (z > 0 && (k = kept[ls[i - sliceXY]])) votes[vBase + k]++
+          if (z < nz - 1 && (k = kept[ls[i + sliceXY]])) votes[vBase + k]++
+        }
+      }
+      const winner = new Uint32Array(cl + 1)
+      let familyResolved = 0
+      let touchedCount = 0
+      for (let c = 1; c <= cl; c++) {
+        const slot = supSlot[c]
+        if (slot === 0) continue
+        const vBase = (slot - 1) * stride
+        let anyVote = false
+        for (let k = 1; k <= maxKept; k++) {
+          if (votes[vBase + k] > 0) {
+            anyVote = true
+            break
+          }
+        }
+        if (!anyVote) continue
+        touchedCount++
+        const fam = useFamily ? compFam[c] : 0
+        let best = 0
+        let bestN = 0
+        if (fam > 0) {
+          for (let k = 1; k <= maxKept; k++) {
+            const n = votes[vBase + k]
+            if (n > bestN && familyOf(k) === fam) {
+              bestN = n
+              best = k
+            }
+          }
+          if (best) familyResolved++
+        }
+        if (!best) {
+          for (let k = 1; k <= maxKept; k++) {
+            const n = votes[vBase + k]
+            if (n > bestN) {
+              bestN = n
+              best = k
+            }
+          }
+        }
+        winner[c] = best
+      }
+      if (useFamily) {
+        console.log(
+          `[relabel] ${familyResolved}/${touchedCount} suppressed components resolved within their own class family` +
+            ` (${touchedCount - familyResolved} fell back to the unrestricted neighbour vote)`
+        )
+      }
+      return winner
+    }
+
     const compFam = useFamily ? new Int32Array(cl + 1).fill(-1) : null
     // hist: compId -> Map(class -> contact count)
     const hist = new Map()
@@ -516,8 +617,6 @@ export class BWLabeler {
       }
       h.set(klass, (h.get(klass) || 0) + 1)
     }
-    const meta = labelMetaMap.get(ls)
-    const hasMeta = meta && meta.cl === cl && ls.length === sliceXY * nz
     if (hasMeta && meta.runs) {
       const runs = meta.runs
       const runLen = meta.runLen
@@ -661,11 +760,8 @@ export class BWLabeler {
         if (anyPatch) {
           for (let rk = 0; rk < runLen; rk += 2) {
             const s = runs[rk]
-            const e = runs[rk + 1]
-            for (let i = s; i < e; i++) {
-              const c = ls[i]
-              if (patchFlag[c]) vxs[i] = eff[c]
-            }
+            const c = ls[s]
+            if (patchFlag[c]) vxs.fill(eff[c], s, runs[rk + 1])
           }
         }
         return [mxbw, vxs]
@@ -674,11 +770,8 @@ export class BWLabeler {
       const vxs = outU8 ? new Uint8Array(nvox) : new Uint32Array(nvox)
       for (let rk = 0; rk < runLen; rk += 2) {
         const s = runs[rk]
-        const e = runs[rk + 1]
-        for (let i = s; i < e; i++) {
-          const v = eff[ls[i]]
-          if (v) vxs[i] = v
-        }
+        const v = eff[ls[s]]
+        if (v) vxs.fill(v, s, runs[rk + 1])
       }
       return [mxbw, vxs]
     }
@@ -1070,32 +1163,38 @@ export class BWLabeler {
       for (let rk = 0; rk < runLen; rk += 2) {
         const s = runs[rk]
         const e = runs[rk + 1]
+        const val = bw[s]
+        const myComp = ls[s]
         const sl = (s / plane) | 0
         const rem = s - sl * plane
         const r = (rem / nx) | 0
-        let c0 = rem - r * nx
-        for (let i = s; i < e; i++, c0++) {
-          const val = bw[i]
-          let myComp = 0
-          if (sl > 0) {
-            const vZ = bw[i - plane]
-            if (vZ !== 0 && vZ !== val) {
-              myComp = ls[i]
-              unite(myComp, ls[i - plane])
-            }
-          }
-          if (r > 0) {
-            const vY = bw[i - nx]
+        const c0 = rem - r * nx
+        if (c0 > 0 && bw[s - 1] !== 0) {
+          unite(myComp, ls[s - 1])
+        }
+        if (r > 0) {
+          let lastNb = 0
+          for (let i = s - nx, iEnd = e - nx; i < iEnd; i++) {
+            const vY = bw[i]
             if (vY !== 0 && vY !== val) {
-              if (!myComp) myComp = ls[i]
-              unite(myComp, ls[i - nx])
+              const nb = ls[i]
+              if (nb !== lastNb) {
+                lastNb = nb
+                unite(myComp, nb)
+              }
             }
           }
-          if (c0 > 0) {
-            const vX = bw[i - 1]
-            if (vX !== 0 && vX !== val) {
-              if (!myComp) myComp = ls[i]
-              unite(myComp, ls[i - 1])
+        }
+        if (sl > 0) {
+          let lastNb = 0
+          for (let i = s - plane, iEnd = e - plane; i < iEnd; i++) {
+            const vZ = bw[i]
+            if (vZ !== 0 && vZ !== val) {
+              const nb = ls[i]
+              if (nb !== lastNb) {
+                lastNb = nb
+                unite(myComp, nb)
+              }
             }
           }
         }
@@ -1526,19 +1625,54 @@ export class BWLabeler {
   }
 }
 
-// Reusable flat typed-array scratchpad for largestBinaryComponent26 (16 MiB
-// visited mask + dynamic queue, zeroed selectively by visited indices so warm
-// calls incur zero 64 MiB GC churn and zero full-volume zeroing passes).
-const sharedLcc26Scratch = { visited: null, queue: null };
+// Reusable flat typed-array scratchpad for 26-connected run-length scanline
+// Union-Find (`largestBinaryComponent26`), avoiding 16-64 MiB per-voxel visited/map
+// allocations and full-volume clearing passes.
+const sharedLcc26Scratch = {
+  rowHead: null,
+  runX0: null,
+  runX1: null,
+  parent: null,
+  size: null,
+  keep: null,
+};
 
 export function releaseBwLabelScratch() {
-  sharedLcc26Scratch.visited = null;
-  sharedLcc26Scratch.queue = null;
+  sharedLcc26Scratch.rowHead = null;
+  sharedLcc26Scratch.runX0 = null;
+  sharedLcc26Scratch.runX1 = null;
+  sharedLcc26Scratch.parent = null;
+  sharedLcc26Scratch.size = null;
+  sharedLcc26Scratch.keep = null;
+}
+
+function dsuUnionMinRoot(parent, size, a, b) {
+  let ra = a;
+  while (parent[ra] !== ra) {
+    parent[ra] = parent[parent[ra]];
+    ra = parent[ra];
+  }
+  let rb = b;
+  while (parent[rb] !== rb) {
+    parent[rb] = parent[parent[rb]];
+    rb = parent[rb];
+  }
+  if (ra === rb) return ra;
+  if (ra < rb) {
+    parent[rb] = ra;
+    size[ra] += size[rb];
+    return ra;
+  }
+  parent[ra] = rb;
+  size[rb] += size[ra];
+  return rb;
 }
 
 /**
  * Keep the largest 26-connected nonzero component of a 3D label/mask volume in place.
- * Matches `bwlabel_largest(..., connectivity = 26)` in `src/bwlabel.c`.
+ * Uses streaming interval-overlap run-length 26-connected Union-Find matching
+ * `bwlabel_largest(..., connectivity = 26)` in `src/bwlabel.c` with exact
+ * raster-order tie-breaking (smallest first-voxel linear index wins size ties).
  *
  * @param {Uint8Array|Uint32Array|Float32Array} data
  * @param {number[]} dim - [nx, ny, nz]
@@ -1550,104 +1684,253 @@ export function largestBinaryComponent26(data, dim, binaryOutput = false) {
   const nz = dim[2] | 0;
   const nxy = nx * ny;
   const n = nxy * nz;
-  if (n < 1 || data.length < n) return data;
+  if (nx < 1 || ny < 1 || nz < 1 || n < 1 || data.length < n) return data;
 
-  let fgCount = 0;
-  for (let i = 0; i < n; i++) {
-    if (data[i] > 0) fgCount++;
-  }
-  if (fgCount === 0) return data;
-
-  let visited = sharedLcc26Scratch.visited;
-  if (!visited || visited.length !== n) {
-    visited = new Uint8Array(n);
-    sharedLcc26Scratch.visited = visited;
-  }
-  let queue = sharedLcc26Scratch.queue;
-  if (!queue || queue.length < fgCount) {
-    queue = new Uint32Array(Math.max(fgCount, 1 << 20));
-    sharedLcc26Scratch.queue = queue;
+  const totalRows = ny * nz;
+  let rowHead = sharedLcc26Scratch.rowHead;
+  if (!rowHead || rowHead.length < totalRows + 1) {
+    rowHead = new Uint32Array(totalRows + 1);
+    sharedLcc26Scratch.rowHead = rowHead;
   }
 
-  const is256 = nx === 256 && ny === 256;
-  let totalTail = 0;
-  let bestStart = 0;
-  let bestEnd = 0;
-  let bestCount = 0;
+  let cap = sharedLcc26Scratch.runX0 ? sharedLcc26Scratch.runX0.length : 0;
+  let runX0 = sharedLcc26Scratch.runX0;
+  let runX1 = sharedLcc26Scratch.runX1;
+  let parent = sharedLcc26Scratch.parent;
+  let size = sharedLcc26Scratch.size;
+  if (cap < 16384) {
+    cap = 16384;
+    runX0 = new Uint32Array(cap);
+    runX1 = new Uint32Array(cap);
+    parent = new Uint32Array(cap);
+    size = new Uint32Array(cap);
+    sharedLcc26Scratch.runX0 = runX0;
+    sharedLcc26Scratch.runX1 = runX1;
+    sharedLcc26Scratch.parent = parent;
+    sharedLcc26Scratch.size = size;
+  }
 
-  for (let seed = 0; seed < n; seed++) {
-    if (data[seed] <= 0 || visited[seed] !== 0) continue;
-    const start = totalTail;
-    let head = start;
-    queue[totalTail++] = seed;
-    visited[seed] = 1;
+  const u32 =
+    (data instanceof Uint8Array || data instanceof Uint8ClampedArray) &&
+    (data.byteOffset & 3) === 0 &&
+    (nx & 3) === 0 &&
+    data.byteLength >= n
+      ? new Uint32Array(data.buffer, data.byteOffset, n >>> 2)
+      : null;
 
-    while (head < totalTail) {
-      const p = queue[head++];
-      let x, y, z;
-      if (is256) {
-        z = p >>> 16;
-        y = (p >>> 8) & 255;
-        x = p & 255;
+  let numRuns = 0;
+  rowHead[0] = 1;
+
+  for (let z = 0; z < nz; z++) {
+    const zOff = z * nxy;
+    for (let y = 0; y < ny; y++) {
+      const rowIdx = z * ny + y;
+      const rowOff = zOff + y * nx;
+      let x = 0;
+
+      if (u32) {
+        let q = rowOff >>> 2;
+        const qEnd = (rowOff + nx) >>> 2;
+        while (q < qEnd && u32[q] === 0) q++;
+        if (q === qEnd) {
+          rowHead[rowIdx + 1] = numRuns + 1;
+          continue;
+        }
+        x = (q << 2) - rowOff;
       } else {
-        z = (p / nxy) | 0;
-        const rem = p - z * nxy;
-        y = (rem / nx) | 0;
-        x = rem - y * nx;
+        while (
+          x + 8 <= nx &&
+          !(data[rowOff + x] > 0) &&
+          !(data[rowOff + x + 1] > 0) &&
+          !(data[rowOff + x + 2] > 0) &&
+          !(data[rowOff + x + 3] > 0) &&
+          !(data[rowOff + x + 4] > 0) &&
+          !(data[rowOff + x + 5] > 0) &&
+          !(data[rowOff + x + 6] > 0) &&
+          !(data[rowOff + x + 7] > 0)
+        ) {
+          x += 8;
+        }
+        while (x < nx && !(data[rowOff + x] > 0)) x++;
+        if (x >= nx) {
+          rowHead[rowIdx + 1] = numRuns + 1;
+          continue;
+        }
       }
 
-      const zMin = z > 0 ? -1 : 0;
-      const zMax = z + 1 < nz ? 1 : 0;
-      const yMin = y > 0 ? -1 : 0;
-      const yMax = y + 1 < ny ? 1 : 0;
-      const xMin = x > 0 ? -1 : 0;
-      const xMax = x + 1 < nx ? 1 : 0;
+      // Initialize cursors for the up to 4 previously scanned 26-neighbor rows:
+      // (z, y-1), (z-1, y-1), (z-1, y), (z-1, y+1).
+      let c0 = 0, e0 = 0;
+      if (y > 0) {
+        const p = rowIdx - 1;
+        c0 = rowHead[p];
+        e0 = rowHead[p + 1];
+      }
+      let c1 = 0, e1 = 0;
+      let c2 = 0, e2 = 0;
+      let c3 = 0, e3 = 0;
+      if (z > 0) {
+        const prevBase = rowIdx - ny;
+        c2 = rowHead[prevBase];
+        e2 = rowHead[prevBase + 1];
+        if (y > 0) {
+          c1 = rowHead[prevBase - 1];
+          e1 = rowHead[prevBase];
+        }
+        if (y + 1 < ny) {
+          c3 = rowHead[prevBase + 1];
+          e3 = rowHead[prevBase + 2];
+        }
+      }
 
-      for (let dz = zMin; dz <= zMax; dz++) {
-        const zOff = (z + dz) * nxy;
-        for (let dy = yMin; dy <= yMax; dy++) {
-          const yzOff = zOff + (y + dy) * nx;
-          for (let dx = xMin; dx <= xMax; dx++) {
-            if (dx === 0 && dy === 0 && dz === 0) continue;
-            const q = yzOff + (x + dx);
-            if (data[q] > 0 && visited[q] === 0) {
-              visited[q] = 1;
-              queue[totalTail++] = q;
-            }
+      while (x < nx) {
+        if (u32) {
+          while ((x & 3) === 0 && x + 4 <= nx && u32[(rowOff + x) >>> 2] === 0) x += 4;
+          while (x < nx && data[rowOff + x] === 0) x++;
+        } else {
+          while (
+            x + 4 <= nx &&
+            !(data[rowOff + x] > 0) &&
+            !(data[rowOff + x + 1] > 0) &&
+            !(data[rowOff + x + 2] > 0) &&
+            !(data[rowOff + x + 3] > 0)
+          ) {
+            x += 4;
           }
+          while (x < nx && !(data[rowOff + x] > 0)) x++;
+        }
+        if (x >= nx) break;
+
+        const rx0 = x;
+        x++;
+        if (u32) {
+          while (x < nx && data[rowOff + x] !== 0) x++;
+        } else {
+          while (x < nx && data[rowOff + x] > 0) x++;
+        }
+        const rx1 = x;
+
+        const id = ++numRuns;
+        if (id >= cap) {
+          cap <<= 1;
+          const nx0 = new Uint32Array(cap);
+          const nx1 = new Uint32Array(cap);
+          const np = new Uint32Array(cap);
+          const ns = new Uint32Array(cap);
+          nx0.set(runX0);
+          nx1.set(runX1);
+          np.set(parent);
+          ns.set(size);
+          runX0 = nx0;
+          runX1 = nx1;
+          parent = np;
+          size = ns;
+          sharedLcc26Scratch.runX0 = runX0;
+          sharedLcc26Scratch.runX1 = runX1;
+          sharedLcc26Scratch.parent = parent;
+          sharedLcc26Scratch.size = size;
+        }
+        runX0[id] = rx0;
+        runX1[id] = rx1;
+        parent[id] = id;
+        size[id] = rx1 - rx0;
+
+        let root = id;
+        if (c0 < e0) {
+          while (c0 < e0 && runX1[c0] < rx0) c0++;
+          let k = c0;
+          while (k < e0 && runX0[k] <= rx1) {
+            root = dsuUnionMinRoot(parent, size, root, k);
+            k++;
+          }
+          if (k > c0 + 1) c0 = k - 1;
+        }
+        if (c1 < e1) {
+          while (c1 < e1 && runX1[c1] < rx0) c1++;
+          let k = c1;
+          while (k < e1 && runX0[k] <= rx1) {
+            root = dsuUnionMinRoot(parent, size, root, k);
+            k++;
+          }
+          if (k > c1 + 1) c1 = k - 1;
+        }
+        if (c2 < e2) {
+          while (c2 < e2 && runX1[c2] < rx0) c2++;
+          let k = c2;
+          while (k < e2 && runX0[k] <= rx1) {
+            root = dsuUnionMinRoot(parent, size, root, k);
+            k++;
+          }
+          if (k > c2 + 1) c2 = k - 1;
+        }
+        if (c3 < e3) {
+          while (c3 < e3 && runX1[c3] < rx0) c3++;
+          let k = c3;
+          while (k < e3 && runX0[k] <= rx1) {
+            root = dsuUnionMinRoot(parent, size, root, k);
+            k++;
+          }
+          if (k > c3 + 1) c3 = k - 1;
+        }
+      }
+
+      rowHead[rowIdx + 1] = numRuns + 1;
+    }
+  }
+
+  if (numRuns === 0) return data;
+
+  let bestRoot = 0;
+  let bestCount = 0;
+  let rootCount = 0;
+  for (let r = 1; r <= numRuns; r++) {
+    if (parent[r] === r) {
+      rootCount++;
+      if (size[r] > bestCount) {
+        bestCount = size[r];
+        bestRoot = r;
+      }
+    }
+  }
+
+  if (rootCount === 1 && !binaryOutput) {
+    return data;
+  }
+
+  let keep = sharedLcc26Scratch.keep;
+  if (!keep || keep.length < numRuns + 1) {
+    keep = new Uint8Array(Math.max(cap, numRuns + 1));
+    sharedLcc26Scratch.keep = keep;
+  }
+  for (let id = 1; id <= numRuns; id++) {
+    const p = parent[id];
+    keep[id] = p === id ? (id === bestRoot ? 1 : 0) : keep[p];
+  }
+
+  if (binaryOutput) {
+    for (let rowIdx = 0; rowIdx < totalRows; rowIdx++) {
+      const sId = rowHead[rowIdx];
+      const eId = rowHead[rowIdx + 1];
+      if (sId === eId) continue;
+      const rowOff = rowIdx * nx;
+      for (let id = sId; id < eId; id++) {
+        data.fill(keep[id], rowOff + runX0[id], rowOff + runX1[id]);
+      }
+    }
+  } else {
+    for (let rowIdx = 0; rowIdx < totalRows; rowIdx++) {
+      const sId = rowHead[rowIdx];
+      const eId = rowHead[rowIdx + 1];
+      if (sId === eId) continue;
+      const rowOff = rowIdx * nx;
+      for (let id = sId; id < eId; id++) {
+        if (!keep[id]) {
+          data.fill(0, rowOff + runX0[id], rowOff + runX1[id]);
         }
       }
     }
-
-    const compCount = totalTail - start;
-    if (compCount > bestCount) {
-      bestCount = compCount;
-      bestStart = start;
-      bestEnd = totalTail;
-    }
   }
 
-  for (let k = 0; k < bestStart; k++) {
-    const idx = queue[k];
-    visited[idx] = 0;
-    data[idx] = 0;
-  }
-  if (binaryOutput) {
-    for (let k = bestStart; k < bestEnd; k++) {
-      const idx = queue[k];
-      visited[idx] = 0;
-      data[idx] = 1;
-    }
-  } else {
-    for (let k = bestStart; k < bestEnd; k++) {
-      visited[queue[k]] = 0;
-    }
-  }
-  for (let k = bestEnd; k < totalTail; k++) {
-    const idx = queue[k];
-    visited[idx] = 0;
-    data[idx] = 0;
-  }
   return data;
 }
 

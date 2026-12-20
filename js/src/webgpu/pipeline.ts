@@ -603,6 +603,23 @@ function quantizeFractionToU8(values: Float32Array): Uint8Array {
   return out
 }
 
+function hasNonZeroU8(data: Uint8Array): boolean {
+  const n = data.length
+  let tailStart = 0
+  if ((data.byteOffset & 3) === 0 && n >= 4) {
+    const qLen = n >>> 2
+    const u32 = new Uint32Array(data.buffer, data.byteOffset, qLen)
+    for (let q = 0; q < qLen; q++) {
+      if (u32[q] !== 0) return true
+    }
+    tailStart = qLen << 2
+  }
+  for (let i = tailStart; i < n; i++) {
+    if (data[i] !== 0) return true
+  }
+  return false
+}
+
 function validateNonZeroFloat32(values: Float32Array, name: string, log: string[], record: (line: string) => void): void {
   let sum = 0
   for (let i = 0; i < values.length; i++) {
@@ -658,7 +675,7 @@ export async function runWebGpuSegment(request: WebGpuSegmentRequest): Promise<W
   }
 
   // 2. Conform to 256^3 1mm LIA uint8 (fHigh = 0.98, optional CT Cormack & comply;
-  //    constant / all-NaN rejection fused into the single decode pass)
+  //    constant / all-NaN rejection & 256-bin uint8 histogram fused into the decode pass)
   reportProgress('conform', 0.15, { message: 'Conforming volume to 256^3' })
   let conformed
   try {
@@ -688,19 +705,19 @@ export async function runWebGpuSegment(request: WebGpuSegmentRequest): Promise<W
   const conformedImg = conformed.img as Uint8Array
   reportProgress('conform', 0.25)
 
-  // 3. Normalization parameters (matching src/models/*/model_def.h)
+  // 3. Normalization parameters from fused 256-bin conform histogram (matching src/models/*/model_def.h)
   reportProgress('preprocess', 0.25, { message: 'Computing intensity quantiles' })
   let normOffset: number
   let normRange: number
   let normClamp: boolean
   if (canonical === 'mindgrab') {
-    const { qmin, qmax } = computeLinearQuantiles(conformedImg, 0.02, 0.98)
+    const { qmin, qmax } = computeLinearQuantiles(conformedImg, 0.02, 0.98, conformed.hist)
     normOffset = qmin
     const denom = qmax - qmin + 0.001
     normRange = denom > 0 ? denom : 1
     normClamp = true
   } else {
-    const { qmin, qmax } = computeQuantiles(conformedImg, 0.05, 0.95)
+    const { qmin, qmax } = computeQuantiles(conformedImg, 0.05, 0.95, conformed.hist)
     normOffset = qmin
     const denom = qmax - qmin
     normRange = denom > 0 ? denom : 1
@@ -747,11 +764,7 @@ export async function runWebGpuSegment(request: WebGpuSegmentRequest): Promise<W
     ]
 
     if (canonical === 'mindgrab') {
-      let hasFg = false
-      for (let i = 0; i < CONFORM_NVOX; i++) {
-        if (rawLabels[i] > 0) { hasFg = true; break }
-      }
-      if (!hasFg) {
+      if (!hasNonZeroU8(rawLabels)) {
         const msg = 'mindgrab: the network found no brain; check the input contrast'
         record(msg)
         throw new BrainchopError('inference-failed', msg, log)
@@ -789,12 +802,11 @@ export async function runWebGpuSegment(request: WebGpuSegmentRequest): Promise<W
         nativeMask = resliced.img as Uint8Array
       }
 
-      // Optional binary mask NIfTI (matches write_mask in src/brainchopc.c:346-370)
+      // Optional binary mask NIfTI (matches write_mask in src/brainchopc.c:346-370);
+      // cleanup/dilation emit {0, 1} and nearest-neighbor reslice preserves them.
       let maskBytes: Uint8Array | undefined
       if (request.mask || request.borderMm !== undefined) {
-        const binMask = new Uint8Array(nativeMask.length)
-        for (let i = 0; i < nativeMask.length; i++) binMask[i] = nativeMask[i] > 0 ? 1 : 0
-        maskBytes = writeNifti1(orig.header, binMask, {
+        maskBytes = writeNifti1(orig.header, nativeMask, {
           datatypeCode: NIFTI_DT.UINT8,
           sclSlope: 1,
           sclInter: 0,
@@ -827,11 +839,7 @@ export async function runWebGpuSegment(request: WebGpuSegmentRequest): Promise<W
     }
 
     // Categorical label models (mindmap-fast / 16chan18cls, mindmap, mindsnap)
-    let foreground = 0
-    for (let i = 0; i < CONFORM_NVOX; i++) {
-      if (rawLabels[i] !== 0) foreground++
-    }
-    if (foreground === 0) {
+    if (!hasNonZeroU8(rawLabels)) {
       const msg = `brainchop-core: categorical foreground is 0/${CONFORM_NVOX} voxels; segmentation is empty`
       record(msg)
       throw new BrainchopError('inference-failed', msg, log)
@@ -990,10 +998,11 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
     )
   }
 
-  // 2. Conform to 256^3 1mm LIA uint8 (fHigh = 0.98; constant rejection fused)
+  // 2. Conform to 256^3 1mm LIA uint8 (fHigh = 0.98; constant rejection & 256-bin histogram fused)
   reportProgress('conform', 0.15, { message: 'Conforming volume to 256^3' })
   let conformedAffine: number[]
   let conformedImg: Uint8Array | null
+  let conformedHist: Uint32Array | null
   try {
     const conformed = conformVolumeData({
       img: orig.data,
@@ -1012,6 +1021,7 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
     })
     conformedAffine = conformed.affine
     conformedImg = conformed.img as Uint8Array
+    conformedHist = conformed.hist
   } catch (err) {
     await weightsPromise.catch(() => {})
     throw new BrainchopError(
@@ -1022,10 +1032,12 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
   }
   reportProgress('conform', 0.25)
 
-  // 3. Quantile normalization (0.05..0.95); defer allocating the 64 MiB
-  //    float32 intensity volume until after WebGPU inference releases its workspace.
+  // 3. Quantile normalization (0.05..0.95) from fused 256-bin conform histogram;
+  //    defer allocating the 64 MiB float32 intensity volume until after WebGPU
+  //    inference releases its workspace.
   reportProgress('preprocess', 0.25, { message: 'Computing intensity quantiles' })
-  const { qmin, qmax } = computeQuantiles(conformedImg, 0.05, 0.95)
+  const { qmin, qmax } = computeQuantiles(conformedImg, 0.05, 0.95, conformedHist)
+  conformedHist = null
   const normOffset = qmin
   const normRange = qmax - qmin > 0 ? qmax - qmin : 1
   reportProgress('preprocess', 0.30)

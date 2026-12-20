@@ -2,7 +2,8 @@ export declare const DISPLAY_CONFORM_FHIGH: number
 export declare const INFERENCE_CONFORM_FHIGH: number
 export declare function hounsfieldToCormackInPlace(vol: Float32Array): void
 export declare function scaleIntensityFullRangeInPlace(vol: Float32Array): void
-export declare function conformVolumeData(params: {
+
+export interface ConformVolumeParams {
   img: ArrayBuffer | ArrayBufferView
   datatypeCode: number
   dims: number[]
@@ -17,9 +18,13 @@ export declare function conformVolumeData(params: {
   ct?: boolean
   comply?: boolean
   rejectConstant?: boolean
-}): {
+}
+
+export interface ConformVolumeResult {
   img: Uint8Array | Float32Array
+  hist: Uint32Array | null
   inferenceImg?: Uint8Array | null
+  inferenceHist?: Uint32Array | null
   dims: number[]
   pixDims: number[]
   affine: number[]
@@ -30,3 +35,5 @@ export declare function conformVolumeData(params: {
   calMin: number
   calMax: number
 }
+
+export declare function conformVolumeData(params: ConformVolumeParams): ConformVolumeResult

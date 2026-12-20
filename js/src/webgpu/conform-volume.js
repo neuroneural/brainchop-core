@@ -7,20 +7,27 @@
  * in the same pass for model inference — matching `brainchopC/src/conform.c`
  * and training (`q_drop_nz = 0.02`) so bright scalp fat / coil flare (1–1.5%
  * at 4–8×) cannot crush brain contrast or blow up GroupNorm variance:
- *   1. Decode scalar input with scl_slope / scl_inter and replace NaN/Inf with 0.
+ *   1. Single-pass fused decode + NaN sanitization + constant-volume check +
+ *      min/max/nz/nltz (with zero-allocation 256-bin / 65536-bin LUT fast paths
+ *      for 8-bit and 16-bit integer inputs).
  *   2. Floor rare negative ringing (< 2% negative voxels) to 0 so background air
  *      stays pure black instead of lifting to gray, and compute upper clips from
  *      a single 1000-bin histogram (f_high = 0.999 display, 0.98 inference).
  *   3. Reslice to 256³ isotropic 1 mm (FreeSurfer LIA by default, or RAS when
- *      toRAS is true), short-circuiting when already on the target grid.
- *   4. Round and clamp directly to uint8 [0..255] (saving 64 MiB peak RAM vs
- *      an intermediate Float32Array(256³)), or preserve float32 when asFloat32 is true.
+ *      toRAS is true), short-circuiting when already on the target grid, with
+ *      exact row-level valid-bounds clipping, axis-aligned/orthogonal inner-loop
+ *      specializations.
+ *   4. Round and clamp directly to uint8 [0..255] while fusing the exact 256-bin
+ *      output uint8 histogram (`hist`) so downstream quantile normalization runs
+ *      in O(256) (~0 ms) without rescanning 16.77M voxels.
  *
- * Pure JS (no Worker/DOM dependency) so both Web Workers and Node tests can run it.
+ * Pure JS (no Worker/DOM/WASM dependency) so Web Workers,
+ * browsers, and Node tests all run identically.
  */
 
 const CONFORM_DIM = 256;
-const CONFORM_NVOX = CONFORM_DIM * CONFORM_DIM * CONFORM_DIM;
+const CONFORM_PLANE = CONFORM_DIM * CONFORM_DIM;
+const CONFORM_NVOX = CONFORM_DIM * CONFORM_PLANE;
 
 export const DISPLAY_CONFORM_FHIGH = 0.999;
 export const INFERENCE_CONFORM_FHIGH = 0.98;
@@ -35,13 +42,13 @@ export function hounsfieldToCormackInPlace(vol) {
   const minimum = -1000.0;
   const darkUnits = 900.0;
   const midUnits = 200.0;
-  const scaleRatio = 10.0;
+  const boostScale = 9.0; // scaleRatio (10.0) - 1.0
   for (let i = 0; i < vol.length; i++) {
     const v = vol[i];
     const value = (v > minimum ? v : minimum) - minimum;
     const shifted = value - darkUnits;
     const boost = shifted <= 0 ? 0 : shifted >= midUnits ? midUnits : shifted;
-    vol[i] = Math.fround(value + boost * (scaleRatio - 1.0));
+    vol[i] = Math.fround(value + boost * boostScale);
   }
 }
 
@@ -110,8 +117,6 @@ export function isVolumeConformed(vol) {
 /**
  * Identity-bound cache holding at most one 0–98% conformed uint8 inference
  * buffer paired to the active display base volume (`nv1.volumes[0]`).
- * Releases the buffer as soon as the base volume changes and falls back to
- * `volume.img` when the loaded volume is already conformed (zero overhead).
  */
 export function createInferenceInputCache() {
   let entry = null; // { volume, img }
@@ -186,7 +191,6 @@ function isValidAffine(m) {
 
 /**
  * Invert an affine 4x4 row-major matrix (bottom row [0, 0, 0, 1]).
- * Uses double-precision cofactor inversion of the upper-left 3x3 linear block.
  */
 function invertAffine4x4(m) {
   const a00 = m[0], a01 = m[1], a02 = m[2], a03 = m[3];
@@ -261,7 +265,6 @@ export function computeConformAffine(nx, ny, nz, inAffine, toRAS = false) {
       0, 0, 0, 1,
     ];
   }
-  // FreeSurfer conformed LIA orientation: [-1,0,0; 0,0,1; 0,-1,0]
   return [
     -1, 0, 0, cx + half,
     0, 0, 1, cy - half,
@@ -270,9 +273,46 @@ export function computeConformAffine(nx, ny, nz, inAffine, toRAS = false) {
   ];
 }
 
+function isConformSameGrid(nx, ny, nz, outToIn) {
+  if (nx !== CONFORM_DIM || ny !== CONFORM_DIM || nz !== CONFORM_DIM) return false;
+  for (let r = 0; r < 3; r++) {
+    const r4 = r * 4;
+    let shift = Math.abs(outToIn[r4 + 3]);
+    for (let c = 0; c < 3; c++) {
+      shift += Math.abs(outToIn[r4 + c] - (r === c ? 1 : 0)) * (CONFORM_DIM - 1);
+    }
+    if (shift >= 1e-3) return false;
+  }
+  return true;
+}
+
 function clampScaledF32(v, srcMin, scale) {
   const scaled = scale * (v - srcMin);
   return scaled <= 0 ? 0 : scaled >= 255 ? 255 : Math.fround(scaled);
+}
+
+function buildHistogram1000FromFloatVol(vol, n, rawMin, rawMax, nz, nltz) {
+  let srcMin = rawMin;
+  let flooredNegative = false;
+  if (srcMin < 0 && (100 * nltz) / n < 2.0) {
+    srcMin = 0;
+    flooredNegative = true;
+  }
+
+  const binSize = Math.fround((rawMax - srcMin) / 1000);
+  if (!(binSize > 0)) {
+    return { n, rawMin, rawMax, srcMin, nz, flooredNegative, binSize: 0, hist: null };
+  }
+
+  const invBinSize = 1 / binSize;
+  const hist = new Uint32Array(1000);
+  for (let i = 0; i < n; i++) {
+    const raw = Math.fround((vol[i] - srcMin) * invBinSize);
+    const bin = raw <= 0 ? 0 : raw >= 999 ? 999 : raw | 0;
+    hist[bin]++;
+  }
+
+  return { n, rawMin, rawMax, srcMin, nz, flooredNegative, binSize, hist };
 }
 
 function analyzeIntensityDistribution(vol) {
@@ -306,26 +346,7 @@ function analyzeIntensityDistribution(vol) {
     if (v < 0) nltz++;
   }
 
-  let srcMin = rawMin;
-  let flooredNegative = false;
-  if (srcMin < 0 && (100 * nltz) / n < 2.0) {
-    srcMin = 0;
-    flooredNegative = true;
-  }
-
-  const binSize = Math.fround((rawMax - srcMin) / 1000);
-  if (!(binSize > 0)) {
-    return { n, rawMin, rawMax, srcMin, nz, flooredNegative, binSize: 0, hist: null };
-  }
-
-  const hist = new Uint32Array(1000);
-  for (let i = 0; i < n; i++) {
-    const raw = Math.fround((vol[i] - srcMin) / binSize);
-    const bin = raw <= 0 ? 0 : raw >= 999 ? 999 : Math.trunc(raw);
-    hist[bin]++;
-  }
-
-  return { n, rawMin, rawMax, srcMin, nz, flooredNegative, binSize, hist };
+  return buildHistogram1000FromFloatVol(vol, n, rawMin, rawMax, nz, nltz);
 }
 
 function resolveUpperClipScale(stats, fHigh = DISPLAY_CONFORM_FHIGH) {
@@ -361,26 +382,30 @@ function resolveUpperClipScale(stats, fHigh = DISPLAY_CONFORM_FHIGH) {
 
 function applyScaleInPlace(vol, info) {
   const n = vol.length;
+  let minScaled = Infinity;
   if (info.degenerate) {
     for (let i = 0; i < n; i++) {
       const v = vol[i];
-      vol[i] = v <= 0 ? 0 : v >= 255 ? 255 : v;
+      const sv = v <= 0 ? 0 : v >= 255 ? 255 : v;
+      vol[i] = sv;
+      if (sv < minScaled) minScaled = sv;
     }
-    return;
+    return n > 0 ? minScaled : 0;
   }
   const { srcMin, scale } = info;
   for (let i = 0; i < n; i++) {
     const scaled = scale * (vol[i] - srcMin);
-    vol[i] = scaled <= 0 ? 0 : scaled >= 255 ? 255 : scaled;
+    const sv = scaled <= 0 ? 0 : scaled >= 255 ? 255 : scaled;
+    vol[i] = sv;
+    if (sv < minScaled) minScaled = sv;
   }
+  return n > 0 ? Math.fround(minScaled) : 0;
 }
 
 /**
  * In-place intensity rescale:
  *   - Floors src_min to 0 when < 2% of voxels are negative (suppressing Gibbs/air ringing).
- *   - Clips the upper tail of non-zero voxels via a 1000-bin histogram (default f_high = 0.999,
- *     matching FreeSurfer mri_convert --conform so clean scans never saturate white matter;
- *     pass fHigh = 0.98 for brainchopC/niimath inference parity).
+ *   - Clips the upper tail of non-zero voxels via a 1000-bin histogram.
  *   - Linearly rescales and clamps into [0, 255] in Float32.
  *
  * @param {Float32Array} vol - Finite float32 voxel array modified in place.
@@ -403,29 +428,525 @@ export function scaleIntensityConform(vol, fHigh = DISPLAY_CONFORM_FHIGH) {
 }
 
 /**
- * Conform a 3D NIfTI volume to 256³ isotropic 1 mm LIA (or RAS) uint8.
- *
- * When `inferenceFHigh` is provided (with `asFloat32 = false`), computes both
- * the display volume (`fHigh`, default 0.999) and a coil-flare-safe inference
- * volume (`inferenceFHigh`, e.g. 0.98) from the same decoded volume and
- * histogram in a single spatial pass with zero extra Float32Array copies.
- * When both clips yield the exact same scale, `inferenceImg` is `null`
- * (signaling that `img` itself already matches `inferenceFHigh`).
- *
- * @param {object} params
- * @param {ArrayBuffer|ArrayLike<number>} params.img
- * @param {number} params.datatypeCode
- * @param {number[]} params.dims - NIfTI dims array [ndim, nx, ny, nz, ...]
- * @param {number[]} params.affine - 16-element row-major affine (or 4x4 nested array)
- * @param {number} [params.sclSlope=1]
- * @param {number} [params.sclInter=0]
- * @param {boolean} [params.toRAS=false]
- * @param {boolean} [params.isLinear=true]
- * @param {boolean} [params.asFloat32=false]
- * @param {number} [params.fHigh=0.999]
- * @param {number|null} [params.inferenceFHigh=null]
+ * Clip inner X loop [0..255] to the exact valid trilinear range where
+ * `0 <= Math.floor(x * m_r0 + b_r) < limit_r` for all 3 source axes.
+ * Uses a ±1 voxel analytical guard followed by exact endpoint trimming so
+ * floating-point roundoff can never drop or include an out-of-bounds voxel.
  */
-export function conformVolumeData({
+function clipConformLinearX1D(b, m, limit) {
+  if (limit <= 0) return [1, 0];
+  if (m === 0) {
+    const ib = Math.floor(b);
+    return ib >= 0 && ib < limit ? [0, CONFORM_DIM - 1] : [1, 0];
+  }
+  let t0 = (-b) / m;
+  let t1 = (limit - b) / m;
+  if (t0 > t1) {
+    const tmp = t0;
+    t0 = t1;
+    t1 = tmp;
+  }
+  let x0 = Math.max(0, Math.floor(t0) - 1);
+  let x1 = Math.min(CONFORM_DIM - 1, Math.ceil(t1) + 1);
+  while (x0 <= x1) {
+    const ix = Math.floor(x0 * m + b);
+    if (ix >= 0 && ix < limit) break;
+    x0++;
+  }
+  while (x1 >= x0) {
+    const ix = Math.floor(x1 * m + b);
+    if (ix >= 0 && ix < limit) break;
+    x1--;
+  }
+  return [x0, x1];
+}
+
+function clipConformLinearX3D(bx, by, bz, m00, m10, m20, nxM1, nyM1, nzM1) {
+  if (nxM1 <= 0 || nyM1 <= 0 || nzM1 <= 0) return [1, 0];
+  let x0 = 0;
+  let x1 = CONFORM_DIM - 1;
+
+  if (m00 === 0) {
+    const ix = Math.floor(bx);
+    if (ix < 0 || ix >= nxM1) return [1, 0];
+  } else {
+    let t0 = (-bx) / m00;
+    let t1 = (nxM1 - bx) / m00;
+    if (t0 > t1) { const tmp = t0; t0 = t1; t1 = tmp; }
+    const a = Math.floor(t0) - 1;
+    const b = Math.ceil(t1) + 1;
+    if (a > x0) x0 = a;
+    if (b < x1) x1 = b;
+    if (x0 > x1) return [1, 0];
+  }
+
+  if (m10 === 0) {
+    const iy = Math.floor(by);
+    if (iy < 0 || iy >= nyM1) return [1, 0];
+  } else {
+    let t0 = (-by) / m10;
+    let t1 = (nyM1 - by) / m10;
+    if (t0 > t1) { const tmp = t0; t0 = t1; t1 = tmp; }
+    const a = Math.floor(t0) - 1;
+    const b = Math.ceil(t1) + 1;
+    if (a > x0) x0 = a;
+    if (b < x1) x1 = b;
+    if (x0 > x1) return [1, 0];
+  }
+
+  if (m20 === 0) {
+    const iz = Math.floor(bz);
+    if (iz < 0 || iz >= nzM1) return [1, 0];
+  } else {
+    let t0 = (-bz) / m20;
+    let t1 = (nzM1 - bz) / m20;
+    if (t0 > t1) { const tmp = t0; t0 = t1; t1 = tmp; }
+    const a = Math.floor(t0) - 1;
+    const b = Math.ceil(t1) + 1;
+    if (a > x0) x0 = a;
+    if (b < x1) x1 = b;
+    if (x0 > x1) return [1, 0];
+  }
+
+  while (x0 <= x1) {
+    const ix = Math.floor(x0 * m00 + bx);
+    const iy = Math.floor(x0 * m10 + by);
+    const iz = Math.floor(x0 * m20 + bz);
+    if (ix >= 0 && ix < nxM1 && iy >= 0 && iy < nyM1 && iz >= 0 && iz < nzM1) break;
+    x0++;
+  }
+  while (x1 >= x0) {
+    const ix = Math.floor(x1 * m00 + bx);
+    const iy = Math.floor(x1 * m10 + by);
+    const iz = Math.floor(x1 * m20 + bz);
+    if (ix >= 0 && ix < nxM1 && iy >= 0 && iy < nyM1 && iz >= 0 && iz < nzM1) break;
+    x1--;
+  }
+  return [x0, x1];
+}
+
+function resliceTrilinearFloatToU8OrF32(vol, nx, ny, nz, outToIn, outImg, asFloat32, fillVal, outHist256) {
+  let fillU8 = 0;
+  if (fillVal !== 0) {
+    if (asFloat32) {
+      outImg.fill(fillVal * (1 / 255));
+    } else {
+      fillU8 = Math.min(255, Math.max(0, Math.round(fillVal)));
+      if (fillU8 !== 0) outImg.fill(fillU8);
+    }
+  }
+
+  const m00 = outToIn[0], m01 = outToIn[1], m02 = outToIn[2], m03 = outToIn[3];
+  const m10 = outToIn[4], m11 = outToIn[5], m12 = outToIn[6], m13 = outToIn[7];
+  const m20 = outToIn[8], m21 = outToIn[9], m22 = outToIn[10], m23 = outToIn[11];
+  const nxy = nx * ny;
+  const nxM1 = nx - 1;
+  const nyM1 = ny - 1;
+  const nzM1 = nz - 1;
+  const inv255 = 1 / 255;
+  let written = 0;
+
+  if (!asFloat32 && m10 === 0 && m20 === 0) {
+    // Fast orthogonal specialization: Conform X maps purely along source X (RAS/LAS/LIA/RIA/LPS/RPS).
+    for (let z = 0; z < CONFORM_DIM; z++) {
+      const zOut = z * CONFORM_PLANE;
+      const zx = z * m02 + m03;
+      const zy = z * m12 + m13;
+      const zz = z * m22 + m23;
+      for (let y = 0; y < CONFORM_DIM; y++) {
+        const by = y * m11 + zy;
+        const iy = Math.floor(by);
+        if (iy < 0 || iy >= nyM1) continue;
+        const bz = y * m21 + zz;
+        const iz = Math.floor(bz);
+        if (iz < 0 || iz >= nzM1) continue;
+        const bx = y * m01 + zx;
+        const [x0, x1] = clipConformLinearX1D(bx, m00, nxM1);
+        if (x0 > x1) continue;
+
+        const dy = by - iy;
+        const dz = bz - iz;
+        const wy0 = 1 - dy;
+        const wz0 = 1 - dz;
+        const row00 = iy * nx + iz * nxy;
+        const row10 = row00 + nx;
+        const row01 = row00 + nxy;
+        const row11 = row01 + nx;
+        let outIdx = zOut + y * CONFORM_DIM + x0;
+        for (let x = x0; x <= x1; x++, outIdx++) {
+          const fxp = x * m00 + bx;
+          const ix = Math.floor(fxp);
+          const dx = fxp - ix;
+          const wx0 = 1 - dx;
+          const v00 = vol[row00 + ix] * wx0 + vol[row00 + ix + 1] * dx;
+          const v10 = vol[row10 + ix] * wx0 + vol[row10 + ix + 1] * dx;
+          const v01 = vol[row01 + ix] * wx0 + vol[row01 + ix + 1] * dx;
+          const v11 = vol[row11 + ix] * wx0 + vol[row11 + ix + 1] * dx;
+          const vf = Math.fround((v00 * wy0 + v10 * dy) * wz0 + (v01 * wy0 + v11 * dy) * dz);
+          const q = vf <= 0 ? 0 : vf >= 255 ? 255 : (vf + 0.5) | 0;
+          outImg[outIdx] = q;
+          outHist256[q]++;
+        }
+        written += x1 - x0 + 1;
+      }
+    }
+    outHist256[fillU8] += CONFORM_NVOX - written;
+    return;
+  }
+
+  if (!asFloat32 && m00 === 0 && m20 === 0) {
+    // Fast orthogonal specialization: Conform X maps purely along source Y (sagittal PIL/PIR/ASL/ASR).
+    for (let z = 0; z < CONFORM_DIM; z++) {
+      const zOut = z * CONFORM_PLANE;
+      const zx = z * m02 + m03;
+      const zy = z * m12 + m13;
+      const zz = z * m22 + m23;
+      for (let y = 0; y < CONFORM_DIM; y++) {
+        const bx = y * m01 + zx;
+        const ix = Math.floor(bx);
+        if (ix < 0 || ix >= nxM1) continue;
+        const bz = y * m21 + zz;
+        const iz = Math.floor(bz);
+        if (iz < 0 || iz >= nzM1) continue;
+        const by = y * m11 + zy;
+        const [x0, x1] = clipConformLinearX1D(by, m10, nyM1);
+        if (x0 > x1) continue;
+
+        const dx = bx - ix;
+        const wx0 = 1 - dx;
+        const dz = bz - iz;
+        const wz0 = 1 - dz;
+        const xz0 = ix + iz * nxy;
+        const xz1 = xz0 + nxy;
+        let outIdx = zOut + y * CONFORM_DIM + x0;
+        for (let x = x0; x <= x1; x++, outIdx++) {
+          const fyp = x * m10 + by;
+          const iy = Math.floor(fyp);
+          const dy = fyp - iy;
+          const wy0 = 1 - dy;
+          const yOff = iy * nx;
+          const p0 = xz0 + yOff;
+          const p1 = xz1 + yOff;
+          const v00 = vol[p0] * wx0 + vol[p0 + 1] * dx;
+          const v10 = vol[p0 + nx] * wx0 + vol[p0 + nx + 1] * dx;
+          const v01 = vol[p1] * wx0 + vol[p1 + 1] * dx;
+          const v11 = vol[p1 + nx] * wx0 + vol[p1 + nx + 1] * dx;
+          const vf = Math.fround((v00 * wy0 + v10 * dy) * wz0 + (v01 * wy0 + v11 * dy) * dz);
+          const q = vf <= 0 ? 0 : vf >= 255 ? 255 : (vf + 0.5) | 0;
+          outImg[outIdx] = q;
+          outHist256[q]++;
+        }
+        written += x1 - x0 + 1;
+      }
+    }
+    outHist256[fillU8] += CONFORM_NVOX - written;
+    return;
+  }
+
+  if (!asFloat32 && m00 === 0 && m10 === 0) {
+    // Fast orthogonal specialization: Conform X maps purely along source Z.
+    for (let z = 0; z < CONFORM_DIM; z++) {
+      const zOut = z * CONFORM_PLANE;
+      const zx = z * m02 + m03;
+      const zy = z * m12 + m13;
+      const zz = z * m22 + m23;
+      for (let y = 0; y < CONFORM_DIM; y++) {
+        const bx = y * m01 + zx;
+        const ix = Math.floor(bx);
+        if (ix < 0 || ix >= nxM1) continue;
+        const by = y * m11 + zy;
+        const iy = Math.floor(by);
+        if (iy < 0 || iy >= nyM1) continue;
+        const bz = y * m21 + zz;
+        const [x0, x1] = clipConformLinearX1D(bz, m20, nzM1);
+        if (x0 > x1) continue;
+
+        const dx = bx - ix;
+        const wx0 = 1 - dx;
+        const dy = by - iy;
+        const wy0 = 1 - dy;
+        const xy0 = ix + iy * nx;
+        const xy1 = xy0 + nx;
+        let outIdx = zOut + y * CONFORM_DIM + x0;
+        for (let x = x0; x <= x1; x++, outIdx++) {
+          const fzp = x * m20 + bz;
+          const iz = Math.floor(fzp);
+          const dz = fzp - iz;
+          const wz0 = 1 - dz;
+          const z0Off = iz * nxy;
+          const z1Off = z0Off + nxy;
+          const v00 = vol[xy0 + z0Off] * wx0 + vol[xy0 + z0Off + 1] * dx;
+          const v10 = vol[xy1 + z0Off] * wx0 + vol[xy1 + z0Off + 1] * dx;
+          const v01 = vol[xy0 + z1Off] * wx0 + vol[xy0 + z1Off + 1] * dx;
+          const v11 = vol[xy1 + z1Off] * wx0 + vol[xy1 + z1Off + 1] * dx;
+          const vf = Math.fround((v00 * wy0 + v10 * dy) * wz0 + (v01 * wy0 + v11 * dy) * dz);
+          const q = vf <= 0 ? 0 : vf >= 255 ? 255 : (vf + 0.5) | 0;
+          outImg[outIdx] = q;
+          outHist256[q]++;
+        }
+        written += x1 - x0 + 1;
+      }
+    }
+    outHist256[fillU8] += CONFORM_NVOX - written;
+    return;
+  }
+
+  // General oblique trilinear path with exact row clipping (zero inner bounds branches).
+  for (let z = 0; z < CONFORM_DIM; z++) {
+    const zOut = z * CONFORM_PLANE;
+    const zx = z * m02 + m03;
+    const zy = z * m12 + m13;
+    const zz = z * m22 + m23;
+    for (let y = 0; y < CONFORM_DIM; y++) {
+      const bx = y * m01 + zx;
+      const by = y * m11 + zy;
+      const bz = y * m21 + zz;
+      const [x0, x1] = clipConformLinearX3D(bx, by, bz, m00, m10, m20, nxM1, nyM1, nzM1);
+      if (x0 > x1) continue;
+      let outIdx = zOut + y * CONFORM_DIM + x0;
+      for (let x = x0; x <= x1; x++, outIdx++) {
+        const fxp = x * m00 + bx;
+        const fyp = x * m10 + by;
+        const fzp = x * m20 + bz;
+        const ix = Math.floor(fxp);
+        const iy = Math.floor(fyp);
+        const iz = Math.floor(fzp);
+        const dx = fxp - ix;
+        const dy = fyp - iy;
+        const dz = fzp - iz;
+        const wx0 = 1 - dx;
+        const wy0 = 1 - dy;
+        const wz0 = 1 - dz;
+        const p = ix + iy * nx + iz * nxy;
+        const v00 = vol[p] * wx0 + vol[p + 1] * dx;
+        const v10 = vol[p + nx] * wx0 + vol[p + nx + 1] * dx;
+        const v01 = vol[p + nxy] * wx0 + vol[p + nxy + 1] * dx;
+        const v11 = vol[p + nx + nxy] * wx0 + vol[p + nx + nxy + 1] * dx;
+        const v = (v00 * wy0 + v10 * dy) * wz0 + (v01 * wy0 + v11 * dy) * dz;
+        if (asFloat32) {
+          outImg[outIdx] = v <= 0 ? 0 : v >= 255 ? 1 : v * inv255;
+        } else {
+          const vf = Math.fround(v);
+          const q = vf <= 0 ? 0 : vf >= 255 ? 255 : (vf + 0.5) | 0;
+          outImg[outIdx] = q;
+          outHist256[q]++;
+        }
+      }
+      written += x1 - x0 + 1;
+    }
+  }
+  if (!asFloat32) {
+    outHist256[fillU8] += CONFORM_NVOX - written;
+  }
+}
+
+function resliceTrilinearCodeLutToU8OrF32(codeView, lutF32, nx, ny, nz, outToIn, outImg, asFloat32, fillVal, outHist256) {
+  let fillU8 = 0;
+  if (fillVal !== 0) {
+    if (asFloat32) {
+      outImg.fill(fillVal * (1 / 255));
+    } else {
+      fillU8 = Math.min(255, Math.max(0, Math.round(fillVal)));
+      if (fillU8 !== 0) outImg.fill(fillU8);
+    }
+  }
+
+  const m00 = outToIn[0], m01 = outToIn[1], m02 = outToIn[2], m03 = outToIn[3];
+  const m10 = outToIn[4], m11 = outToIn[5], m12 = outToIn[6], m13 = outToIn[7];
+  const m20 = outToIn[8], m21 = outToIn[9], m22 = outToIn[10], m23 = outToIn[11];
+  const nxy = nx * ny;
+  const nxM1 = nx - 1;
+  const nyM1 = ny - 1;
+  const nzM1 = nz - 1;
+  const inv255 = 1 / 255;
+  let written = 0;
+
+  for (let z = 0; z < CONFORM_DIM; z++) {
+    const zOut = z * CONFORM_PLANE;
+    const zx = z * m02 + m03;
+    const zy = z * m12 + m13;
+    const zz = z * m22 + m23;
+    for (let y = 0; y < CONFORM_DIM; y++) {
+      const bx = y * m01 + zx;
+      const by = y * m11 + zy;
+      const bz = y * m21 + zz;
+      const [x0, x1] = clipConformLinearX3D(bx, by, bz, m00, m10, m20, nxM1, nyM1, nzM1);
+      if (x0 > x1) continue;
+      let outIdx = zOut + y * CONFORM_DIM + x0;
+      for (let x = x0; x <= x1; x++, outIdx++) {
+        const fxp = x * m00 + bx;
+        const fyp = x * m10 + by;
+        const fzp = x * m20 + bz;
+        const ix = Math.floor(fxp);
+        const iy = Math.floor(fyp);
+        const iz = Math.floor(fzp);
+        const dx = fxp - ix;
+        const dy = fyp - iy;
+        const dz = fzp - iz;
+        const wx0 = 1 - dx;
+        const wy0 = 1 - dy;
+        const wz0 = 1 - dz;
+        const p = ix + iy * nx + iz * nxy;
+        const v00 = lutF32[codeView[p]] * wx0 + lutF32[codeView[p + 1]] * dx;
+        const v10 = lutF32[codeView[p + nx]] * wx0 + lutF32[codeView[p + nx + 1]] * dx;
+        const v01 = lutF32[codeView[p + nxy]] * wx0 + lutF32[codeView[p + nxy + 1]] * dx;
+        const v11 = lutF32[codeView[p + nx + nxy]] * wx0 + lutF32[codeView[p + nx + nxy + 1]] * dx;
+        const v = (v00 * wy0 + v10 * dy) * wz0 + (v01 * wy0 + v11 * dy) * dz;
+        if (asFloat32) {
+          outImg[outIdx] = v <= 0 ? 0 : v >= 255 ? 1 : v * inv255;
+        } else {
+          const vf = Math.fround(v);
+          const q = vf <= 0 ? 0 : vf >= 255 ? 255 : (vf + 0.5) | 0;
+          outImg[outIdx] = q;
+          outHist256[q]++;
+        }
+      }
+      written += x1 - x0 + 1;
+    }
+  }
+  if (!asFloat32) {
+    outHist256[fillU8] += CONFORM_NVOX - written;
+  }
+}
+
+const _histU8Lanes = new Uint32Array(1024);
+const _pairLut16 = new Uint16Array(65536);
+
+function countHistU8Chunk(u32, start, end, lanes) {
+  let zWords = 0;
+  for (let q = start; q < end; q++) {
+    const w = u32[q];
+    if (w === 0) {
+      zWords++;
+      continue;
+    }
+    lanes[w & 0xff]++;
+    lanes[256 + ((w >>> 8) & 0xff)]++;
+    lanes[512 + ((w >>> 16) & 0xff)]++;
+    lanes[768 + (w >>> 24)]++;
+  }
+  return zWords;
+}
+
+function countHistU8Fast(srcU8, nvox) {
+  const out = new Uint32Array(256);
+  let i = 0;
+  if ((srcU8.byteOffset & 3) === 0 && nvox >= 64) {
+    _histU8Lanes.fill(0);
+    const qLen = nvox >>> 2;
+    const u32 = new Uint32Array(srcU8.buffer, srcU8.byteOffset, qLen);
+    let zWords = 0;
+    for (let s = 0; s < qLen; s += 16384) {
+      zWords += countHistU8Chunk(u32, s, s + 16384 < qLen ? s + 16384 : qLen, _histU8Lanes);
+    }
+    for (let b = 0; b < 256; b++) {
+      out[b] =
+        _histU8Lanes[b] +
+        _histU8Lanes[256 + b] +
+        _histU8Lanes[512 + b] +
+        _histU8Lanes[768 + b];
+    }
+    out[0] += zWords * 4;
+    i = qLen << 2;
+  }
+  for (; i < nvox; i++) {
+    out[srcU8[i]]++;
+  }
+  return out;
+}
+
+function countHistU16Chunk(u32, start, end, out) {
+  let zWords = 0;
+  for (let q = start; q < end; q++) {
+    const w = u32[q];
+    if (w === 0) {
+      zWords++;
+      continue;
+    }
+    out[w & 0xffff]++;
+    out[w >>> 16]++;
+  }
+  return zWords;
+}
+
+function countHistU16Fast(srcU16, nvox) {
+  const out = new Uint32Array(65536);
+  let i = 0;
+  if ((srcU16.byteOffset & 3) === 0 && nvox >= 64) {
+    const qLen = nvox >>> 1;
+    const u32 = new Uint32Array(srcU16.buffer, srcU16.byteOffset, qLen);
+    let zWords = 0;
+    for (let s = 0; s < qLen; s += 16384) {
+      zWords += countHistU16Chunk(u32, s, s + 16384 < qLen ? s + 16384 : qLen, out);
+    }
+    out[0] += zWords * 2;
+    i = qLen << 1;
+  }
+  for (; i < nvox; i++) {
+    out[srcU16[i]]++;
+  }
+  return out;
+}
+
+function mapLutU8ZeroChunk(s32, d32, lut16, start, end) {
+  for (let q = start; q < end; q++) {
+    const w = s32[q];
+    if (w === 0) continue;
+    d32[q] = (lut16[w & 0xffff] | (lut16[w >>> 16] << 16)) >>> 0;
+  }
+}
+
+function mapLutU8DenseChunk(s32, d32, lut16, start, end) {
+  for (let q = start; q < end; q++) {
+    const w = s32[q];
+    d32[q] = (lut16[w & 0xffff] | (lut16[w >>> 16] << 16)) >>> 0;
+  }
+}
+
+function mapSameGridLutU8Fast(srcU8, dstU8, lut8, nvox) {
+  let i = 0;
+  if ((srcU8.byteOffset & 3) === 0 && (dstU8.byteOffset & 3) === 0 && nvox >= 65536) {
+    for (let hi = 0; hi < 256; hi++) {
+      const mHi = lut8[hi] << 8;
+      const base = hi << 8;
+      for (let lo = 0; lo < 256; lo++) {
+        _pairLut16[base + lo] = mHi | lut8[lo];
+      }
+    }
+    const qLen = nvox >>> 2;
+    const s32 = new Uint32Array(srcU8.buffer, srcU8.byteOffset, qLen);
+    const d32 = new Uint32Array(dstU8.buffer, dstU8.byteOffset, qLen);
+    if (lut8[0] === 0) {
+      for (let s = 0; s < qLen; s += 16384) {
+        mapLutU8ZeroChunk(s32, d32, _pairLut16, s, s + 16384 < qLen ? s + 16384 : qLen);
+      }
+    } else {
+      for (let s = 0; s < qLen; s += 16384) {
+        mapLutU8DenseChunk(s32, d32, _pairLut16, s, s + 16384 < qLen ? s + 16384 : qLen);
+      }
+    }
+    i = qLen << 2;
+  }
+  for (; i < nvox; i++) {
+    dstU8[i] = lut8[srcU8[i]];
+  }
+}
+
+function mapSameGridLutU16Fast(srcU16, dstU8, lut16To8, nvox) {
+  for (let s = 0; s < nvox; s += 16384) {
+    const end = s + 16384 < nvox ? s + 16384 : nvox;
+    for (let i = s; i < end; i++) {
+      dstU8[i] = lut16To8[srcU16[i]];
+    }
+  }
+}
+
+/**
+ * Prepare & validate input volume, resolving intensity clip parameters, target
+ * affine, and `sameGrid` status in a single pass over `raw` (with zero 64 MiB
+ * `Float32Array` allocation for 8-bit and 16-bit integer inputs when `!comply`).
+ */
+function prepareConformInput({
   img,
   datatypeCode,
   dims,
@@ -462,49 +983,227 @@ export function conformVolumeData({
   const hasScaling = Number.isFinite(sclSlope) && sclSlope !== 0;
   const slope = hasScaling ? sclSlope : 1;
   const inter = hasScaling && Number.isFinite(sclInter) ? sclInter : 0;
+
+  const is8Bit =
+    raw instanceof Uint8Array ||
+    raw instanceof Uint8ClampedArray ||
+    raw instanceof Int8Array;
+  const is16Bit = raw instanceof Uint16Array || raw instanceof Int16Array;
+
+  // Fast zero-Float32Array histogram + LUT analysis for 8-bit (nvox >= 256) and 16-bit (nvox >= 16384).
+  if (!comply && ((is8Bit && nvox >= 256) || (is16Bit && nvox >= 16384))) {
+    const numCodes = is8Bit ? 256 : 65536;
+    const isSigned = raw instanceof Int8Array || raw instanceof Int16Array;
+    const signBit = numCodes >> 1;
+    const codeView = is8Bit
+      ? (raw instanceof Uint8Array ? raw : new Uint8Array(raw.buffer, raw.byteOffset, nvox))
+      : (raw instanceof Uint16Array ? raw : new Uint16Array(raw.buffer, raw.byteOffset, nvox));
+
+    const codeHist = is8Bit
+      ? countHistU8Fast(codeView, nvox)
+      : countHistU16Fast(codeView, nvox);
+
+    const codeToVal = new Float32Array(numCodes);
+    let finiteCount = 0;
+    let rawConstMin = Infinity;
+    let rawConstMax = -Infinity;
+    let volMin = Infinity;
+    let volMax = -Infinity;
+    let nzCount = 0;
+    let nltz = 0;
+
+    for (let k = 0; k < numCodes; k++) {
+      const cnt = codeHist[k];
+      if (cnt === 0) continue;
+      const rv = isSigned && k >= signBit ? k - numCodes : k;
+      const dv = rv * slope + inter;
+      let fv;
+      if (Number.isFinite(dv)) {
+        finiteCount += cnt;
+        if (rv < rawConstMin) rawConstMin = rv;
+        if (rv > rawConstMax) rawConstMax = rv;
+        fv = Math.fround(dv);
+        if (!Number.isFinite(fv)) fv = 0;
+      } else {
+        fv = 0;
+      }
+      if (ct) {
+        const val = (fv > -1000.0 ? fv : -1000.0) + 1000.0;
+        const shifted = val - 900.0;
+        const boost = shifted <= 0 ? 0 : shifted >= 200.0 ? 200.0 : shifted;
+        fv = Math.fround(val + boost * 9.0);
+      }
+      codeToVal[k] = fv;
+      if (fv < volMin) volMin = fv;
+      if (fv > volMax) volMax = fv;
+      if (fv >= 1e-15 || fv <= -1e-15) nzCount += cnt;
+      if (fv < 0) nltz += cnt;
+    }
+
+    if (finiteCount === 0) {
+      throw new Error(
+        rejectConstant
+          ? 'brainchop-core: input has no finite voxels'
+          : 'Input volume contains no finite voxel values.'
+      );
+    }
+    if (rejectConstant && rawConstMin === rawConstMax) {
+      throw new Error(
+        `brainchop-core: input image is constant (all ${finiteCount} finite voxels equal ${rawConstMin}; zero contrast)`
+      );
+    }
+
+    let srcMin = volMin;
+    let flooredNegative = false;
+    if (srcMin < 0 && (100 * nltz) / nvox < 2.0) {
+      srcMin = 0;
+      flooredNegative = true;
+    }
+    const binSize = Math.fround((volMax - srcMin) / 1000);
+    let hist1000 = null;
+    if (binSize > 0) {
+      hist1000 = new Uint32Array(1000);
+      const invBinSize = 1 / binSize;
+      for (let k = 0; k < numCodes; k++) {
+        const cnt = codeHist[k];
+        if (cnt === 0) continue;
+        const rawBin = Math.fround((codeToVal[k] - srcMin) * invBinSize);
+        const bin = rawBin <= 0 ? 0 : rawBin >= 999 ? 999 : rawBin | 0;
+        hist1000[bin] += cnt;
+      }
+    }
+
+    const stats = {
+      n: nvox,
+      rawMin: volMin,
+      rawMax: volMax,
+      srcMin,
+      nz: nzCount,
+      flooredNegative,
+      binSize: binSize > 0 ? binSize : 0,
+      hist: hist1000,
+    };
+    const displayInfo = resolveUpperClipScale(stats, fHigh);
+    const inferInfo =
+      inferenceFHigh != null && !asFloat32 ? resolveUpperClipScale(stats, inferenceFHigh) : null;
+    const needDualOutput = Boolean(
+      inferInfo && !displayInfo.degenerate && inferInfo.scale !== displayInfo.scale
+    );
+
+    const outAffine = computeConformAffine(nx, ny, nz, flatAffine, toRAS);
+    const outToIn = mulAffine4x4(invertAffine4x4(flatAffine), outAffine);
+    const sameGrid = isConformSameGrid(nx, ny, nz, outToIn);
+
+    return {
+      mode: 'lut',
+      raw,
+      codeView,
+      codeHist,
+      codeToVal,
+      numCodes,
+      nx,
+      ny,
+      nz,
+      nvox,
+      slope,
+      inter,
+      hasScaling: slope !== 1 || inter !== 0,
+      ct,
+      comply: false,
+      isLinear,
+      asFloat32,
+      inferenceFHigh,
+      stats,
+      displayInfo,
+      inferInfo,
+      needDualOutput,
+      outAffine,
+      outToIn,
+      sameGrid,
+    };
+  }
+
+  // General fused single-pass decode + NaN sanitize + constant guard + CT Cormack + min/max/nz/nltz.
   let vol = new Float32Array(nvox);
   const isBigInt = raw instanceof BigInt64Array || raw instanceof BigUint64Array;
   let finiteCount = 0;
-  let rawMin = Infinity;
-  let rawMax = -Infinity;
+  let rawConstMin = Infinity;
+  let rawConstMax = -Infinity;
+  let volMin = Infinity;
+  let volMax = -Infinity;
+  let nzCount = 0;
+  let nltz = 0;
 
   if (isBigInt) {
     for (let i = 0; i < nvox; i++) {
       const rv = Number(raw[i]);
-      const v = rv * slope + inter;
-      if (Number.isFinite(v)) {
-        vol[i] = v;
+      const dv = rv * slope + inter;
+      let fv = 0;
+      if (Number.isFinite(dv)) {
         finiteCount++;
-        if (rv < rawMin) rawMin = rv;
-        if (rv > rawMax) rawMax = rv;
-      } else {
-        vol[i] = 0;
+        if (rv < rawConstMin) rawConstMin = rv;
+        if (rv > rawConstMax) rawConstMax = rv;
+        fv = Math.fround(dv);
+        if (!Number.isFinite(fv)) fv = 0;
       }
+      if (ct) {
+        const val = (fv > -1000.0 ? fv : -1000.0) + 1000.0;
+        const shifted = val - 900.0;
+        const boost = shifted <= 0 ? 0 : shifted >= 200.0 ? 200.0 : shifted;
+        fv = Math.fround(val + boost * 9.0);
+      }
+      vol[i] = fv;
+      if (fv < volMin) volMin = fv;
+      if (fv > volMax) volMax = fv;
+      if (fv >= 1e-15 || fv <= -1e-15) nzCount++;
+      if (fv < 0) nltz++;
     }
   } else if (slope === 1 && inter === 0) {
     for (let i = 0; i < nvox; i++) {
-      const v = raw[i];
-      if (Number.isFinite(v)) {
-        vol[i] = v;
+      const rv = raw[i];
+      let fv = 0;
+      if (Number.isFinite(rv)) {
         finiteCount++;
-        if (v < rawMin) rawMin = v;
-        if (v > rawMax) rawMax = v;
-      } else {
-        vol[i] = 0;
+        if (rv < rawConstMin) rawConstMin = rv;
+        if (rv > rawConstMax) rawConstMax = rv;
+        fv = Math.fround(rv);
+        if (!Number.isFinite(fv)) fv = 0;
       }
+      if (ct) {
+        const val = (fv > -1000.0 ? fv : -1000.0) + 1000.0;
+        const shifted = val - 900.0;
+        const boost = shifted <= 0 ? 0 : shifted >= 200.0 ? 200.0 : shifted;
+        fv = Math.fround(val + boost * 9.0);
+      }
+      vol[i] = fv;
+      if (fv < volMin) volMin = fv;
+      if (fv > volMax) volMax = fv;
+      if (fv >= 1e-15 || fv <= -1e-15) nzCount++;
+      if (fv < 0) nltz++;
     }
   } else {
     for (let i = 0; i < nvox; i++) {
       const rv = raw[i];
-      const v = rv * slope + inter;
-      if (Number.isFinite(v)) {
-        vol[i] = v;
+      const dv = rv * slope + inter;
+      let fv = 0;
+      if (Number.isFinite(dv)) {
         finiteCount++;
-        if (rv < rawMin) rawMin = rv;
-        if (rv > rawMax) rawMax = rv;
-      } else {
-        vol[i] = 0;
+        if (rv < rawConstMin) rawConstMin = rv;
+        if (rv > rawConstMax) rawConstMax = rv;
+        fv = Math.fround(dv);
+        if (!Number.isFinite(fv)) fv = 0;
       }
+      if (ct) {
+        const val = (fv > -1000.0 ? fv : -1000.0) + 1000.0;
+        const shifted = val - 900.0;
+        const boost = shifted <= 0 ? 0 : shifted >= 200.0 ? 200.0 : shifted;
+        fv = Math.fround(val + boost * 9.0);
+      }
+      vol[i] = fv;
+      if (fv < volMin) volMin = fv;
+      if (fv > volMax) volMax = fv;
+      if (fv >= 1e-15 || fv <= -1e-15) nzCount++;
+      if (fv < 0) nltz++;
     }
   }
 
@@ -515,31 +1214,18 @@ export function conformVolumeData({
         : 'Input volume contains no finite voxel values.'
     );
   }
-  if (rejectConstant && rawMin === rawMax) {
+  if (rejectConstant && rawConstMin === rawConstMax) {
     throw new Error(
-      `brainchop-core: input image is constant (all ${finiteCount} finite voxels equal ${rawMin}; zero contrast)`
+      `brainchop-core: input image is constant (all ${finiteCount} finite voxels equal ${rawConstMin}; zero contrast)`
     );
   }
 
-  if (ct) {
-    hounsfieldToCormackInPlace(vol);
-  }
-
-  // Optional `--comply` transform before standard conform (matches src/brainchopc.c:483):
-  // full-range intensity floor/clamp + 256^3 RAS trilinear reslice in Float32.
+  // Optional `--comply` transform before standard conform (matches src/brainchopc.c:483).
   if (comply) {
     scaleIntensityFullRangeInPlace(vol);
     const rasAffine = computeConformAffine(nx, ny, nz, flatAffine, true);
     const rasOutToIn = mulAffine4x4(invertAffine4x4(flatAffine), rasAffine);
-    let rasSameGrid = nx === CONFORM_DIM && ny === CONFORM_DIM && nz === CONFORM_DIM;
-    for (let r = 0; r < 3 && rasSameGrid; r++) {
-      const r4 = r * 4;
-      let shift = Math.abs(rasOutToIn[r4 + 3]);
-      for (let c = 0; c < 3; c++) {
-        shift += Math.abs(rasOutToIn[r4 + c] - (r === c ? 1 : 0)) * (CONFORM_DIM - 1);
-      }
-      rasSameGrid = shift < 1e-3;
-    }
+    const rasSameGrid = isConformSameGrid(nx, ny, nz, rasOutToIn);
     if (!rasSameGrid) {
       const rasVol = new Float32Array(CONFORM_NVOX);
       let fillVal = vol[0];
@@ -552,15 +1238,17 @@ export function conformVolumeData({
       const m20 = rasOutToIn[8], m21 = rasOutToIn[9], m22 = rasOutToIn[10], m23 = rasOutToIn[11];
       const nxy = nx * ny;
       const nxM1 = nx - 1, nyM1 = ny - 1, nzM1 = nz - 1;
-      let outIdx = 0;
       for (let z = 0; z < CONFORM_DIM; z++) {
+        const zOut = z * CONFORM_PLANE;
         const zx = z * m02 + m03, zy = z * m12 + m13, zz = z * m22 + m23;
         for (let y = 0; y < CONFORM_DIM; y++) {
           const bx = y * m01 + zx, by = y * m11 + zy, bz = y * m21 + zz;
-          for (let x = 0; x < CONFORM_DIM; x++, outIdx++) {
+          const [x0, x1] = clipConformLinearX3D(bx, by, bz, m00, m10, m20, nxM1, nyM1, nzM1);
+          if (x0 > x1) continue;
+          let outIdx = zOut + y * CONFORM_DIM + x0;
+          for (let x = x0; x <= x1; x++, outIdx++) {
             const fxp = x * m00 + bx, fyp = x * m10 + by, fzp = x * m20 + bz;
             const ix = Math.floor(fxp), iy = Math.floor(fyp), iz = Math.floor(fzp);
-            if (ix < 0 || iy < 0 || iz < 0 || ix >= nxM1 || iy >= nyM1 || iz >= nzM1) continue;
             const dx = fxp - ix, dy = fyp - iy, dz = fzp - iz;
             const wx0 = 1 - dx, wy0 = 1 - dy, wz0 = 1 - dz;
             const p = ix + iy * nx + iz * nxy;
@@ -580,8 +1268,9 @@ export function conformVolumeData({
     flatAffine = rasAffine;
   }
 
-  // Analyze intensity histogram once; resolve display clip and optional inference clip.
-  const stats = analyzeIntensityDistribution(vol);
+  const stats = comply
+    ? analyzeIntensityDistribution(vol)
+    : buildHistogram1000FromFloatVol(vol, nvox, volMin, volMax, nzCount, nltz);
   const displayInfo = resolveUpperClipScale(stats, fHigh);
   const inferInfo =
     inferenceFHigh != null && !asFloat32 ? resolveUpperClipScale(stats, inferenceFHigh) : null;
@@ -590,29 +1279,171 @@ export function conformVolumeData({
   );
 
   const outAffine = computeConformAffine(nx, ny, nz, flatAffine, toRAS);
-  const inInv = invertAffine4x4(flatAffine);
-  const outToIn = mulAffine4x4(inInv, outAffine);
+  const outToIn = mulAffine4x4(invertAffine4x4(flatAffine), outAffine);
+  const sameGrid = isConformSameGrid(nx, ny, nz, outToIn);
 
-  // Skip trilinear resampling when input already coincides with target 256³ 1 mm grid
-  // (matches conform.c's same_grid check, avoiding redundant blur and 64 MiB copy).
-  let sameGrid = nx === CONFORM_DIM && ny === CONFORM_DIM && nz === CONFORM_DIM;
-  for (let r = 0; r < 3 && sameGrid; r++) {
-    const r4 = r * 4;
-    let shift = Math.abs(outToIn[r4 + 3]);
-    for (let c = 0; c < 3; c++) {
-      shift += Math.abs(outToIn[r4 + c] - (r === c ? 1 : 0)) * (CONFORM_DIM - 1);
-    }
-    sameGrid = shift < 1e-3;
-  }
+  return {
+    mode: 'float',
+    vol,
+    nx,
+    ny,
+    nz,
+    nvox: vol.length,
+    slope: 1,
+    inter: 0,
+    hasScaling: false,
+    ct: false,
+    comply,
+    isLinear,
+    asFloat32,
+    inferenceFHigh,
+    stats,
+    displayInfo,
+    inferInfo,
+    needDualOutput,
+    outAffine,
+    outToIn,
+    sameGrid,
+  };
+}
+
+function finishConformOnCpu(prep) {
+  const {
+    nx,
+    ny,
+    nz,
+    isLinear,
+    asFloat32,
+    inferenceFHigh,
+    stats,
+    displayInfo,
+    inferInfo,
+    needDualOutput,
+    outAffine,
+    outToIn,
+    sameGrid,
+  } = prep;
 
   const outImg = asFloat32 ? new Float32Array(CONFORM_NVOX) : new Uint8Array(CONFORM_NVOX);
+  const outHist256 = asFloat32 ? null : new Uint32Array(256);
   let inferenceImg = null;
+  let inferenceHist256 = null;
+
+  if (prep.mode === 'lut' && !needDualOutput) {
+    const { codeView, codeHist, codeToVal, numCodes } = prep;
+    let fillVal = Infinity;
+    if (displayInfo.degenerate) {
+      for (let k = 0; k < numCodes; k++) {
+        if (codeHist[k] === 0) continue;
+        const v = codeToVal[k];
+        const sv = v <= 0 ? 0 : v >= 255 ? 255 : v;
+        codeToVal[k] = sv;
+        if (sv < fillVal) fillVal = sv;
+      }
+    } else {
+      const sMin = displayInfo.srcMin;
+      const sc = displayInfo.scale;
+      for (let k = 0; k < numCodes; k++) {
+        if (codeHist[k] === 0) continue;
+        const scaled = sc * (codeToVal[k] - sMin);
+        const sv = scaled <= 0 ? 0 : scaled >= 255 ? 255 : Math.fround(scaled);
+        codeToVal[k] = sv;
+        if (sv < fillVal) fillVal = sv;
+      }
+    }
+    if (!Number.isFinite(fillVal)) fillVal = 0;
+
+    if (sameGrid) {
+      if (asFloat32) {
+        const lutOutF32 = new Float32Array(numCodes);
+        for (let k = 0; k < numCodes; k++) {
+          if (codeHist[k] !== 0) lutOutF32[k] = codeToVal[k] * (1 / 255);
+        }
+        for (let i = 0; i < CONFORM_NVOX; i++) {
+          outImg[i] = lutOutF32[codeView[i]];
+        }
+      } else {
+        const codeToU8 = new Uint8Array(numCodes);
+        let isIdentityU8 = numCodes === 256 && !(prep.raw instanceof Int8Array);
+        for (let k = 0; k < numCodes; k++) {
+          const cnt = codeHist[k];
+          if (cnt === 0) continue;
+          const v = codeToVal[k];
+          const u = v <= 0 ? 0 : v >= 255 ? 255 : Math.round(v);
+          codeToU8[k] = u;
+          outHist256[u] += cnt;
+          if (u !== k) isIdentityU8 = false;
+        }
+        if (isIdentityU8) {
+          outImg.set(codeView.subarray(0, CONFORM_NVOX));
+        } else if (numCodes === 256) {
+          mapSameGridLutU8Fast(codeView, outImg, codeToU8, CONFORM_NVOX);
+        } else {
+          mapSameGridLutU16Fast(codeView, outImg, codeToU8, CONFORM_NVOX);
+        }
+      }
+    } else if (isLinear) {
+      if (prep.nvox <= 4_194_304) {
+        const vol = new Float32Array(prep.nvox);
+        for (let i = 0; i < prep.nvox; i++) vol[i] = codeToVal[codeView[i]];
+        resliceTrilinearFloatToU8OrF32(vol, nx, ny, nz, outToIn, outImg, asFloat32, fillVal, outHist256);
+      } else {
+        resliceTrilinearCodeLutToU8OrF32(codeView, codeToVal, nx, ny, nz, outToIn, outImg, asFloat32, fillVal, outHist256);
+      }
+    } else {
+      let fillU8 = 0;
+      if (fillVal !== 0) {
+        if (asFloat32) outImg.fill(fillVal * (1 / 255));
+        else {
+          fillU8 = Math.min(255, Math.max(0, Math.round(fillVal)));
+          if (fillU8 !== 0) outImg.fill(fillU8);
+        }
+      }
+      const m00 = outToIn[0], m01 = outToIn[1], m02 = outToIn[2], m03 = outToIn[3];
+      const m10 = outToIn[4], m11 = outToIn[5], m12 = outToIn[6], m13 = outToIn[7];
+      const m20 = outToIn[8], m21 = outToIn[9], m22 = outToIn[10], m23 = outToIn[11];
+      const nxy = nx * ny;
+      const inv255 = 1 / 255;
+      let outIdx = 0;
+      let written = 0;
+      for (let z = 0; z < CONFORM_DIM; z++) {
+        const zx = z * m02 + m03, zy = z * m12 + m13, zz = z * m22 + m23;
+        for (let y = 0; y < CONFORM_DIM; y++) {
+          const bx = y * m01 + zx, by = y * m11 + zy, bz = y * m21 + zz;
+          for (let x = 0; x < CONFORM_DIM; x++, outIdx++) {
+            const ix = Math.round(x * m00 + bx);
+            const iy = Math.round(x * m10 + by);
+            const iz = Math.round(x * m20 + bz);
+            if (ix < 0 || iy < 0 || iz < 0 || ix >= nx || iy >= ny || iz >= nz) continue;
+            const v = codeToVal[codeView[ix + iy * nx + iz * nxy]];
+            if (asFloat32) {
+              outImg[outIdx] = v <= 0 ? 0 : v >= 255 ? 1 : v * inv255;
+            } else {
+              const q = v <= 0 ? 0 : v >= 255 ? 255 : Math.floor(v + 0.5);
+              outImg[outIdx] = q;
+              outHist256[q]++;
+            }
+            written++;
+          }
+        }
+      }
+      if (!asFloat32) outHist256[fillU8] += CONFORM_NVOX - written;
+    }
+
+    return buildConformReturn(outImg, outAffine, asFloat32, outHist256, inferenceFHigh, null, null);
+  }
+
+  // Materialize float32 `vol` if `needDualOutput` came through `lut` mode.
+  let vol = prep.vol;
+  if (!vol) {
+    vol = new Float32Array(prep.nvox);
+    const { codeView, codeToVal } = prep;
+    for (let i = 0; i < prep.nvox; i++) vol[i] = codeToVal[codeView[i]];
+  }
 
   if (needDualOutput) {
-    // Single-pass dual display (fHigh) + inference (inferenceFHigh) reslice:
-    // keeps `vol` unmutated (zero extra Float32Array) while producing outputs
-    // bit-identical to standalone conformVolumeData calls at each fHigh.
     inferenceImg = new Uint8Array(CONFORM_NVOX);
+    inferenceHist256 = new Uint32Array(256);
     const srcMin = displayInfo.srcMin;
     const displayScale = displayInfo.scale;
     const inferScale = inferInfo.scale;
@@ -621,19 +1452,22 @@ export function conformVolumeData({
       for (let i = 0; i < CONFORM_NVOX; i++) {
         const rawV = vol[i];
         const vd = clampScaledF32(rawV, srcMin, displayScale);
-        outImg[i] = vd <= 0 ? 0 : vd >= 255 ? 255 : Math.round(vd);
+        const qd = vd <= 0 ? 0 : vd >= 255 ? 255 : Math.round(vd);
+        outImg[i] = qd;
+        outHist256[qd]++;
         const vi = clampScaledF32(rawV, srcMin, inferScale);
-        inferenceImg[i] = vi <= 0 ? 0 : vi >= 255 ? 255 : Math.round(vi);
+        const qi = vi <= 0 ? 0 : vi >= 255 ? 255 : Math.round(vi);
+        inferenceImg[i] = qi;
+        inferenceHist256[qi]++;
       }
     } else {
-      const fillDisplay = clampScaledF32(stats.rawMin, srcMin, displayScale);
-      if (fillDisplay !== 0) {
-        outImg.fill(Math.min(255, Math.max(0, Math.round(fillDisplay))));
-      }
-      const fillInfer = clampScaledF32(stats.rawMin, srcMin, inferScale);
-      if (fillInfer !== 0) {
-        inferenceImg.fill(Math.min(255, Math.max(0, Math.round(fillInfer))));
-      }
+      const fillDisplayF = clampScaledF32(stats.rawMin, srcMin, displayScale);
+      const fillDisplayU8 = fillDisplayF !== 0 ? Math.min(255, Math.max(0, Math.round(fillDisplayF))) : 0;
+      if (fillDisplayU8 !== 0) outImg.fill(fillDisplayU8);
+
+      const fillInferF = clampScaledF32(stats.rawMin, srcMin, inferScale);
+      const fillInferU8 = fillInferF !== 0 ? Math.min(255, Math.max(0, Math.round(fillInferF))) : 0;
+      if (fillInferU8 !== 0) inferenceImg.fill(fillInferU8);
 
       const m00 = outToIn[0], m01 = outToIn[1], m02 = outToIn[2], m03 = outToIn[3];
       const m10 = outToIn[4], m11 = outToIn[5], m12 = outToIn[6], m13 = outToIn[7];
@@ -642,96 +1476,89 @@ export function conformVolumeData({
       const nxM1 = nx - 1;
       const nyM1 = ny - 1;
       const nzM1 = nz - 1;
+      let written = 0;
 
-      let outIdx = 0;
       if (isLinear) {
         for (let z = 0; z < CONFORM_DIM; z++) {
-          const zx = z * m02 + m03;
-          const zy = z * m12 + m13;
-          const zz = z * m22 + m23;
+          const zOut = z * CONFORM_PLANE;
+          const zx = z * m02 + m03, zy = z * m12 + m13, zz = z * m22 + m23;
           for (let y = 0; y < CONFORM_DIM; y++) {
-            const bx = y * m01 + zx;
-            const by = y * m11 + zy;
-            const bz = y * m21 + zz;
-            for (let x = 0; x < CONFORM_DIM; x++, outIdx++) {
-              const fxp = x * m00 + bx;
-              const fyp = x * m10 + by;
-              const fzp = x * m20 + bz;
-              const ix = Math.floor(fxp);
-              const iy = Math.floor(fyp);
-              const iz = Math.floor(fzp);
-              if (ix < 0 || iy < 0 || iz < 0 || ix >= nxM1 || iy >= nyM1 || iz >= nzM1) {
-                continue;
-              }
+            const bx = y * m01 + zx, by = y * m11 + zy, bz = y * m21 + zz;
+            const [x0, x1] = clipConformLinearX3D(bx, by, bz, m00, m10, m20, nxM1, nyM1, nzM1);
+            if (x0 > x1) continue;
+            let outIdx = zOut + y * CONFORM_DIM + x0;
+            for (let x = x0; x <= x1; x++, outIdx++) {
+              const fxp = x * m00 + bx, fyp = x * m10 + by, fzp = x * m20 + bz;
+              const ix = Math.floor(fxp), iy = Math.floor(fyp), iz = Math.floor(fzp);
               const p = ix + iy * nx + iz * nxy;
-              const r000 = vol[p];
-              const r100 = vol[p + 1];
-              const r010 = vol[p + nx];
-              const r110 = vol[p + nx + 1];
-              const r001 = vol[p + nxy];
-              const r101 = vol[p + nxy + 1];
-              const r011 = vol[p + nx + nxy];
-              const r111 = vol[p + nx + nxy + 1];
+              const r000 = vol[p], r100 = vol[p + 1];
+              const r010 = vol[p + nx], r110 = vol[p + nx + 1];
+              const r001 = vol[p + nxy], r101 = vol[p + nxy + 1];
+              const r011 = vol[p + nx + nxy], r111 = vol[p + nx + nxy + 1];
               if (
                 r000 <= srcMin && r100 <= srcMin && r010 <= srcMin && r110 <= srcMin &&
                 r001 <= srcMin && r101 <= srcMin && r011 <= srcMin && r111 <= srcMin
               ) {
                 outImg[outIdx] = 0;
                 inferenceImg[outIdx] = 0;
+                outHist256[0]++;
+                inferenceHist256[0]++;
                 continue;
               }
-              const dx = fxp - ix;
-              const dy = fyp - iy;
-              const dz = fzp - iz;
-              const wx0 = 1 - dx;
-              const wy0 = 1 - dy;
-              const wz0 = 1 - dz;
+              const dx = fxp - ix, dy = fyp - iy, dz = fzp - iz;
+              const wx0 = 1 - dx, wy0 = 1 - dy, wz0 = 1 - dz;
 
               const d00 = clampScaledF32(r000, srcMin, displayScale) * wx0 + clampScaledF32(r100, srcMin, displayScale) * dx;
               const d10 = clampScaledF32(r010, srcMin, displayScale) * wx0 + clampScaledF32(r110, srcMin, displayScale) * dx;
               const d01 = clampScaledF32(r001, srcMin, displayScale) * wx0 + clampScaledF32(r101, srcMin, displayScale) * dx;
               const d11 = clampScaledF32(r011, srcMin, displayScale) * wx0 + clampScaledF32(r111, srcMin, displayScale) * dx;
               const vd = Math.fround((d00 * wy0 + d10 * dy) * wz0 + (d01 * wy0 + d11 * dy) * dz);
-              outImg[outIdx] = vd <= 0 ? 0 : vd >= 255 ? 255 : Math.floor(vd + 0.5);
+              const qd = vd <= 0 ? 0 : vd >= 255 ? 255 : (vd + 0.5) | 0;
+              outImg[outIdx] = qd;
+              outHist256[qd]++;
 
               const i00 = clampScaledF32(r000, srcMin, inferScale) * wx0 + clampScaledF32(r100, srcMin, inferScale) * dx;
               const i10 = clampScaledF32(r010, srcMin, inferScale) * wx0 + clampScaledF32(r110, srcMin, inferScale) * dx;
               const i01 = clampScaledF32(r001, srcMin, inferScale) * wx0 + clampScaledF32(r101, srcMin, inferScale) * dx;
               const i11 = clampScaledF32(r011, srcMin, inferScale) * wx0 + clampScaledF32(r111, srcMin, inferScale) * dx;
               const vi = Math.fround((i00 * wy0 + i10 * dy) * wz0 + (i01 * wy0 + i11 * dy) * dz);
-              inferenceImg[outIdx] = vi <= 0 ? 0 : vi >= 255 ? 255 : Math.floor(vi + 0.5);
+              const qi = vi <= 0 ? 0 : vi >= 255 ? 255 : (vi + 0.5) | 0;
+              inferenceImg[outIdx] = qi;
+              inferenceHist256[qi]++;
             }
+            written += x1 - x0 + 1;
           }
         }
       } else {
+        let outIdx = 0;
         for (let z = 0; z < CONFORM_DIM; z++) {
-          const zx = z * m02 + m03;
-          const zy = z * m12 + m13;
-          const zz = z * m22 + m23;
+          const zx = z * m02 + m03, zy = z * m12 + m13, zz = z * m22 + m23;
           for (let y = 0; y < CONFORM_DIM; y++) {
-            const bx = y * m01 + zx;
-            const by = y * m11 + zy;
-            const bz = y * m21 + zz;
+            const bx = y * m01 + zx, by = y * m11 + zy, bz = y * m21 + zz;
             for (let x = 0; x < CONFORM_DIM; x++, outIdx++) {
               const ix = Math.round(x * m00 + bx);
               const iy = Math.round(x * m10 + by);
               const iz = Math.round(x * m20 + bz);
-              if (ix < 0 || iy < 0 || iz < 0 || ix >= nx || iy >= ny || iz >= nz) {
-                continue;
-              }
+              if (ix < 0 || iy < 0 || iz < 0 || ix >= nx || iy >= ny || iz >= nz) continue;
               const rawV = vol[ix + iy * nx + iz * nxy];
               const vd = clampScaledF32(rawV, srcMin, displayScale);
-              outImg[outIdx] = vd <= 0 ? 0 : vd >= 255 ? 255 : Math.floor(vd + 0.5);
+              const qd = vd <= 0 ? 0 : vd >= 255 ? 255 : (vd + 0.5) | 0;
+              outImg[outIdx] = qd;
+              outHist256[qd]++;
               const vi = clampScaledF32(rawV, srcMin, inferScale);
-              inferenceImg[outIdx] = vi <= 0 ? 0 : vi >= 255 ? 255 : Math.floor(vi + 0.5);
+              const qi = vi <= 0 ? 0 : vi >= 255 ? 255 : (vi + 0.5) | 0;
+              inferenceImg[outIdx] = qi;
+              inferenceHist256[qi]++;
+              written++;
             }
           }
         }
       }
+      outHist256[fillDisplayU8] += CONFORM_NVOX - written;
+      inferenceHist256[fillInferU8] += CONFORM_NVOX - written;
     }
   } else {
-    // Rescale intensities (negative-ringing floor + upper clip) before spatial reslice.
-    applyScaleInPlace(vol, displayInfo);
+    const fillVal = applyScaleInPlace(vol, displayInfo);
 
     if (sameGrid) {
       if (asFloat32) {
@@ -741,100 +1568,61 @@ export function conformVolumeData({
       } else {
         for (let i = 0; i < CONFORM_NVOX; i++) {
           const v = vol[i];
-          outImg[i] = v <= 0 ? 0 : v >= 255 ? 255 : Math.round(v);
+          const q = v <= 0 ? 0 : v >= 255 ? 255 : Math.round(v);
+          outImg[i] = q;
+          outHist256[q]++;
         }
       }
+    } else if (isLinear) {
+      resliceTrilinearFloatToU8OrF32(vol, nx, ny, nz, outToIn, outImg, asFloat32, fillVal, outHist256);
     } else {
-      // Out-of-bounds fill matches conform.c (minimum of scaled input, typically 0).
-      let fillVal = vol[0];
-      for (let i = 1; i < vol.length; i++) {
-        if (vol[i] < fillVal) fillVal = vol[i];
-      }
+      let fillU8 = 0;
       if (fillVal !== 0) {
-        outImg.fill(asFloat32 ? fillVal * (1 / 255) : Math.min(255, Math.max(0, Math.round(fillVal))));
+        if (asFloat32) outImg.fill(fillVal * (1 / 255));
+        else {
+          fillU8 = Math.min(255, Math.max(0, Math.round(fillVal)));
+          if (fillU8 !== 0) outImg.fill(fillU8);
+        }
       }
-
       const m00 = outToIn[0], m01 = outToIn[1], m02 = outToIn[2], m03 = outToIn[3];
       const m10 = outToIn[4], m11 = outToIn[5], m12 = outToIn[6], m13 = outToIn[7];
       const m20 = outToIn[8], m21 = outToIn[9], m22 = outToIn[10], m23 = outToIn[11];
       const nxy = nx * ny;
-      const nxM1 = nx - 1;
-      const nyM1 = ny - 1;
-      const nzM1 = nz - 1;
       const inv255 = 1 / 255;
-
       let outIdx = 0;
-      if (isLinear) {
-        for (let z = 0; z < CONFORM_DIM; z++) {
-          const zx = z * m02 + m03;
-          const zy = z * m12 + m13;
-          const zz = z * m22 + m23;
-          for (let y = 0; y < CONFORM_DIM; y++) {
-            const bx = y * m01 + zx;
-            const by = y * m11 + zy;
-            const bz = y * m21 + zz;
-            for (let x = 0; x < CONFORM_DIM; x++, outIdx++) {
-              const fxp = x * m00 + bx;
-              const fyp = x * m10 + by;
-              const fzp = x * m20 + bz;
-              const ix = Math.floor(fxp);
-              const iy = Math.floor(fyp);
-              const iz = Math.floor(fzp);
-              if (ix < 0 || iy < 0 || iz < 0 || ix >= nxM1 || iy >= nyM1 || iz >= nzM1) {
-                continue;
-              }
-              const dx = fxp - ix;
-              const dy = fyp - iy;
-              const dz = fzp - iz;
-              const wx0 = 1 - dx;
-              const wy0 = 1 - dy;
-              const wz0 = 1 - dz;
-              const p = ix + iy * nx + iz * nxy;
-              const v00 = vol[p] * wx0 + vol[p + 1] * dx;
-              const v10 = vol[p + nx] * wx0 + vol[p + nx + 1] * dx;
-              const v01 = vol[p + nxy] * wx0 + vol[p + nxy + 1] * dx;
-              const v11 = vol[p + nx + nxy] * wx0 + vol[p + nx + nxy + 1] * dx;
-              const v = (v00 * wy0 + v10 * dy) * wz0 + (v01 * wy0 + v11 * dy) * dz;
-              if (asFloat32) {
-                outImg[outIdx] = v <= 0 ? 0 : v >= 255 ? 1 : v * inv255;
-              } else {
-                const vf = Math.fround(v);
-                outImg[outIdx] = vf <= 0 ? 0 : vf >= 255 ? 255 : Math.floor(vf + 0.5);
-              }
+      let written = 0;
+      for (let z = 0; z < CONFORM_DIM; z++) {
+        const zx = z * m02 + m03, zy = z * m12 + m13, zz = z * m22 + m23;
+        for (let y = 0; y < CONFORM_DIM; y++) {
+          const bx = y * m01 + zx, by = y * m11 + zy, bz = y * m21 + zz;
+          for (let x = 0; x < CONFORM_DIM; x++, outIdx++) {
+            const ix = Math.round(x * m00 + bx);
+            const iy = Math.round(x * m10 + by);
+            const iz = Math.round(x * m20 + bz);
+            if (ix < 0 || iy < 0 || iz < 0 || ix >= nx || iy >= ny || iz >= nz) continue;
+            const v = vol[ix + iy * nx + iz * nxy];
+            if (asFloat32) {
+              outImg[outIdx] = v <= 0 ? 0 : v >= 255 ? 1 : v * inv255;
+            } else {
+              const q = v <= 0 ? 0 : v >= 255 ? 255 : Math.floor(v + 0.5);
+              outImg[outIdx] = q;
+              outHist256[q]++;
             }
-          }
-        }
-      } else {
-        for (let z = 0; z < CONFORM_DIM; z++) {
-          const zx = z * m02 + m03;
-          const zy = z * m12 + m13;
-          const zz = z * m22 + m23;
-          for (let y = 0; y < CONFORM_DIM; y++) {
-            const bx = y * m01 + zx;
-            const by = y * m11 + zy;
-            const bz = y * m21 + zz;
-            for (let x = 0; x < CONFORM_DIM; x++, outIdx++) {
-              const ix = Math.round(x * m00 + bx);
-              const iy = Math.round(x * m10 + by);
-              const iz = Math.round(x * m20 + bz);
-              if (ix < 0 || iy < 0 || iz < 0 || ix >= nx || iy >= ny || iz >= nz) {
-                continue;
-              }
-              const v = vol[ix + iy * nx + iz * nxy];
-              if (asFloat32) {
-                outImg[outIdx] = v <= 0 ? 0 : v >= 255 ? 1 : v * inv255;
-              } else {
-                outImg[outIdx] = v <= 0 ? 0 : v >= 255 ? 255 : Math.floor(v + 0.5);
-              }
-            }
+            written++;
           }
         }
       }
+      if (!asFloat32) outHist256[fillU8] += CONFORM_NVOX - written;
     }
   }
 
+  return buildConformReturn(outImg, outAffine, asFloat32, outHist256, inferenceFHigh, inferenceImg, inferenceHist256);
+}
+
+function buildConformReturn(outImg, outAffine, asFloat32, outHist256, inferenceFHigh, inferenceImg, inferenceHist256) {
   const out = {
     img: outImg,
+    hist: outHist256,
     dims: [3, CONFORM_DIM, CONFORM_DIM, CONFORM_DIM, 1, 1, 1, 1],
     pixDims: [1, 1, 1, 1, 1, 0, 0, 0],
     affine: outAffine,
@@ -847,6 +1635,15 @@ export function conformVolumeData({
   };
   if (inferenceFHigh != null) {
     out.inferenceImg = inferenceImg;
+    out.inferenceHist = inferenceHist256;
   }
   return out;
+}
+
+/**
+ * Conform a 3D NIfTI volume to 256³ isotropic 1 mm LIA (or RAS) uint8 (or float32).
+ */
+export function conformVolumeData(params) {
+  const prep = prepareConformInput(params);
+  return finishConformOnCpu(prep);
 }

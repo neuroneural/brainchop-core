@@ -238,7 +238,7 @@ try {
     )
   }
 
-  // 3. MindGrab mask + borderMm
+  // 3. MindGrab mask + borderMm (conformed t1_crop + non-conformed int16 t1_2mm)
   {
     const info = await page.evaluate(async ({ origin }) => {
       const { segment } = await import(`${origin}/index.js`)
@@ -254,6 +254,36 @@ try {
     check(
       info.hasMask && intent === 1002 && ones > 500_000,
       `mindgrab mask + borderMm=2: valid binary NIFTI_INTENT_LABEL (${ones} voxels, ${info.elapsedMs} ms)`,
+    )
+
+    const info2mm = await page.evaluate(async ({ origin }) => {
+      const { segment } = await import(`${origin}/index.js`)
+      const buf = await (await fetch(`${origin}/t1_2mm.nii.gz`)).arrayBuffer()
+      const res = await segment(buf, { model: 'mindgrab', backend: 'webgpu', mask: true })
+      await fetch(`${origin}/mg-2mm-img`, { method: 'POST', body: res.image })
+      await fetch(`${origin}/mg-2mm-mask`, { method: 'POST', body: res.mask })
+      return { elapsedMs: Math.round(res.elapsedMs), hasMask: !!res.mask }
+    }, { origin })
+    const img2mm = gunzipSync(received.get('mg-2mm-img'))
+    const mask2mm = gunzipSync(received.get('mg-2mm-mask'))
+    const imgDv = new DataView(img2mm.buffer, img2mm.byteOffset, 352)
+    const maskDv = new DataView(mask2mm.buffer, mask2mm.byteOffset, 352)
+    const nvox2mm = 96 * 128 * 128
+    let maskOnes2mm = 0, invalidMaskBytes = 0
+    for (let i = 352; i < mask2mm.length; i++) {
+      if (mask2mm[i] === 1) maskOnes2mm++
+      else if (mask2mm[i] !== 0) invalidMaskBytes++
+    }
+    check(
+      info2mm.hasMask &&
+      imgDv.getInt16(70, true) === 4 && // DT_INT16 preserved
+      img2mm.byteLength === 352 + nvox2mm * 2 &&
+      maskDv.getInt16(68, true) === 1002 &&
+      maskDv.getInt16(70, true) === 2 &&
+      mask2mm.byteLength === 352 + nvox2mm &&
+      invalidMaskBytes === 0 &&
+      maskOnes2mm > 100_000 && maskOnes2mm < 400_000,
+      `mindgrab native 2mm (t1_2mm): preserved DT_INT16 + binary mask (${maskOnes2mm} brain voxels, ${info2mm.elapsedMs} ms)`,
     )
   }
 
@@ -381,6 +411,42 @@ try {
       maxBrainDiff <= 2 / 255 &&
       isMonotonicProgress(info.events),
       `segmentTissues (mindmap, worker=${useWorker}): gm=${gmNz} wm=${wmNz} csf=${csfNz} brain=${brainNz} max|brain-(gm+wm)|=${maxBrainDiff.toFixed(4)} (${info.elapsedMs} ms)`,
+    )
+  }
+
+  // 6b. segmentTissues on non-conformed t1_2mm.nii.gz (native 96x128x128 grid)
+  {
+    const info2mm = await page.evaluate(async ({ origin }) => {
+      const { segmentTissues } = await import(`${origin}/index.js`)
+      const buf = await (await fetch(`${origin}/t1_2mm.nii.gz`)).arrayBuffer()
+      const events = []
+      const res = await segmentTissues(buf, {
+        model: 'mindmap',
+        backend: 'webgpu',
+        onProgress: (ev) => events.push(ev),
+      })
+      for (const k of ['gm', 'wm', 'csf', 'brain']) {
+        await fetch(`${origin}/tissues-2mm-${k}`, { method: 'POST', body: res.tissues[k] })
+      }
+      return { elapsedMs: Math.round(res.elapsedMs), events }
+    }, { origin })
+    const nvox2mm = 96 * 128 * 128
+    const maps2mm = {}
+    for (const k of ['gm', 'wm', 'csf', 'brain']) {
+      const raw = gunzipSync(received.get(`tissues-2mm-${k}`))
+      assert.equal(raw.byteLength, 352 + nvox2mm, `tissues 2mm ${k} byteLength`)
+      maps2mm[k] = raw.subarray(352)
+    }
+    let brainNz2mm = 0, maxDiff2mm = 0
+    for (let i = 0; i < nvox2mm; i++) {
+      const g = maps2mm.gm[i] / 255, w = maps2mm.wm[i] / 255, b = maps2mm.brain[i] / 255
+      if (b > 0) brainNz2mm++
+      const d = Math.abs(b - Math.min(1, g + w))
+      if (d > maxDiff2mm) maxDiff2mm = d
+    }
+    check(
+      brainNz2mm > 100_000 && maxDiff2mm <= 3 / 255 && isMonotonicProgress(info2mm.events),
+      `segmentTissues native 2mm (t1_2mm): brain=${brainNz2mm} max|brain-(gm+wm)|=${maxDiff2mm.toFixed(4)} (${info2mm.elapsedMs} ms)`,
     )
   }
 

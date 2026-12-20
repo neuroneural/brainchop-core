@@ -141,11 +141,13 @@
 #if BC_WGL_CS == 8
 #define BC_WGL_PER_PLANE(M) M("0") M("1")
 #define BC_WGL_PER_QUAD(M)  M("0","0") M("1","8")
+#define BC_WGL_PER_PLANE_Z1(M) M("0","2") M("1","3")
 #define BC_WGL_CS4 "2"
 #define BC_WGL_TAP "16"
 #elif BC_WGL_CS == 16
 #define BC_WGL_PER_PLANE(M) M("0") M("1") M("2") M("3")
 #define BC_WGL_PER_QUAD(M)  M("0","0") M("1","16") M("2","32") M("3","48")
+#define BC_WGL_PER_PLANE_Z1(M) M("0","4") M("1","5") M("2","6") M("3","7")
 #define BC_WGL_CS4 "4"
 #define BC_WGL_TAP "64"
 #elif BC_WGL_CS == 24
@@ -282,61 +284,6 @@
 	"}\n"
 
 #if BC_WGL_HAS_VOX2
-#if BC_WGL_CS == 8
-#define BC_WGL_QUAD2(qa, qb, off) \
-	"  { for (int i = 0; i < 4; ++i) {\n" \
-	"      float v = " qa "[i];\n" \
-	"      float u = " qb "[i];\n" \
-	"      int w = b + " off " + i * 2;\n" \
-	"      vec4 W0 = wf(w), W1 = wf(w + 1);\n" \
-	"      a0 += W0 * v; a1 += W1 * v;\n" \
-	"      b0 += W0 * u; b1 += W1 * u;\n" \
-	"    } }\n"
-
-#define BC_GLSL_CONV_HIDDEN2 \
-	BC_GLSL_PREAMBLE \
-	"uniform highp sampler3D s0, s1;\n" \
-	BC_GLSL_WFETCH \
-	"uniform int uZ;\n" \
-	"uniform int uDil;\n" \
-	"uniform int uWQ0;\n" \
-	"layout(location = 0) out vec4 o0;\n" \
-	"layout(location = 1) out vec4 o1;\n" \
-	"layout(location = 2) out vec4 n0;\n" \
-	"layout(location = 3) out vec4 n1;\n" \
-	"void main() {\n" \
-	"  int x = int(gl_FragCoord.x);\n" \
-	"  int y = int(gl_FragCoord.y);\n" \
-	"  vec4 a0 = vec4(0.0), a1 = vec4(0.0);\n" \
-	"  vec4 b0 = vec4(0.0), b1 = vec4(0.0);\n" \
-	"  int tap = 0;\n" \
-	"  for (int dz = -1; dz <= 1; ++dz) {\n" \
-	"  for (int dy = -1; dy <= 1; ++dy) {\n" \
-	"  for (int dx = -1; dx <= 1; ++dx) {\n" \
-	"    int sx = x + dx * uDil;\n" \
-	"    int sy = y + dy * uDil;\n" \
-	"    int za = uZ + dz * uDil;\n" \
-	"    int zb = za + 1;\n" \
-	"    bool okxy = sx >= 0 && sx < DIM && sy >= 0 && sy < DIM;\n" \
-	"    float ma = (okxy && za >= 0 && za < DIM) ? 1.0 : 0.0;\n" \
-	"    float mb = (okxy && zb >= 0 && zb < DIM) ? 1.0 : 0.0;\n" \
-	"    int cx = clamp(sx, 0, DIM - 1);\n" \
-	"    int cy = clamp(sy, 0, DIM - 1);\n" \
-	"    ivec3 ca = ivec3(cx, cy, clamp(za, 0, DIM - 1));\n" \
-	"    ivec3 cb = ivec3(cx, cy, clamp(zb, 0, DIM - 1));\n" \
-	"    vec4 q0 = texelFetch(s0, ca, 0) * ma;\n" \
-	"    vec4 q1 = texelFetch(s1, ca, 0) * ma;\n" \
-	"    vec4 r0 = texelFetch(s0, cb, 0) * mb;\n" \
-	"    vec4 r1 = texelFetch(s1, cb, 0) * mb;\n" \
-	"    int b = uWQ0 + tap * 16;\n" \
-	BC_WGL_QUAD2("q0", "r0", "0") \
-	BC_WGL_QUAD2("q1", "r1", "8") \
-	"    ++tap;\n" \
-	"  }}}\n" \
-	"  o0 = a0; o1 = a1;\n" \
-	"  n0 = b0; n1 = b1;\n" \
-	"}\n"
-#else /* BC_WGL_CS == 16 */
 /*
  * The same convolution computing TWO z slices per fragment.
  *
@@ -350,9 +297,10 @@
  *
  * Blocking over z costs none of that. `glFramebufferTextureLayer` attaches an
  * IMAGE, not a texture, so layer z and layer z+1 of the same texture are two
- * different images and may both be attached to one framebuffer. Attachments 0-3
- * take layer z and 4-7 layer z+1. **The activation layout does not change at
- * all**, so moments, norm and classify are untouched.
+ * different images and may both be attached to one framebuffer. Attachments
+ * 0..CS/4-1 take layer z and the next CS/4 layer z+1 (BC_WGL_PER_PLANE_Z1).
+ * **The activation layout does not change at all**, so moments, norm and
+ * classify are untouched.
  *
  * What it buys: the 1728 weight quads are fetched once and consumed by two
  * voxels, halving the weight traffic that dominates GPU time -- 91-93% at one
@@ -365,36 +313,34 @@
  * It needs eight draw buffers, and the GLES 3.0 floor is four. The backend
  * probes and falls back to BC_GLSL_CONV_HIDDEN, which is why both exist.
  */
-#define BC_WGL_QUAD2(qa, qb, off) \
+#define BC_WGL_OUT_Z1(n, loc) "layout(location = " loc ") out vec4 n" n ";\n"
+#define BC_WGL_ACC2(n)    "  vec4 a" n " = vec4(0.0), b" n " = vec4(0.0);\n"
+#define BC_WGL_FETCH2(n) \
+	"    vec4 q" n " = texelFetch(s" n ", ca, 0) * ma;\n" \
+	"    vec4 r" n " = texelFetch(s" n ", cb, 0) * mb;\n"
+#define BC_WGL_FMA2(n)    "      { vec4 W = wf(w + " n "); a" n " += W * v; b" n " += W * u; }\n"
+#define BC_WGL_STORE2(n)  "  o" n " = a" n "; n" n " = b" n ";\n"
+#define BC_WGL_QUAD2(n, off) \
 	"  { for (int i = 0; i < 4; ++i) {\n" \
-	"      float v = " qa "[i];\n" \
-	"      float u = " qb "[i];\n" \
-	"      int w = b + " off " + i * 4;\n" \
-	"      vec4 W0 = wf(w), W1 = wf(w + 1), W2 = wf(w + 2), W3 = wf(w + 3);\n" \
-	"      a0 += W0 * v; a1 += W1 * v; a2 += W2 * v; a3 += W3 * v;\n" \
-	"      b0 += W0 * u; b1 += W1 * u; b2 += W2 * u; b3 += W3 * u;\n" \
+	"      float v = q" n "[i];\n" \
+	"      float u = r" n "[i];\n" \
+	"      int w = b + " off " + i * " BC_WGL_CS4 ";\n" \
+	BC_WGL_PER_PLANE(BC_WGL_FMA2) \
 	"    } }\n"
 
 #define BC_GLSL_CONV_HIDDEN2 \
 	BC_GLSL_PREAMBLE \
-	"uniform highp sampler3D s0, s1, s2, s3;\n" \
+	BC_WGL_PER_PLANE(BC_WGL_SAMPLER) \
 	BC_GLSL_WFETCH \
 	"uniform int uZ;\n" \
 	"uniform int uDil;\n" \
 	"uniform int uWQ0;\n" \
-	"layout(location = 0) out vec4 o0;\n" \
-	"layout(location = 1) out vec4 o1;\n" \
-	"layout(location = 2) out vec4 o2;\n" \
-	"layout(location = 3) out vec4 o3;\n" \
-	"layout(location = 4) out vec4 n0;\n" \
-	"layout(location = 5) out vec4 n1;\n" \
-	"layout(location = 6) out vec4 n2;\n" \
-	"layout(location = 7) out vec4 n3;\n" \
+	BC_WGL_PER_PLANE(BC_WGL_OUT) \
+	BC_WGL_PER_PLANE_Z1(BC_WGL_OUT_Z1) \
 	"void main() {\n" \
 	"  int x = int(gl_FragCoord.x);\n" \
 	"  int y = int(gl_FragCoord.y);\n" \
-	"  vec4 a0 = vec4(0.0), a1 = vec4(0.0), a2 = vec4(0.0), a3 = vec4(0.0);\n" \
-	"  vec4 b0 = vec4(0.0), b1 = vec4(0.0), b2 = vec4(0.0), b3 = vec4(0.0);\n" \
+	BC_WGL_PER_PLANE(BC_WGL_ACC2) \
 	"  int tap = 0;\n" \
 	"  for (int dz = -1; dz <= 1; ++dz) {\n" \
 	"  for (int dy = -1; dy <= 1; ++dy) {\n" \
@@ -410,25 +356,13 @@
 	"    int cy = clamp(sy, 0, DIM - 1);\n" \
 	"    ivec3 ca = ivec3(cx, cy, clamp(za, 0, DIM - 1));\n" \
 	"    ivec3 cb = ivec3(cx, cy, clamp(zb, 0, DIM - 1));\n" \
-	"    vec4 q0 = texelFetch(s0, ca, 0) * ma;\n" \
-	"    vec4 q1 = texelFetch(s1, ca, 0) * ma;\n" \
-	"    vec4 q2 = texelFetch(s2, ca, 0) * ma;\n" \
-	"    vec4 q3 = texelFetch(s3, ca, 0) * ma;\n" \
-	"    vec4 r0 = texelFetch(s0, cb, 0) * mb;\n" \
-	"    vec4 r1 = texelFetch(s1, cb, 0) * mb;\n" \
-	"    vec4 r2 = texelFetch(s2, cb, 0) * mb;\n" \
-	"    vec4 r3 = texelFetch(s3, cb, 0) * mb;\n" \
-	"    int b = uWQ0 + tap * 64;\n" \
-	BC_WGL_QUAD2("q0", "r0", "0") \
-	BC_WGL_QUAD2("q1", "r1", "16") \
-	BC_WGL_QUAD2("q2", "r2", "32") \
-	BC_WGL_QUAD2("q3", "r3", "48") \
+	BC_WGL_PER_PLANE(BC_WGL_FETCH2) \
+	"    int b = uWQ0 + tap * " BC_WGL_TAP ";\n" \
+	BC_WGL_PER_QUAD(BC_WGL_QUAD2) \
 	"    ++tap;\n" \
 	"  }}}\n" \
-	"  o0 = a0; o1 = a1; o2 = a2; o3 = a3;\n" \
-	"  n0 = b0; n1 = b1; n2 = b2; n3 = b3;\n" \
+	BC_WGL_PER_PLANE(BC_WGL_STORE2) \
 	"}\n"
-#endif /* BC_WGL_CS == 8 / 16 */
 #endif /* BC_WGL_HAS_VOX2 */
 
 /*

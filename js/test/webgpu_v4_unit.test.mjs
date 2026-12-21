@@ -36,6 +36,7 @@ import {
   applyWebGpuUrlOverrides,
 } from '../src/webgpu/gpu-compatibility.js'
 import { __buildShadersForTest } from '../src/webgpu/meshnet_fast_v4_runner.js'
+import { runGpuCatLite } from '../src/webgpu/cat-lite-gpu.js'
 import {
   hasWebgl2ContextLossLog,
   isWebgl2RuntimeFailure,
@@ -2938,4 +2939,181 @@ test('resliceVolumeData foreground bbox row clipping matches unclipped reference
     srcImg: lbl104.data, srcDims: [256, 256, 256], srcAffine: flatToNested4x4(lbl104.header.stoXyz),
     dstDims: mm2Dims, dstAffine: mm2Aff, labelOutputType: 'uint8',
   })
+})
+
+test('runGpuCatLite chunks cat_eval and cat_reslice_u8 in paced mode while keeping unpaced single-dispatch', async () => {
+  const prevStage = globalThis.GPUShaderStage
+  const prevUsage = globalThis.GPUBufferUsage
+  const prevMap = globalThis.GPUMapMode
+  globalThis.GPUShaderStage = { COMPUTE: 4 }
+  globalThis.GPUBufferUsage = { UNIFORM: 64, COPY_DST: 8 }
+  globalThis.GPUMapMode = { READ: 1 }
+
+  const NVOX = 256 * 256 * 256
+  const MASK_WORDS = NVOX >>> 5
+  const MASK_BYTES = MASK_WORDS * 4
+  const conformedImg = new Uint8Array(NVOX)
+  const ident = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+  const options = {
+    catLiteMinSupport: 0.03,
+    catLitePurePriorPower: 3.0,
+    catLiteMinMeanSeparation: 0.035,
+    catLiteSigmaFloor: 0.025,
+    catLiteBiasSmoothPasses: 3,
+    catLitePriorStrength: 0.8,
+    catLiteIntensityStrength: 0.75,
+    catLiteMixelPrior: 0.35,
+    catLiteCsfWmMixelPrior: 6.0,
+    catLiteSpatialWeight: 0.25,
+  }
+
+  const runWithPaced = async (paced) => {
+    let lastUbo = new Uint8Array(128)
+    let lastPipe = ''
+    let statsCalls = 0
+    let yields = 0
+    let onWorkDoneCalls = 0
+    const evalDispatches = []
+    const resliceDispatches = []
+    let readbackAb = new ArrayBuffer(0)
+
+    const fillReadback = (pipeName, size) => {
+      if (pipeName === 'cat_support') {
+        const ab = new ArrayBuffer(MASK_BYTES + 16)
+        const mask = new Uint32Array(ab, 0, MASK_WORDS)
+        // Single 6-connected vertical pillar z=16..240 at (128,128)
+        for (let z = 16; z <= 240; z++) {
+          const idx = (z * 256 + 128) * 256 + 128
+          mask[idx >>> 5] |= 1 << (idx & 31)
+        }
+        const flags = new Uint32Array(ab, MASK_BYTES, 4)
+        flags[0] = 0; flags[1] = 1; flags[2] = 1; flags[3] = 1
+        return ab
+      }
+      if (pipeName === 'cat_stats') {
+        const ab = new ArrayBuffer(256 * 6 * 4)
+        const f = new Float32Array(ab)
+        const isVar = statsCalls === 2
+        statsCalls++
+        // Put well-separated CSF(0.2) < GM(0.5) < WM(0.8) across slice 0 with weight 200 each
+        f[0] = isVar ? 2.0 : 40.0
+        f[1] = isVar ? 2.0 : 100.0
+        f[2] = isVar ? 2.0 : 160.0
+        f[3] = 200.0; f[4] = 200.0; f[5] = 200.0
+        return ab
+      }
+      if (pipeName === 'cat_bias') {
+        return new ArrayBuffer(4096 * 2 * 4)
+      }
+      return new ArrayBuffer(size)
+    }
+
+    const dummyBuf = (tag) => ({ tag, destroy() {} })
+    const readbackBuf = {
+      tag: 'readback',
+      async mapAsync(_mode, _off, size) {
+        readbackAb = fillReadback(lastPipe, size)
+      },
+      getMappedRange(off = 0, size = readbackAb.byteLength) {
+        return readbackAb.slice(off, off + size)
+      },
+      unmap() {},
+    }
+
+    const device = {
+      createShaderModule: ({ label, code }) => ({ label, code }),
+      createBindGroupLayout: (desc) => desc,
+      createPipelineLayout: (desc) => desc,
+      async createComputePipelineAsync({ compute }) {
+        return { label: compute.module.label, code: compute.module.code }
+      },
+      createBuffer: ({ size }) => ({ size, destroyed: false, destroy() { this.destroyed = true } }),
+      createBindGroup: (desc) => desc,
+      createCommandEncoder: () => ({
+        clearBuffer() {},
+        beginComputePass() {
+          let pipe = null
+          return {
+            setPipeline(p) { pipe = p; lastPipe = p.label },
+            setBindGroup() {},
+            dispatchWorkgroups(x, y, z) {
+              if (pipe.label === 'cat_eval') {
+                const u = new Uint32Array(lastUbo.buffer, lastUbo.byteOffset, 32)
+                evalDispatches.push({ x, y, z, zStart: u[28] })
+              } else if (pipe.label === 'cat_reslice_u8') {
+                const u = new Uint32Array(lastUbo.buffer, lastUbo.byteOffset, 20)
+                resliceDispatches.push({ x, y, z, kStart: u[18], kCount: u[19] })
+              }
+            },
+            end() {},
+          }
+        },
+        copyBufferToBuffer() {},
+        finish() { return {} },
+      }),
+      queue: {
+        writeBuffer(_buf, _off, data) {
+          if (data instanceof ArrayBuffer) {
+            if (data.byteLength <= 128) lastUbo = new Uint8Array(data.slice(0))
+          } else if (ArrayBuffer.isView(data) && data.byteLength <= 128) {
+            lastUbo = new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength))
+          }
+        },
+        submit() {},
+        async onSubmittedWorkDone() { onWorkDoneCalls++ },
+      },
+    }
+
+    const out = await runGpuCatLite({
+      device,
+      enc: device.createCommandEncoder(),
+      gmBuf: dummyBuf('gm'),
+      wmBuf: dummyBuf('wm'),
+      csfBuf: dummyBuf('csf'),
+      supBuf: dummyBuf('sup'),
+      scratchBuf: dummyBuf('scratch'),
+      readbackBuf,
+      conformedImg,
+      normOffset: 0,
+      normRange: 255,
+      options,
+      dims: [256, 256, 256],
+      dstToSrc: ident,
+      srcToDst: ident,
+      paced,
+      yieldAfterChunk: async () => { yields++ },
+    })
+    assert.ok(out && out.catLiteStats?.applied, `expected applied catLiteStats (paced=${paced})`)
+    return { evalDispatches, resliceDispatches, yields, onWorkDoneCalls }
+  }
+
+  try {
+    const fast = await runWithPaced(false)
+    assert.deepEqual(fast.evalDispatches, [{ x: 2, y: 64, z: 256, zStart: 0 }])
+    assert.equal(fast.resliceDispatches.length, 1)
+    assert.equal(fast.resliceDispatches[0].kStart, 14)
+    assert.equal(fast.resliceDispatches[0].kCount, 229)
+    assert.equal(fast.yields, 0)
+    assert.equal(fast.onWorkDoneCalls, 0)
+
+    const slow = await runWithPaced(true)
+    assert.deepEqual(slow.evalDispatches, [
+      { x: 2, y: 64, z: 64, zStart: 0 },
+      { x: 2, y: 64, z: 64, zStart: 64 },
+      { x: 2, y: 64, z: 64, zStart: 128 },
+      { x: 2, y: 64, z: 64, zStart: 192 },
+    ])
+    assert.deepEqual(slow.resliceDispatches, [
+      { x: 4, y: 256, z: 64, kStart: 14, kCount: 64 },
+      { x: 4, y: 256, z: 64, kStart: 78, kCount: 64 },
+      { x: 4, y: 256, z: 64, kStart: 142, kCount: 64 },
+      { x: 4, y: 256, z: 37, kStart: 206, kCount: 37 },
+    ])
+    assert.equal(slow.onWorkDoneCalls, 4)
+    assert.equal(slow.yields, 7) // 4 eval chunks + 3 inter-reslice-chunk yields
+  } finally {
+    globalThis.GPUShaderStage = prevStage
+    globalThis.GPUBufferUsage = prevUsage
+    globalThis.GPUMapMode = prevMap
+  }
 })

@@ -461,6 +461,61 @@ try {
     )
   }
 
+  // 6c. segmentTissues under forced webgpuMode='low-memory' (LowMem128 + paced GPU CAT-lite chunking)
+  {
+    const infoPaced = await page.evaluate(async ({ origin }) => {
+      const { segmentTissues } = await import(`${origin}/index.js`)
+      const buf = await (await fetch(`${origin}/t1_crop.nii.gz`)).arrayBuffer()
+      const events = []
+      const logs = []
+      const res = await segmentTissues(buf, {
+        model: 'mindmap',
+        backend: 'webgpu',
+        webgpuMode: 'low-memory',
+        worker: true,
+        onProgress: (ev) => events.push(ev),
+        onLog: (l) => logs.push(l),
+      })
+      for (const k of ['gm', 'wm', 'csf', 'brain']) {
+        await fetch(`${origin}/tissues-lowmem-${k}`, { method: 'POST', body: res.tissues[k] })
+      }
+      return {
+        backend: res.backend,
+        ranInWorker: res.ranInWorker,
+        elapsedMs: Math.round(res.elapsedMs),
+        events,
+        logs,
+      }
+    }, { origin })
+    const planLog = infoPaced.logs.find((l) => l.includes('layout=LowMem128') && l.includes('exec=paced')) || ''
+    const pveLog = infoPaced.logs.find((l) => l.includes('[PVE] means')) || ''
+    const stdMaps = {}
+    const pacedMaps = {}
+    let maxDiff = 0, diffCount = 0, brainNz = 0
+    for (const k of ['gm', 'wm', 'csf', 'brain']) {
+      stdMaps[k] = gunzipSync(received.get(`tissues-true-${k}`)).subarray(352)
+      pacedMaps[k] = gunzipSync(received.get(`tissues-lowmem-${k}`)).subarray(352)
+      assert.equal(pacedMaps[k].length, stdMaps[k].length, `lowmem ${k} byteLength`)
+      for (let i = 0; i < stdMaps[k].length; i++) {
+        const d = Math.abs(pacedMaps[k][i] - stdMaps[k][i])
+        if (d > maxDiff) maxDiff = d
+        if (d > 2) diffCount++
+        if (k === 'brain' && pacedMaps[k][i] > 0) brainNz++
+      }
+    }
+    check(
+      Boolean(planLog) &&
+      Boolean(pveLog) &&
+      infoPaced.backend === 'webgpu' &&
+      infoPaced.ranInWorker &&
+      brainNz > 200_000 &&
+      diffCount < 5_000 &&
+      isMonotonicProgress(infoPaced.events),
+      `segmentTissues webgpuMode='low-memory' (LowMem128+paced): brain=${brainNz} maxDiff=${maxDiff}/255 diff>2=${diffCount} (${infoPaced.elapsedMs} ms)`,
+      `${planLog} | ${pveLog}`,
+    )
+  }
+
   // 7. Empty GPU result refusal + zero buffer leak check (mirrors segment.test.mjs)
   {
     const failed = await page.evaluate(async ({ origin }) => {

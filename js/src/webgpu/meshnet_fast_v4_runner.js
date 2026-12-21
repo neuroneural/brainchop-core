@@ -2097,6 +2097,12 @@ function createGpuIoController({
         } else if (ti < 2) {
           enc.copyBufferToBuffer(labels8Buf, 0, ts.buf, 0, outBufBytes);
         }
+        if (paced) {
+          device.queue.submit([enc.finish()]);
+          await device.queue.onSubmittedWorkDone();
+          await yieldAfterPacedChunk();
+          enc = device.createCommandEncoder();
+        }
       }
 
       if (nativeOut && ioOpts?.catLite) {
@@ -2111,6 +2117,8 @@ function createGpuIoController({
           readbackBuf,
           normOffset: ioOpts.normOffset,
           normRange: ioOpts.normRange,
+          paced,
+          yieldAfterChunk: yieldAfterPacedChunk,
           ...ioOpts.catLite,
         });
         if (fitted) {

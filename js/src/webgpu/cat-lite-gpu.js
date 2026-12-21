@@ -258,6 +258,7 @@ struct EvalParams {
   kGc : f32, kGw : f32, kCw : f32, cLogCsf : f32,
   cLogGm : f32, cLogWm : f32, cLogGc : f32, cLogGw : f32,
   cLogCw : f32, invMuGmCsf : f32, invMuWmGm : f32, invMuWmCsf : f32,
+  zStart : u32, pad0 : u32, pad1 : u32, pad2 : u32,
 };
 @group(0) @binding(0) var<storage, read> gm : array<f32>;
 @group(0) @binding(1) var<storage, read> wm : array<f32>;
@@ -339,7 +340,7 @@ fn eval_voxel(x : u32, y : u32, z : u32, i : u32) -> vec3<f32> {
 fn main(@builtin(global_invocation_id) g : vec3<u32>) {
   let x0 = g.x * 2u;
   let y = g.y;
-  let z = g.z;
+  let z = p.zStart + g.z;
   let i0 = (z * 256u + y) * 256u + x0;
   let t0 = eval_voxel(x0, y, z, i0);
   let t1 = eval_voxel(x0 + 1u, y, z, i0 + 1u);
@@ -459,6 +460,8 @@ export async function runGpuCatLite({
   dims: [nx, ny, nz],
   dstToSrc,
   srcToDst,
+  paced = false,
+  yieldAfterChunk = null,
 }) {
   const {
     catLiteMinSupport: minSupport,
@@ -490,6 +493,9 @@ export async function runGpuCatLite({
     layout: bgl,
     entries: bufs.map((resource, binding) => ({ binding, resource })),
   });
+  const yieldIfPaced = async () => {
+    if (paced && yieldAfterChunk) await yieldAfterChunk();
+  };
 
   try {
     // 1. Support bitmask + finite/nonzero validation (reads back 2 MiB + 16 B)
@@ -614,7 +620,8 @@ export async function runGpuCatLite({
 
     const gain = (sigma) => intensityStrength * (-0.5 / (sigma * sigma));
     const logNorm = (sigma) => -intensityStrength * Math.log(sigma);
-    device.queue.writeBuffer(ubo, 0, new Float32Array([
+    const evalAb = new ArrayBuffer(128);
+    new Float32Array(evalAb, 0, 28).set([
       normOffset, invNormRange, minSupport, spatialWeight,
       priorStrength, mixelPrior * 2, csfWmMixelPrior * 2, muCsf,
       muGm, muWm, mixGcMean, mixGwMean,
@@ -622,29 +629,38 @@ export async function runGpuCatLite({
       gain(mixGcSigma), gain(mixGwSigma), gain(mixCwSigma), logNorm(sigmaCsf),
       logNorm(sigmaGm), logNorm(sigmaWm), logNorm(mixGcSigma), logNorm(mixGwSigma),
       logNorm(mixCwSigma), 1 / (muGm - muCsf), 1 / (muWm - muGm), 1 / (muWm - muCsf),
-    ]));
-
-    const eEval = device.createCommandEncoder();
-    {
+    ]);
+    const evalU32 = new Uint32Array(evalAb);
+    const bgEval = mkBg(pipes.pEval.bgl, [
+      s64(gmBuf), s64(wmBuf), s64(csfBuf), s64(supBuf), s64(scratchBuf), { buffer: ubo, offset: 0, size: 128 },
+    ]);
+    const evalSliceChunk = paced ? 64 : DIM;
+    for (let z0 = 0; z0 < DIM; z0 += evalSliceChunk) {
+      const zCount = Math.min(evalSliceChunk, DIM - z0);
+      evalU32[28] = z0;
+      device.queue.writeBuffer(ubo, 0, evalAb);
+      const eEval = device.createCommandEncoder();
       const p = eEval.beginComputePass();
       p.setPipeline(pipes.pEval.pipe);
-      p.setBindGroup(0, mkBg(pipes.pEval.bgl, [
-        s64(gmBuf), s64(wmBuf), s64(csfBuf), s64(supBuf), s64(scratchBuf), { buffer: ubo, offset: 0, size: 112 },
-      ]));
-      p.dispatchWorkgroups(2, 64, DIM);
+      p.setBindGroup(0, bgEval);
+      p.dispatchWorkgroups(2, 64, zCount);
       p.end();
+      device.queue.submit([eEval.finish()]);
+      if (paced) {
+        await device.queue.onSubmittedWorkDone();
+        await yieldIfPaced();
+      }
     }
 
-    device.queue.submit([eEval.finish()]);
-
-    // 7. Reslice to the output grid in chunks of at most 64 MiB, only reading back
-    // slices the fitted box can reach.
+    // 7. Reslice to the output grid in chunks of at most 64 MiB (16 MiB when paced),
+    // only reading back slices the fitted box can reach.
     const nvox = nx * ny * nz;
     const maps = [0, 1, 2, 3].map(() => new Uint8Array(nvox));
     const [gmOut, wmOut, csfOut, brainOut] = maps;
     const [kMin, kMax] = reachableSlices(box, srcToDst, nz);
     const nxy = nx * ny;
-    const maxSlicesPerChunk = Math.floor(NVOX / nxy);
+    const maxChunkVox = paced ? Math.min(NVOX, 4_194_304) : NVOX;
+    const maxSlicesPerChunk = Math.max(1, Math.floor(maxChunkVox / nxy));
     const bgReslice = mkBg(pipes.pReslice.bgl, [
       s64(scratchBuf), s64(supBuf), s64(gmBuf), { buffer: ubo, offset: 0, size: 80 },
     ]);
@@ -679,6 +695,9 @@ export async function runGpuCatLite({
         brainOut[dst] = rgba[q + 3];
       }
       readbackBuf.unmap();
+      if (paced && k0 + maxSlicesPerChunk <= kMax) {
+        await yieldIfPaced();
+      }
     }
 
     maps.catLiteStats = {

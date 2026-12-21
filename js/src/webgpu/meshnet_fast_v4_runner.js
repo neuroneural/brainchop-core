@@ -40,6 +40,7 @@ import {
   tissueProbabilityConfig,
   smoothAndGateTissuePriors,
 } from './probability.js';
+import { runGpuCatLite } from './cat-lite-gpu.js';
 import { transposeVolume3D } from './tensor-utils.js';
 
 const DIM = 256;
@@ -2096,6 +2097,28 @@ function createGpuIoController({
         } else if (ti < 2) {
           enc.copyBufferToBuffer(labels8Buf, 0, ts.buf, 0, outBufBytes);
         }
+      }
+
+      if (nativeOut && ioOpts?.catLite) {
+        const fitted = await runGpuCatLite({
+          device,
+          enc,
+          gmBuf: probSlots.y0,
+          wmBuf: probSlots.y1,
+          csfBuf: probSlots.b,
+          supBuf: probSlots.sup,
+          scratchBuf: labels8Buf,
+          readbackBuf,
+          normOffset: ioOpts.normOffset,
+          normRange: ioOpts.normRange,
+          ...ioOpts.catLite,
+        });
+        if (fitted) {
+          if (paced && onProgress) onProgress(1.0, '');
+          return fitted;
+        }
+        // Fit declined: the priors are intact, so let the CPU path report why.
+        enc = device.createCommandEncoder();
       }
 
       const resBufs = nativeOut

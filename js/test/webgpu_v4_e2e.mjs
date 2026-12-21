@@ -393,8 +393,11 @@ try {
       assert.ok(Math.abs(slope - 1 / 255) < 1e-6, `${k}: expected scl_slope=1/255, got ${slope}`)
       maps[k] = raw.subarray(352)
     }
-    let gmNz = 0, wmNz = 0, csfNz = 0, brainNz = 0, maxBrainDiff = 0
+    // Clipped or misplaced tissue output leaves labelled voxels without tissue (1 in 1.25M today).
+    const labels = gunzipSync(readFileSync(join(repo, 'test', 'labels24.nii.gz'))).subarray(352)
+    let gmNz = 0, wmNz = 0, csfNz = 0, brainNz = 0, maxBrainDiff = 0, untissued = 0
     for (let i = 0; i < maps.gm.length; i++) {
+      if (labels[i] && !(maps.gm[i] | maps.wm[i] | maps.csf[i])) untissued++
       const g = maps.gm[i] / 255
       const w = maps.wm[i] / 255
       const c = maps.csf[i] / 255
@@ -411,9 +414,9 @@ try {
       info.backend === 'webgpu' &&
       info.ranInWorker === useWorker &&
       gmNz > 100_000 && wmNz > 100_000 && csfNz > 50_000 && brainNz > 200_000 &&
-      maxBrainDiff <= 2 / 255 &&
+      maxBrainDiff <= 2 / 255 && untissued < 100 &&
       isMonotonicProgress(info.events),
-      `segmentTissues (mindmap, worker=${useWorker}): gm=${gmNz} wm=${wmNz} csf=${csfNz} brain=${brainNz} max|brain-(gm+wm)|=${maxBrainDiff.toFixed(4)} (${info.elapsedMs} ms)`,
+      `segmentTissues (mindmap, worker=${useWorker}): gm=${gmNz} wm=${wmNz} csf=${csfNz} brain=${brainNz} max|brain-(gm+wm)|=${maxBrainDiff.toFixed(4)} untissued=${untissued} (${info.elapsedMs} ms)`,
     )
   }
 

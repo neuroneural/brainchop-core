@@ -1,4 +1,19 @@
 import type { V4ExecutionPlan } from './gpu-compatibility.js'
+import type { CatLiteStats } from './cat-lite.js'
+
+/** Fit tissues on the GPU and return u8 [gm, wm, csf, brain] on this grid. */
+export interface CatLiteGpuRequest {
+  conformedImg: Uint8Array
+  options: Record<string, number>
+  /** Output grid; a slice must not exceed 256^3 voxels (one readback). */
+  dims: [number, number, number]
+  /** Row-major voxel affines between the output and conformed grids. */
+  dstToSrc: number[]
+  srcToDst: number[]
+}
+
+/** `catLiteStats` is set only when the GPU tissue fit was applied. */
+export type V4Outputs = Array<Uint8Array | Float32Array> & { catLiteStats?: CatLiteStats }
 
 export interface V4ExecuteFn {
   (
@@ -9,9 +24,10 @@ export interface V4ExecuteFn {
       normOffset?: number
       normRange?: number
       normClamp?: boolean
+      catLite?: CatLiteGpuRequest
       onProgress?: (frac: number, stage: string) => void
     },
-  ): Promise<Array<Uint8Array | Float32Array>>
+  ): Promise<V4Outputs>
   dispose: (opts?: { keepSharedWorkspace?: boolean }) => void
   gpuBytes: () => number
   __v4Plan: () => V4ExecutionPlan

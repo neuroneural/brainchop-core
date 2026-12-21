@@ -30,6 +30,7 @@ permissions:
 
 jobs:
   sdist:
+    if: ${{ github.event_name == 'push' || inputs.publish_pypi || inputs.create_github_release || !inputs.publish_npm }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -49,6 +50,7 @@ jobs:
           path: dist/pypi/*.tar.gz
 
   wheel-windows:
+    if: ${{ github.event_name == 'push' || inputs.publish_pypi || inputs.create_github_release || !inputs.publish_npm }}
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -98,6 +100,7 @@ jobs:
             dist/brainchop-*.zip.sha256
 
   wheel-linux:
+    if: ${{ github.event_name == 'push' || inputs.publish_pypi || inputs.create_github_release || !inputs.publish_npm }}
     runs-on: ubuntu-24.04
     container:
       image: quay.io/pypa/manylinux_2_28_x86_64
@@ -134,6 +137,7 @@ jobs:
             dist/brainchop-*.tar.gz.sha256
 
   wheel-macos:
+    if: ${{ github.event_name == 'push' || inputs.publish_pypi || inputs.create_github_release || !inputs.publish_npm }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4

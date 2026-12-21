@@ -740,16 +740,9 @@ function resliceTrilinearFloatToU8OrF32(vol, nx, ny, nz, outToIn, outImg, asFloa
   }
 }
 
-function resliceTrilinearCodeLutToU8OrF32(codeView, lutF32, nx, ny, nz, outToIn, outImg, asFloat32, fillVal, outHist256) {
-  let fillU8 = 0;
-  if (fillVal !== 0) {
-    if (asFloat32) {
-      outImg.fill(fillVal * (1 / 255));
-    } else {
-      fillU8 = Math.min(255, Math.max(0, Math.round(fillVal)));
-      if (fillU8 !== 0) outImg.fill(fillU8);
-    }
-  }
+function resliceTrilinearCodeLutToU8(codeView, lutF32, nx, ny, nz, outToIn, outImg, fillVal, outHist256) {
+  const fillU8 = Math.min(255, Math.max(0, Math.round(fillVal)));
+  if (fillU8 !== 0) outImg.fill(fillU8);
 
   const m00 = outToIn[0], m01 = outToIn[1], m02 = outToIn[2], m03 = outToIn[3];
   const m10 = outToIn[4], m11 = outToIn[5], m12 = outToIn[6], m13 = outToIn[7];
@@ -758,7 +751,6 @@ function resliceTrilinearCodeLutToU8OrF32(codeView, lutF32, nx, ny, nz, outToIn,
   const nxM1 = nx - 1;
   const nyM1 = ny - 1;
   const nzM1 = nz - 1;
-  const inv255 = 1 / 255;
   let written = 0;
 
   for (let z = 0; z < CONFORM_DIM; z++) {
@@ -792,21 +784,15 @@ function resliceTrilinearCodeLutToU8OrF32(codeView, lutF32, nx, ny, nz, outToIn,
         const v01 = lutF32[codeView[p + nxy]] * wx0 + lutF32[codeView[p + nxy + 1]] * dx;
         const v11 = lutF32[codeView[p + nx + nxy]] * wx0 + lutF32[codeView[p + nx + nxy + 1]] * dx;
         const v = (v00 * wy0 + v10 * dy) * wz0 + (v01 * wy0 + v11 * dy) * dz;
-        if (asFloat32) {
-          outImg[outIdx] = v <= 0 ? 0 : v >= 255 ? 1 : v * inv255;
-        } else {
-          const vf = Math.fround(v);
-          const q = vf <= 0 ? 0 : vf >= 255 ? 255 : (vf + 0.5) | 0;
-          outImg[outIdx] = q;
-          outHist256[q]++;
-        }
+        const vf = Math.fround(v);
+        const q = vf <= 0 ? 0 : vf >= 255 ? 255 : (vf + 0.5) | 0;
+        outImg[outIdx] = q;
+        outHist256[q]++;
       }
       written += x1 - x0 + 1;
     }
   }
-  if (!asFloat32) {
-    outHist256[fillU8] += CONFORM_NVOX - written;
-  }
+  outHist256[fillU8] += CONFORM_NVOX - written;
 }
 
 const _histU8Lanes = new Uint32Array(1024);
@@ -1383,12 +1369,12 @@ function finishConformOnCpu(prep) {
         }
       }
     } else if (isLinear) {
-      if (prep.nvox <= 4_194_304) {
+      if (asFloat32 || prep.nvox <= 4_194_304) {
         const vol = new Float32Array(prep.nvox);
         for (let i = 0; i < prep.nvox; i++) vol[i] = codeToVal[codeView[i]];
         resliceTrilinearFloatToU8OrF32(vol, nx, ny, nz, outToIn, outImg, asFloat32, fillVal, outHist256);
       } else {
-        resliceTrilinearCodeLutToU8OrF32(codeView, codeToVal, nx, ny, nz, outToIn, outImg, asFloat32, fillVal, outHist256);
+        resliceTrilinearCodeLutToU8(codeView, codeToVal, nx, ny, nz, outToIn, outImg, fillVal, outHist256);
       }
     } else {
       let fillU8 = 0;

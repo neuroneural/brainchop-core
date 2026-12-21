@@ -35,12 +35,31 @@ function retainPrincipalSupport(volumes, shape, minSupport) {
     }
   }
 
-  // Binary 6-connected flood fill needs one byte per voxel and one queue
-  // entry per supported voxel, rather than several full Uint32 label maps.
-  // Components are discovered in voxel order, matching BWLabeler numbering;
-  // the last component wins size ties, just like its largest-cluster filter.
   const [nx, ny, nz] = shape;
   if (nx < 2 || ny < 2 || nz < 1) return { componentCount: 0, removedVoxels: 0, supportMask };
+  const { queue, tail, bestStart, bestEnd, componentCount } = floodComponents(supportMask, supported, nx, ny);
+  let removedVoxels = 0;
+  if (componentCount > 1) {
+    // Queue spans partition the support; no second full-volume mask is needed.
+    for (let q = 0; q < tail; q++) {
+      if (q >= bestStart && q < bestEnd) continue;
+      const i = queue[q];
+      gm[i] = 0;
+      wm[i] = 0;
+      csf[i] = 0;
+      supportMask[i] = 0;
+      removedVoxels++;
+    }
+  }
+  return { componentCount, removedVoxels, supportMask };
+}
+
+// Binary 6-connected flood fill needs one byte per voxel and one queue
+// entry per supported voxel, rather than several full Uint32 label maps.
+// Components are discovered in voxel order, matching BWLabeler numbering;
+// the last component wins size ties, just like its largest-cluster filter.
+export function floodComponents(supportMask, supported, nx, ny) {
+  const length = supportMask.length;
   const is256 = nx === 256 && ny === 256;
   const queue = new Uint32Array(supported);
   const plane = nx * ny;
@@ -64,20 +83,7 @@ function retainPrincipalSupport(volumes, shape, minSupport) {
     }
     if (tail - start >= bestEnd - bestStart) { bestStart = start; bestEnd = tail; }
   }
-  let removedVoxels = 0;
-  if (componentCount > 1) {
-    // Queue spans partition the support; no second full-volume mask is needed.
-    for (let q = 0; q < tail; q++) {
-      if (q >= bestStart && q < bestEnd) continue;
-      const i = queue[q];
-      gm[i] = 0;
-      wm[i] = 0;
-      csf[i] = 0;
-      supportMask[i] = 0;
-      removedVoxels++;
-    }
-  }
-  return { componentCount, removedVoxels, supportMask };
+  return { queue, tail, bestStart, bestEnd, componentCount };
 }
 
 // Keep only fitted voxels, in their original accumulation order. Float64
@@ -175,41 +181,8 @@ function estimateStats({ indices, values, weightCsf, weightGm, weightWm, volumes
   return { applied: true, means, sigmas };
 }
 
-function makeCoarseBiasField(volumes, intensity, shape, means, { minSupport, block, smoothingPasses }, supportMask = null) {
-  const [gm, wm, csf] = volumes;
-  const [nx, ny, nz] = shape;
-  const useMask = Boolean(supportMask && minSupport > 0 && minSupport <= 1);
-  const gx = Math.ceil(nx / block);
-  const gy = Math.ceil(ny / block);
-  const gz = Math.ceil(nz / block);
-  const count = gx * gy * gz;
-  const sums = new Float64Array(count);
-  const weights = new Float64Array(count);
-  const [muCsf, muGm, muWm] = means;
-
-  const plane = nx * ny;
-  for (let z = 0; z < nz; z++) {
-    const bz = Math.floor(z / block);
-    for (let y = 0; y < ny; y++) {
-      const by = Math.floor(y / block);
-      let voxel = z * plane + y * nx;
-      const base = (bz * gy + by) * gx;
-      for (let x = 0; x < nx; x++, voxel++) {
-        if (useMask && supportMask[voxel] !== 2) continue;
-        const g = Math.max(0, gm[voxel]), w = Math.max(0, wm[voxel]), c = Math.max(0, csf[voxel]);
-        const raw = g + w + c;
-        const support = Math.min(raw, 1);
-        if (!(support >= minSupport) || !Number.isFinite(intensity[voxel])) continue;
-        const pg = g / raw, pw = w / raw, pc = c / raw;
-        const expected = pc * muCsf + pg * muGm + pw * muWm;
-        const confidence = support * (pc * pc + pg * pg + pw * pw);
-        const cell = base + Math.floor(x / block);
-        sums[cell] += confidence * (intensity[voxel] - expected);
-        weights[cell] += confidence;
-      }
-    }
-  }
-
+export function smoothBiasGrid(sums, weights, gx, gy, gz, smoothingPasses) {
+  const count = sums.length;
   let values = new Float32Array(count);
   let valid = new Uint8Array(count);
   for (let i = 0; i < count; i++) {
@@ -254,6 +227,45 @@ function makeCoarseBiasField(volumes, intensity, shape, means, { minSupport, blo
     values = next;
     valid = nextValid;
   }
+  return values;
+}
+
+function makeCoarseBiasField(volumes, intensity, shape, means, { minSupport, block, smoothingPasses }, supportMask = null) {
+  const [gm, wm, csf] = volumes;
+  const [nx, ny, nz] = shape;
+  const useMask = Boolean(supportMask && minSupport > 0 && minSupport <= 1);
+  const gx = Math.ceil(nx / block);
+  const gy = Math.ceil(ny / block);
+  const gz = Math.ceil(nz / block);
+  const count = gx * gy * gz;
+  const sums = new Float64Array(count);
+  const weights = new Float64Array(count);
+  const [muCsf, muGm, muWm] = means;
+
+  const plane = nx * ny;
+  for (let z = 0; z < nz; z++) {
+    const bz = Math.floor(z / block);
+    for (let y = 0; y < ny; y++) {
+      const by = Math.floor(y / block);
+      let voxel = z * plane + y * nx;
+      const base = (bz * gy + by) * gx;
+      for (let x = 0; x < nx; x++, voxel++) {
+        if (useMask && supportMask[voxel] !== 2) continue;
+        const g = Math.max(0, gm[voxel]), w = Math.max(0, wm[voxel]), c = Math.max(0, csf[voxel]);
+        const raw = g + w + c;
+        const support = Math.min(raw, 1);
+        if (!(support >= minSupport) || !Number.isFinite(intensity[voxel])) continue;
+        const pg = g / raw, pw = w / raw, pc = c / raw;
+        const expected = pc * muCsf + pg * muGm + pw * muWm;
+        const confidence = support * (pc * pc + pg * pg + pw * pw);
+        const cell = base + Math.floor(x / block);
+        sums[cell] += confidence * (intensity[voxel] - expected);
+        weights[cell] += confidence;
+      }
+    }
+  }
+
+  const values = smoothBiasGrid(sums, weights, gx, gy, gz, smoothingPasses);
 
   // Interpolate between block-centre estimates. A nearest-cell lookup creates
   // artificial intensity steps every `block` voxels; those steps can become

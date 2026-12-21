@@ -17,10 +17,10 @@ export function isGzip(bytes: Uint8Array): boolean {
 }
 
 async function through(bytes: Uint8Array, stream: TransformStream<Uint8Array, Uint8Array>) {
-  // A fresh Uint8Array, because a view into the wasm heap (or any SharedArrayBuffer)
-  // is not something Response will accept.
-  const copy = new Uint8Array(bytes)
-  const body = new Blob([copy as BlobPart]).stream().pipeThrough(stream)
+  // Blob rejects views of shared (threaded wasm heap) and resizable buffers; copy only those.
+  const buffer = bytes.buffer as ArrayBuffer & { resizable?: boolean }
+  const part = buffer instanceof ArrayBuffer && !buffer.resizable ? bytes : new Uint8Array(bytes)
+  const body = new Blob([part as BlobPart]).stream().pipeThrough(stream)
   return new Uint8Array(await new Response(body).arrayBuffer())
 }
 

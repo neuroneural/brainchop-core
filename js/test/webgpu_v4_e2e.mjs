@@ -105,6 +105,11 @@ if (process.platform === 'darwin') {
     launchArgs.executablePath = chromeApp
   }
 }
+if (process.platform === 'linux') {
+  // Without these, Linux Chrome either hides WebGPU or falls back to SwiftShader.
+  launchArgs.args.push('--enable-features=Vulkan,VulkanFromANGLE', '--use-vulkan', '--use-angle=vulkan')
+  if (launchArgs.headless) launchArgs.args.push('--disable-vulkan-surface')
+}
 if (process.env.BC_CHROME_EXECUTABLE) {
   launchArgs.executablePath = process.env.BC_CHROME_EXECUTABLE
 }
@@ -393,8 +398,11 @@ try {
       assert.ok(Math.abs(slope - 1 / 255) < 1e-6, `${k}: expected scl_slope=1/255, got ${slope}`)
       maps[k] = raw.subarray(352)
     }
-    let gmNz = 0, wmNz = 0, csfNz = 0, brainNz = 0, maxBrainDiff = 0
+    // Clipped or misplaced tissue output leaves labelled voxels without tissue (1 in 1.25M today).
+    const labels = gunzipSync(readFileSync(join(repo, 'test', 'labels24.nii.gz'))).subarray(352)
+    let gmNz = 0, wmNz = 0, csfNz = 0, brainNz = 0, maxBrainDiff = 0, untissued = 0
     for (let i = 0; i < maps.gm.length; i++) {
+      if (labels[i] && !(maps.gm[i] | maps.wm[i] | maps.csf[i])) untissued++
       const g = maps.gm[i] / 255
       const w = maps.wm[i] / 255
       const c = maps.csf[i] / 255
@@ -411,9 +419,9 @@ try {
       info.backend === 'webgpu' &&
       info.ranInWorker === useWorker &&
       gmNz > 100_000 && wmNz > 100_000 && csfNz > 50_000 && brainNz > 200_000 &&
-      maxBrainDiff <= 2 / 255 &&
+      maxBrainDiff <= 2 / 255 && untissued < 100 &&
       isMonotonicProgress(info.events),
-      `segmentTissues (mindmap, worker=${useWorker}): gm=${gmNz} wm=${wmNz} csf=${csfNz} brain=${brainNz} max|brain-(gm+wm)|=${maxBrainDiff.toFixed(4)} (${info.elapsedMs} ms)`,
+      `segmentTissues (mindmap, worker=${useWorker}): gm=${gmNz} wm=${wmNz} csf=${csfNz} brain=${brainNz} max|brain-(gm+wm)|=${maxBrainDiff.toFixed(4)} untissued=${untissued} (${info.elapsedMs} ms)`,
     )
   }
 
@@ -450,6 +458,61 @@ try {
     check(
       brainNz2mm > 100_000 && maxDiff2mm <= 3 / 255 && isMonotonicProgress(info2mm.events),
       `segmentTissues native 2mm (t1_2mm): brain=${brainNz2mm} max|brain-(gm+wm)|=${maxDiff2mm.toFixed(4)} (${info2mm.elapsedMs} ms)`,
+    )
+  }
+
+  // 6c. segmentTissues under forced webgpuMode='low-memory' (LowMem128 + paced GPU CAT-lite chunking)
+  {
+    const infoPaced = await page.evaluate(async ({ origin }) => {
+      const { segmentTissues } = await import(`${origin}/index.js`)
+      const buf = await (await fetch(`${origin}/t1_crop.nii.gz`)).arrayBuffer()
+      const events = []
+      const logs = []
+      const res = await segmentTissues(buf, {
+        model: 'mindmap',
+        backend: 'webgpu',
+        webgpuMode: 'low-memory',
+        worker: true,
+        onProgress: (ev) => events.push(ev),
+        onLog: (l) => logs.push(l),
+      })
+      for (const k of ['gm', 'wm', 'csf', 'brain']) {
+        await fetch(`${origin}/tissues-lowmem-${k}`, { method: 'POST', body: res.tissues[k] })
+      }
+      return {
+        backend: res.backend,
+        ranInWorker: res.ranInWorker,
+        elapsedMs: Math.round(res.elapsedMs),
+        events,
+        logs,
+      }
+    }, { origin })
+    const planLog = infoPaced.logs.find((l) => l.includes('layout=LowMem128') && l.includes('exec=paced')) || ''
+    const pveLog = infoPaced.logs.find((l) => l.includes('[PVE] means')) || ''
+    const stdMaps = {}
+    const pacedMaps = {}
+    let maxDiff = 0, diffCount = 0, brainNz = 0
+    for (const k of ['gm', 'wm', 'csf', 'brain']) {
+      stdMaps[k] = gunzipSync(received.get(`tissues-true-${k}`)).subarray(352)
+      pacedMaps[k] = gunzipSync(received.get(`tissues-lowmem-${k}`)).subarray(352)
+      assert.equal(pacedMaps[k].length, stdMaps[k].length, `lowmem ${k} byteLength`)
+      for (let i = 0; i < stdMaps[k].length; i++) {
+        const d = Math.abs(pacedMaps[k][i] - stdMaps[k][i])
+        if (d > maxDiff) maxDiff = d
+        if (d > 2) diffCount++
+        if (k === 'brain' && pacedMaps[k][i] > 0) brainNz++
+      }
+    }
+    check(
+      Boolean(planLog) &&
+      Boolean(pveLog) &&
+      infoPaced.backend === 'webgpu' &&
+      infoPaced.ranInWorker &&
+      brainNz > 200_000 &&
+      diffCount < 5_000 &&
+      isMonotonicProgress(infoPaced.events),
+      `segmentTissues webgpuMode='low-memory' (LowMem128+paced): brain=${brainNz} maxDiff=${maxDiff}/255 diff>2=${diffCount} (${infoPaced.elapsedMs} ms)`,
+      `${planLog} | ${pveLog}`,
     )
   }
 

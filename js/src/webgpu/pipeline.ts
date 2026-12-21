@@ -33,12 +33,12 @@ import {
   computeLinearQuantiles,
   linearScaleVolume,
 } from './tensor-utils.js'
-import { applyCatLitePartialVolume } from './cat-lite.js'
+import { applyCatLitePartialVolume, type CatLiteStats } from './cat-lite.js'
 import {
   executeWithWebGpuSafeModeRetry,
   formatV4PlanDiagnostic,
 } from './gpu-compatibility.js'
-import { setupNet, releaseV4Workspace, type V4ExecuteFn } from './meshnet_fast_v4_runner.js'
+import { setupNet, releaseV4Workspace, type CatLiteGpuRequest, type V4ExecuteFn, type V4Outputs } from './meshnet_fast_v4_runner.js'
 
 /** Set by esbuild from js/package.json; falls back when run unbundled in tests. */
 declare const __BC_VERSION__: string | undefined
@@ -77,6 +77,7 @@ const CAT_LITE_OPTIONS = {
   catLiteCsfWmMixelPrior: 6.0,
   catLiteSpatialWeight: 0.25,
   catLiteMinSupport: 0.03,
+  catLiteMinMeanSeparation: 0.035,
   catLiteSigmaFloor: 0.025,
   catLiteBiasBlockSize: 16,
   catLiteBiasSmoothPasses: 3,
@@ -387,6 +388,7 @@ async function runV4Inference(params: {
   normRange: number
   normClamp: boolean
   tissueMode: boolean
+  catLite?: CatLiteGpuRequest
   device?: GPUDevice
   webgpuMode?: WebGpuMode
   disableSubgroups?: boolean
@@ -394,7 +396,7 @@ async function runV4Inference(params: {
   log: string[]
   record: (line: string) => void
   reportProgress: ReturnType<typeof createProgressReporter>
-}): Promise<{ outputs: Array<Uint8Array | Float32Array>; device: GPUDevice }> {
+}): Promise<{ outputs: V4Outputs; device: GPUDevice }> {
   const {
     canonical,
     model,
@@ -404,6 +406,7 @@ async function runV4Inference(params: {
     normRange,
     normClamp,
     tissueMode,
+    catLite,
     device: callerDevice,
     webgpuMode,
     disableSubgroups,
@@ -458,6 +461,7 @@ async function runV4Inference(params: {
           normOffset,
           normRange,
           normClamp,
+          catLite,
           onProgress: (frac: number, stage: string) => {
             const clamped = Math.max(0, Math.min(1, Number(frac) || 0))
             const m = typeof stage === 'string' ? /^Layer (\d+)\/(\d+)$/.exec(stage) : null
@@ -479,7 +483,7 @@ async function runV4Inference(params: {
       // Suppress late rejections if timeout or device.lost wins the race.
       work.catch(() => {})
 
-      const racers: Array<Promise<Array<Uint8Array | Float32Array>>> = [
+      const racers: Array<Promise<V4Outputs>> = [
         work,
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
@@ -1042,7 +1046,28 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
   const normRange = qmax - qmin > 0 ? qmax - qmin : 1
   reportProgress('preprocess', 0.30)
 
-  // 4. Fetch weights & run V4 WebGPU grouped tissue-prior inference
+  // 4. Resolve the output grid; the GPU fit reslices straight onto it.
+  const origDims: [number, number, number] = [
+    orig.header.dims[1],
+    orig.header.dims[2],
+    orig.header.dims[3],
+  ]
+  if (!request.saveConform && !isValidAffine4x4(orig.header.stoXyz)) {
+    await weightsPromise.catch(() => {})
+    const msg = 'brainchop-core: cannot reslice to the input grid; its sform is not a usable spatial transform'
+    record(msg)
+    throw new BrainchopError('bad-input', msg, log)
+  }
+  const conformedGrid = request.saveConform ||
+    isSameGrid(CONFORM_SHAPE, conformedAffine, origDims, orig.header.stoXyz)
+  const outDims = conformedGrid ? CONFORM_SHAPE : origDims
+  const dstToSrc = conformedGrid
+    ? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+    : mulAffine4x4(invertAffine4x4(conformedAffine)!, orig.header.stoXyz)
+  // The GPU reads results back through one 256^3 x RGBA8 buffer, so larger slices use the CPU.
+  const slicesFitReadback = outDims[0] * outDims[1] <= CONFORM_NVOX
+
+  // Fetch weights & run V4 WebGPU grouped tissue-prior inference and fitting
   const weightBytes = await weightsPromise
   const pveDescrip = `brainchop ${BC_VERSION} ${canonical}/${await sha256Prefix8(weightBytes)} webgpu pve`
   const { outputs, device: usedDevice } = await runV4Inference({
@@ -1054,6 +1079,9 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
     normRange,
     normClamp: false,
     tissueMode: true,
+    catLite: slicesFitReadback
+      ? { conformedImg, options: CAT_LITE_OPTIONS, dims: outDims, dstToSrc, srcToDst: invertAffine4x4(dstToSrc)! }
+      : undefined,
     device: request.device,
     webgpuMode: request.webgpuMode,
     disableSubgroups: request.disableSubgroups,
@@ -1067,6 +1095,47 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
   releaseDeviceWorkspace(usedDevice)
 
   try {
+    const recordFit = (stats: CatLiteStats) => {
+      if (stats.applied && stats.tissueMeans && stats.tissueSigmas) {
+        record(
+          `[PVE] means CSF=${stats.tissueMeans.csf.toFixed(3)} GM=${stats.tissueMeans.gray.toFixed(3)} WM=${stats.tissueMeans.white.toFixed(3)}; ` +
+          `sigmas CSF=${stats.tissueSigmas.csf.toFixed(3)} GM=${stats.tissueSigmas.gray.toFixed(3)} WM=${stats.tissueSigmas.white.toFixed(3)}`,
+        )
+      } else {
+        record(`[PVE] skipped: ${stats.reason ?? 'unknown'}`)
+      }
+    }
+    const encodeU8 = (img: Uint8Array): Uint8Array => writeNifti1(orig.header, img, {
+      ...(request.saveConform
+        ? { dims: CONFORM_SHAPE, pixDims: [1, 1, 1], affine: conformedAffine }
+        : {
+            dims: origDims,
+            affine: orig.header.stoXyz,
+            preservePixDims: [orig.header.pixDims[1], orig.header.pixDims[2], orig.header.pixDims[3]],
+          }),
+      datatypeCode: NIFTI_DT.UINT8,
+      sclSlope: 1 / 255,
+      sclInter: 0,
+      calMin: 0,
+      calMax: 1,
+      intentCode: NIFTI_INTENT_NONE,
+      descrip: pveDescrip,
+    })
+
+    if (outputs.catLiteStats) {
+      recordFit(outputs.catLiteStats)
+      reportProgress('reslice', 0.93, { message: 'Encoding tissue maps' })
+      conformedImg = null
+      const encodeNext = () => encodeU8(outputs.shift() as Uint8Array)
+      const gm = encodeNext()
+      const wm = encodeNext()
+      const csf = encodeNext()
+      const brain = encodeNext()
+      const elapsedMs = performance.now() - started
+      reportProgress('complete', 1.0, { message: 'Done' })
+      return { gm, wm, csf, brain, elapsedMs }
+    }
+
     if (outputs.length !== 3) {
       const msg = `brainchop-core: PVE expected 3 tissue priors, got ${outputs.length}`
       record(msg)
@@ -1081,7 +1150,7 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
     validateNonZeroFloat32(priors[1], 'WM', log, record)
     validateNonZeroFloat32(priors[2], 'CSF', log, record)
 
-    // 5. Partial-volume tissue fitting (updates priors[0..2] in place via a
+    // 5. CPU tissue fitting when the GPU declined (updates priors[0..2] in place via a
     //    1.5 MiB 2-slice ring buffer instead of allocating 3x 64 MiB copies).
     reportProgress('postprocess', 0.85, { message: 'Fitting partial-volume tissues' })
     let catLiteIntensity: Float32Array | null = linearScaleVolume(conformedImg, normOffset, normRange)
@@ -1094,14 +1163,7 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
     )
     // Drop the 64 MiB intensity volume immediately once fitting completes.
     catLiteIntensity = null
-    if (stats.applied && stats.tissueMeans && stats.tissueSigmas) {
-      record(
-        `[PVE] means CSF=${stats.tissueMeans.csf.toFixed(3)} GM=${stats.tissueMeans.gray.toFixed(3)} WM=${stats.tissueMeans.white.toFixed(3)}; ` +
-        `sigmas CSF=${stats.tissueSigmas.csf.toFixed(3)} GM=${stats.tissueSigmas.gray.toFixed(3)} WM=${stats.tissueSigmas.white.toFixed(3)}`,
-      )
-    } else if (!stats.applied) {
-      record(`[PVE] skipped: ${stats.reason ?? 'unknown'}`)
-    }
+    recordFit(stats)
 
     let gmMap: Float32Array | null = tissues[0]
     let wmMap: Float32Array | null = tissues[1]
@@ -1116,35 +1178,8 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
       message: request.saveConform ? 'Encoding conformed tissue maps' : 'Reslicing tissue maps to native space',
     })
 
-    const origDims: [number, number, number] = [
-      orig.header.dims[1],
-      orig.header.dims[2],
-      orig.header.dims[3],
-    ]
-    if (!request.saveConform && !isValidAffine4x4(orig.header.stoXyz)) {
-      const msg = 'brainchop-core: cannot reslice to the input grid; its sform is not a usable spatial transform'
-      record(msg)
-      throw new BrainchopError('bad-input', msg, log)
-    }
-    const sameGrid = !request.saveConform &&
-      isSameGrid(CONFORM_SHAPE, conformedAffine, origDims, orig.header.stoXyz)
-
-    const encodeTissue = (map: Float32Array): Uint8Array => {
-      if (request.saveConform) {
-        return writeNifti1(orig.header, quantizeFractionToU8(map), {
-          dims: CONFORM_SHAPE,
-          pixDims: [1, 1, 1],
-          affine: conformedAffine,
-          datatypeCode: NIFTI_DT.UINT8,
-          sclSlope: 1 / 255,
-          sclInter: 0,
-          calMin: 0,
-          calMax: 1,
-          intentCode: NIFTI_INTENT_NONE,
-          descrip: pveDescrip,
-        })
-      }
-      const quantU8 = sameGrid
+    const encodeTissue = (map: Float32Array): Uint8Array => encodeU8(
+      conformedGrid
         ? quantizeFractionToU8(map)
         : (resliceVolumeData({
             srcImg: map,
@@ -1154,20 +1189,8 @@ export async function runWebGpuTissues(request: WebGpuSegmentRequest): Promise<W
             dstAffine: flatToNested4x4(orig.header.stoXyz),
             isLabel: false,
             isProbability: true,
-          }).img as Uint8Array)
-      return writeNifti1(orig.header, quantU8, {
-        dims: origDims,
-        affine: orig.header.stoXyz,
-        preservePixDims: [orig.header.pixDims[1], orig.header.pixDims[2], orig.header.pixDims[3]],
-        datatypeCode: NIFTI_DT.UINT8,
-        sclSlope: 1 / 255,
-        sclInter: 0,
-        calMin: 0,
-        calMax: 1,
-        intentCode: NIFTI_INTENT_NONE,
-        descrip: pveDescrip,
-      })
-    }
+          }).img as Uint8Array),
+    )
 
     const csf = encodeTissue(csfMap)
     csfMap = null

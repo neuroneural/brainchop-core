@@ -440,7 +440,8 @@ function reachableSlices(box, srcToDst, nz) {
 
 /**
  * Fit the [GM, WM, CSF] priors and return u8 [gm, wm, csf, brain] on the output grid
- * (`catLiteStats` attached), or null with the priors intact if the fit is declined.
+ * (`catLiteStats` attached), or null with the priors intact (and `enc` submitted) if
+ * the fit is declined, including when its pipelines fail to build.
  */
 export async function runGpuCatLite({
   device,
@@ -472,7 +473,16 @@ export async function runGpuCatLite({
     catLiteSpatialWeight: spatialWeight,
   } = options;
 
-  const pipes = await getCatPipes(device);
+  let pipes;
+  try {
+    pipes = await getCatPipes(device);
+  } catch (err) {
+    // A driver that rejects these shaders falls back to the CPU fit. `enc` still
+    // holds the passes that produce the priors, so submit it before declining.
+    console.warn(`[WebGPU-V4] GPU tissue fit unavailable, using CPU: ${err?.message ?? err}`);
+    device.queue.submit([enc.finish()]);
+    return null;
+  }
   const UCD = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
   const ubo = device.createBuffer({ size: 128, usage: UCD });
   const s64 = (buf) => ({ buffer: buf, offset: 0, size: NVOX * 4 });

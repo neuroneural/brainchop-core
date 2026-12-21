@@ -105,6 +105,11 @@ if (process.platform === 'darwin') {
     launchArgs.executablePath = chromeApp
   }
 }
+if (process.platform === 'linux') {
+  // Without these, Linux Chrome either hides WebGPU or falls back to SwiftShader.
+  launchArgs.args.push('--enable-features=Vulkan,VulkanFromANGLE', '--use-vulkan', '--use-angle=vulkan')
+  if (launchArgs.headless) launchArgs.args.push('--disable-vulkan-surface')
+}
 if (process.env.BC_CHROME_EXECUTABLE) {
   launchArgs.executablePath = process.env.BC_CHROME_EXECUTABLE
 }

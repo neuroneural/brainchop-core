@@ -2,7 +2,7 @@
 
 **21,178 parameters (`44.7 KiB` FP16) · Omnimodal 3D brain skull stripping · Sub-second in a browser tab · Zero runtime ML dependencies.**
 
-- **Try in browser (local WebGPU, zero upload):** [brainchop.org](https://brainchop.org) → **`⚡🪓🧠 Omnimodal Skull Stripping (fast)`**
+- **Try in browser (local WebGPU, zero upload):** [brainchop.org](https://brainchop.org) → **`⚡🪓🧠 Omnimodal Skull Stripping`**
 - **Install:** `pip install brainchop` (`>=1.2.0`) · `brew install neuroneural/tap/brainchop` · `npm install @brainchop/core` (`>=1.2.0`)
 - **Repository & Release:** [neuroneural/brainchop-core](https://github.com/neuroneural/brainchop-core) · [v1.2.0](https://github.com/neuroneural/brainchop-core/releases/tag/v1.2.0)
 - **License:** MIT
@@ -13,7 +13,7 @@
 
 `mindgrab-fast` (**MindGrab-8**) is an 8-channel, 13-layer dilated 3D MeshNet distilled from published **MindGrab** ([Fani et al., *NeuroImage* 2026](https://doi.org/10.1016/j.neuroimage.2026.122074)) for modality-agnostic 3D brain extraction across MRI, CT, PET, angiography, diffusion, EPI, infant, and ultra-low-field scans.
 
-It was built to test whether careful 3D architectural inductive bias and clean-teacher → degraded-student distillation can beat much larger models without sacrificing accuracy. With **21,178 parameters** (`99.3%` fewer than SynthStrip's ~2.9M U-Net and `6.9×` fewer than MindGrab's 146K MeshNet), `mindgrab-fast` matches or exceeds its own 7× larger teacher across the 622-scan, 17-modality SynthStrip benchmark while running **4.5–6.6× faster** at **~45% lower GPU memory** — including locally in a plain unflagged web browser tab.
+It was built to test whether careful 3D architectural inductive bias and clean-teacher → degraded-student distillation can compete directly with much larger networks without sacrificing accuracy. With **21,178 parameters** (`0.069%` of HD-BET v2's `30.8M` nnU-Net, `99.3%` fewer than SynthStrip's ~`2.9M` U-Net, and `6.9×` fewer than MindGrab's `146K` MeshNet), `mindgrab-fast` delivers competitive or slightly higher aggregate Dice across the 622-scan, 17-collection SynthStrip benchmark while running **4.6–6.6× faster than MindGrab** and **`28×`–`94×` faster than default HD-BET v2** at substantially lower memory — including locally in a plain unflagged web browser tab.
 
 | Property | Value |
 | :--- | :--- |
@@ -31,16 +31,19 @@ It was built to test whether careful 3D architectural inductive bias and clean-t
 
 ---
 
-## 2. Why Smaller Beats Larger Here
+## 2. Competitive Accuracy at `0.069%` of the Parameter Count
+
+Across 622 scans spanning 17 SynthStrip collections, `mindgrab-fast` achieved a mean Dice of **`96.02%`**, slightly exceeding **HD-BET v2's `95.76%`** (`96.05%` vs `95.93%` across the `582` MRI scans alone). At the collection level, each model led in eight collections, with one inconclusive comparison (`8–8–1`, paired two-sided Wilcoxon `p < 0.05`). That close agreement in aggregate accuracy is particularly striking given the difference in model capacity: with **21,178 parameters**, `mindgrab-fast` uses **`0.069%` of HD-BET v2's parameter count** (`1,454×` smaller) and runs locally in a browser using less than a second of GPU time on an Apple M1.
 
 | Model | Architecture | Parameters | Weight Size | Compute (`256³`) | Skip Connections | Browser WebGPU |
 | :--- | :--- | ---: | ---: | ---: | :---: | :---: |
-| **deepbet** (Fisch et al., 2024; *T1w*) | 2-stage LinkNet3D (`bbox` + `mask`) | 4,252,516 | 16.6 MiB (FP32) / 8.12 MiB (FP16) | — | Yes | ~1 s *(WebGPU/WASM)* |
-| **SynthStrip** (Hoopes et al., 2022) | 3D U-Net | ~2.9M | ~11 MiB (FP32) | — | Yes | No |
-| **MindGrab** (Fani et al., 2026) | 15ch 25L MeshNet | 146,205 | 571 KiB (FP32) / 288 KiB (FP16) | 4,906 GFLOPs | No | `3.69 s` GPU (`707 MiB`) |
-| **`mindgrab-fast` (MindGrab-8)** | **8ch 13L `DEEP13` MeshNet** | **21,178** | **85.6 KiB (FP32) / 44.7 KiB (FP16)** | **704 GFLOPs** | **No** | **`0.56 s` GPU (`390 MiB`)** |
+| **HD-BET v2** (`v2.0.1`, *clinical MRI*) | 6-stage `PlainConvUNet` (`nnUNetv2`, `20` tiles) | 30,785,994 | `117.8 MiB` `.pth` (`109.4 MiB` zip) | — | Yes | No |
+| **deepbet** (Fisch et al., 2024; *T1w*) | 2-stage LinkNet3D (`bbox` + `mask`) | 4,252,516 | `16.6 MiB` (FP32) / `8.12 MiB` (FP16) | — | Yes | ~1 s *(WebGPU/WASM)* |
+| **SynthStrip** (Hoopes et al., 2022) | 3D U-Net | ~2.9M | ~`11 MiB` (FP32) | — | Yes | No |
+| **MindGrab** (Fani et al., 2026) | 15ch 25L MeshNet | 146,205 | `571 KiB` (FP32) / `288 KiB` (FP16) | `4,906 GFLOPs` | No | `3.69 s` GPU (`707 MiB`) |
+| **`mindgrab-fast` (MindGrab-8)** | **8ch 13L `DEEP13` MeshNet** | **21,178** | **`85.6 KiB` (FP32) / `44.7 KiB` (FP16)** | **`704 GFLOPs`** | **No** | **`0.56 s` GPU (`390 MiB`)** |
 
-Three design choices explain why a **21K-parameter** network matches or outperforms models **7× to 201× larger**:
+Three design choices explain why a **21K-parameter** network matches or outperforms models **7× to 1,454× larger**:
 
 1. **Geometry-matched dilation schedule (`DEEP13`):** Starting with fine local denoising (`d = 1, 3, 5, 7`), expanding to full-head context (`d = 31`, `RF = 255 mm`), and refining back to `1 mm` boundaries beat deeper 15- and 20-layer spectral schedules (`[16, 8, 4, 2, 1]×k`) by `+6.3 pp` and `+1.3 pp` Dice in controlled ablations — while keeping every layer's weights small enough to stay hot in GPU constant/L1 cache.
 2. **Clean-teacher → degraded-student distillation:** During training, the frozen `MindGrab` teacher always sees clean full-head (or Cormack-enhanced CT) anatomy, while `mindgrab-fast` sees paired severe corruptions (raw-HU CT, pediatric `0.55–0.82×` scale, 64 mT Rician noise, strong B1 bias, `2–6×` thick slices, heavy PET blur, sharp FOV slab cutoffs). That teaches the 21K student to predict uncorrupted boundaries directly on hard inputs — letting it outperform its own teacher on CT, EPI, and infant scans.
@@ -54,34 +57,37 @@ Three design choices explain why a **21K-parameter** network matches or outperfo
 
 ### 3.1 SynthStrip Benchmark — All 17 Modalities (`N = 622`)
 
-Reproduces Table 1 of Fani et al. (*NeuroImage* 2026, `606` adult scans across 16 cohorts) plus `Infant T1w` (`N = 16`), with **`deepbet` v1.0.2** ([Fisch et al., 2024](https://doi.org/10.1016/j.compbiomed.2024.108845), 2-stage LinkNet3D, `4.25M` params) evaluated head-to-head on the exact same 622 scans after exact `LIA → RAS` canonical reorientation (matching `deepbet`'s `nib.as_closest_canonical` preprocessing). Baseline columns (`SynthStrip`, `ROBEX`, `BET`, and adult `MindGrab`) are taken from the published paper; paired statistical tests (`•`/`◦`/`·`, two-sided Wilcoxon `p < 0.05`) compare `mindgrab-fast` and `deepbet` per scan against `MindGrab`:
+Reproduces Table 1 of Fani et al. (*NeuroImage* 2026, `606` adult scans across 16 cohorts) plus `Infant T1w` (`N = 16`), with **HD-BET v2** (`hd-bet==2.0.1`, `nnunetv2==2.9.0`, `nnUNetTrainerDA5`, Zenodo `release_2.0.0` weights, default TTA enabled, `30.8M` params) and **`deepbet` v1.0.2** ([Fisch et al., 2024](https://doi.org/10.1016/j.compbiomed.2024.108845), `4.25M` params) evaluated head-to-head on the exact same 622 scans after exact `LIA → RAS` canonical reorientation and identical 1 mm `cKDTree` HD95 / AVD scoring. HD-BET v2 programmatic inference was verified bit-identical (`diff_voxels = 0`, `Dice = 1.000000`) to the official `hd-bet` CLI on `fsm_t1` IDs `0–2`. Baseline columns (`SynthStrip`, `ROBEX`, `BET`, and adult `MindGrab`) are taken from the published paper; paired statistical tests (`•`/`◦`/`·`, two-sided Wilcoxon `p < 0.05`) compare each listed model per scan against `MindGrab` (with the direct `HD-BET v2` vs `mindgrab-fast` cohort tally reported below):
 
-| Cohort / Modality | `N` | **`mindgrab-fast`** *(INT8 V4)* | `MindGrab` | `SynthStrip` | `deepbet`† *(T1w model)* | `ROBEX` | `BET` | `MG-fast` vs `MG` HD95 (mm) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| FSM T1w | 38 | `97.4 ± 0.4` • | `97.5 ± 0.3` | `97.8 ± 0.3` | `96.9 ± 0.4` • | `96.0 ± 0.7` | `66.8 ± 8.9` | `3.10` / `2.92` |
-| IXI T1w | 50 | **`97.6 ± 0.4` ◦** | `97.5 ± 0.4` | `97.1 ± 0.5` | `97.2 ± 0.5` • | `96.1 ± 0.8` | `88.2 ± 6.9` | **`2.93`** / `3.12` |
-| FSM qT1 | 32 | `96.5 ± 0.5` • | `97.4 ± 0.4` | `97.7 ± 0.2` | `70.1 ± 8.5` • | `81.7 ± 11.8` | `68.2 ± 4.0` | `4.45` / `3.01` |
-| ASL T1w | 43 | **`97.4 ± 0.5` ◦** | `97.3 ± 0.5` | `97.3 ± 0.5` | `97.7 ± 0.3` ◦ | `96.8 ± 1.1` | `89.4 ± 5.7` | **`2.91`** / `2.98` |
-| FSM T2w | 36 | `97.0 ± 0.4` · | `97.1 ± 0.5` | `97.8 ± 0.3` | `96.5 ± 0.5` • | `93.0 ± 1.8` | `92.0 ± 5.7` | `3.49` / `3.22` |
-| IXI T2w | 50 | `96.8 ± 0.8` • | `97.0 ± 0.7` | `96.6 ± 0.5` | `96.2 ± 1.0` • | `91.4 ± 2.6` | `92.5 ± 3.5` | `3.74` / `3.32` |
-| IXI PDw | 50 | `96.9 ± 0.7` · | `96.9 ± 0.6` | `96.7 ± 0.5` | `96.7 ± 0.8` • | `94.5 ± 1.3` | `94.7 ± 1.9` | `3.54` / `3.38` |
-| IXI MRA | 50 | `96.1 ± 0.7` • | `96.7 ± 0.7` | `97.4 ± 0.5` | `82.9 ± 12.1` • | `73.9 ± 8.4` | `86.7 ± 9.5` | `4.05` / `3.55` |
-| FSM PDw | 32 | `96.2 ± 0.4` • | `96.4 ± 0.5` | `97.6 ± 0.3` | `96.3 ± 0.5` · | `95.6 ± 1.0` | `87.4 ± 6.9` | **`3.55`** / `3.63` |
-| QIN FLAIR | 17 | **`96.1 ± 0.5` ·** | `96.0 ± 0.5` | `96.0 ± 0.5` | `95.6 ± 0.5` • | `93.0 ± 4.1` | `95.4 ± 1.2` | **`4.47`** / `4.65` |
-| CIM CT\* | 20 | **`96.6 ± 0.4` ◦** *(NIfTI: `95.8 ± 0.7` ·)* | `95.9 ± 1.2` | `95.3 ± 1.0` | `45.7 ± 4.8` • | `73.8 ± 2.4` | `41.5 ± 4.4` | **`3.57`** / `16.11` |
-| QIN T1w | 54 | **`95.2 ± 1.5` ◦** | `94.9 ± 1.5` | `95.8 ± 1.0` | `95.3 ± 2.5` ◦ | `92.9 ± 3.6` | `92.8 ± 3.1` | **`6.37`** / `6.80` |
-| CIM PET | 20 | `94.7 ± 1.3` · | `94.7 ± 1.4` | `95.0 ± 1.0` | `95.7 ± 1.1` ◦ | `91.9 ± 3.5` | `89.2 ± 5.9` | **`5.18`** / `5.31` |
-| IXI DWI | 32 | `93.6 ± 1.6` · | `93.7 ± 1.7` | `95.6 ± 0.9` | `94.0 ± 1.2` · | `87.2 ± 6.3` | `93.9 ± 1.3` | **`6.94`** / `6.99` |
-| QIN T2w | 39 | **`93.8 ± 1.9` ◦** | `93.5 ± 1.8` | `95.0 ± 1.1` | `89.9 ± 7.0` • | `87.1 ± 6.7` | `89.3 ± 4.4` | **`8.30`** / `9.10` |
-| ASL EPI | 43 | **`94.1 ± 0.8` ◦** | `92.4 ± 0.9` | `95.2 ± 1.0` | `93.5 ± 0.9` ◦ | `80.8 ± 6.4` | `94.6 ± 1.1` | **`6.20`** / `8.05` |
-| **4 Adult T1w Cohorts** | **185** | **`96.9 ± 1.0`** | `96.8 ± 1.1` | `97.0 ± 0.7` | `96.8 ± 0.9` | `95.5 ± 1.5` | `84.3 ± 10.2` | **`3.83`** / `3.96` |
-| **16-Adult Macro Mean ± SD** | **606** | **`96.0 ± 1.3`** *(NIfTI CT: `95.9 ± 1.3`)* | `95.9 ± 1.6` | `96.5 ± 1.1` | `90.0 ± 13.4` | `89.1 ± 7.7` | `85.2 ± 14.4` | **`4.55`** / `5.38` |
-| *Infant T1w (pediatric)* | *16* | **`94.5 ± 1.5` ·** | `94.1 ± 2.2` | — | `80.4 ± 24.4` · | — | — | **`5.20`** / `5.33` |
-| **All-17 Macro / Micro** | **622** | **`95.91` / `96.02`** | `95.73` / `95.89` | — | `89.45` / `91.24` | — | — | **`4.59`** / `5.38` |
-| **Failures `<85%` / `<90%`** | **622** | **`0` / `2`** | `0` / `6` | — | `90` / `99` | — | — | **3× fewer `<90%` fails vs MG** |
+| Cohort / Modality | `N` | **`mindgrab-fast`** *(INT8 V4)* | `HD-BET v2` *(TTA)* | `MindGrab` | `SynthStrip` | `deepbet`† *(T1w)* | `ROBEX` | `BET` | HD95 (mm) `MG-fast / HDBET / MG` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| FSM T1w | 38 | `97.4 ± 0.4` • | `94.4 ± 0.9` • | `97.5 ± 0.3` | `97.8 ± 0.3` | `96.9 ± 0.4` • | `96.0 ± 0.7` | `66.8 ± 8.9` | **`3.10`** / `7.09` / `2.92` |
+| IXI T1w | 50 | **`97.6 ± 0.4` ◦** | `95.6 ± 0.7` • | `97.5 ± 0.4` | `97.1 ± 0.5` | `97.2 ± 0.5` • | `96.1 ± 0.8` | `88.2 ± 6.9` | **`2.93`** / `6.19` / `3.12` |
+| FSM qT1 | 32 | `96.5 ± 0.5` • | `94.9 ± 0.8` • | `97.4 ± 0.4` | `97.7 ± 0.2` | `70.1 ± 8.5` • | `81.7 ± 11.8` | `68.2 ± 4.0` | **`4.45`** / `6.68` / `3.01` |
+| ASL T1w | 43 | `97.4 ± 0.5` ◦ | `95.2 ± 0.8` • | `97.3 ± 0.5` | `97.3 ± 0.5` | **`97.7 ± 0.3` ◦** | `96.8 ± 1.1` | `89.4 ± 5.7` | **`2.91`** / `6.24` / `2.98` |
+| FSM T2w | 36 | `97.0 ± 0.4` · | `96.5 ± 0.9` • | `97.1 ± 0.5` | `97.8 ± 0.3` | `96.5 ± 0.5` • | `93.0 ± 1.8` | `92.0 ± 5.7` | **`3.49`** / `5.22` / `3.22` |
+| IXI T2w | 50 | `96.8 ± 0.8` • | `96.6 ± 0.7` • | `97.0 ± 0.7` | `96.6 ± 0.5` | `96.2 ± 1.0` • | `91.4 ± 2.6` | `92.5 ± 3.5` | **`3.74`** / `4.41` / `3.32` |
+| IXI PDw | 50 | `96.9 ± 0.7` · | **`97.1 ± 0.7` ◦** | `96.9 ± 0.6` | `96.7 ± 0.5` | `96.7 ± 0.8` • | `94.5 ± 1.3` | `94.7 ± 1.9` | `3.54` / **`3.53`** / `3.38` |
+| IXI MRA | 50 | `96.1 ± 0.7` • | **`97.0 ± 0.8` ◦** | `96.7 ± 0.7` | `97.4 ± 0.5` | `82.9 ± 12.1` • | `73.9 ± 8.4` | `86.7 ± 9.5` | `4.05` / **`3.35`** / `3.55` |
+| FSM PDw | 32 | `96.2 ± 0.4` • | **`97.7 ± 0.6` ◦** | `96.4 ± 0.5` | `97.6 ± 0.3` | `96.3 ± 0.5` · | `95.6 ± 1.0` | `87.4 ± 6.9` | `3.55` / **`2.93`** / `3.63` |
+| QIN FLAIR | 17 | **`96.1 ± 0.5` ·** | `95.6 ± 1.0` · | `96.0 ± 0.5` | `96.0 ± 0.5` | `95.6 ± 0.5` • | `93.0 ± 4.1` | `95.4 ± 1.2` | **`4.47`** / `5.07` / `4.65` |
+| CIM CT\* | 20 | **`96.6 ± 0.4` ◦** *(NIfTI: `95.8 ± 0.7` ·)* | `91.4 ± 4.7` • | `95.9 ± 1.2` | `95.3 ± 1.0` | `45.7 ± 4.8` • | `73.8 ± 2.4` | `41.5 ± 4.4` | **`3.57`** / `114.35` / `16.11` |
+| QIN T1w | 54 | `95.2 ± 1.5` ◦ | **`97.0 ± 0.7` ◦** | `94.9 ± 1.5` | `95.8 ± 1.0` | `95.3 ± 2.5` ◦ | `92.9 ± 3.6` | `92.8 ± 3.1` | `6.37` / **`4.18`** / `6.80` |
+| CIM PET | 20 | `94.7 ± 1.3` · | `95.2 ± 1.6` ◦ | `94.7 ± 1.4` | `95.0 ± 1.0` | **`95.7 ± 1.1` ◦** | `91.9 ± 3.5` | `89.2 ± 5.9` | **`5.18`** / `7.91` / `5.31` |
+| IXI DWI | 32 | `93.6 ± 1.6` · | `93.9 ± 1.4` · | `93.7 ± 1.7` | `95.6 ± 0.9` | `94.0 ± 1.2` · | `87.2 ± 6.3` | `93.9 ± 1.3` | `6.94` / **`6.69`** / `6.99` |
+| QIN T2w | 39 | `93.8 ± 1.9` ◦ | **`94.5 ± 1.6` ◦** | `93.5 ± 1.8` | `95.0 ± 1.1` | `89.9 ± 7.0` • | `87.1 ± 6.7` | `89.3 ± 4.4` | `8.30` / **`6.79`** / `9.10` |
+| ASL EPI | 43 | `94.1 ± 0.8` ◦ | **`95.4 ± 0.9` ◦** | `92.4 ± 0.9` | `95.2 ± 1.0` | `93.5 ± 0.9` ◦ | `80.8 ± 6.4` | `94.6 ± 1.1` | `6.20` / **`4.80`** / `8.05` |
+| **4 Adult T1w Cohorts** | **185** | **`96.9 ± 1.0`** | `95.6 ± 0.9` | `96.8 ± 1.1` | `97.0 ± 0.7` | `96.8 ± 0.9` | `95.5 ± 1.5` | `84.3 ± 10.2` | **`3.83`** / `5.92` / `3.96` |
+| **10 Clinical MRI Cohorts** | **409** | **`96.4 ± 1.1`** | `96.0 ± 1.1` | `96.4 ± 1.2` | `96.8 ± 0.9` | `95.8 ± 2.1` | — | — | **`4.24`** / `5.17` / `4.31` |
+| **15 MRI Cohorts (excl. CT/PET)** | **582** | **`96.05`** *(macro `95.94`)* | `95.93` *(macro `95.85`)* | `95.98` | — | `92.66` | — | — | **`4.62`** / `5.07` / `4.67` |
+| **16-Adult Macro Mean ± SD** | **606** | **`96.0 ± 1.3`** *(NIfTI CT: `95.9 ± 1.3`)* | `95.5 ± 1.5` | `95.9 ± 1.6` | `96.5 ± 1.1` | `90.0 ± 13.4` | `89.1 ± 7.7` | `85.2 ± 14.4` | **`4.55`** / `12.21` / `5.38` |
+| *Infant T1w (pediatric)* | *16* | `94.5 ± 1.5` · | **`96.4 ± 2.3` ◦** | `94.1 ± 2.2` | — | `80.4 ± 24.4` · | — | — | `5.20` / **`2.90`** / `5.33` |
+| **All-17 Macro / Micro** | **622** | **`95.91` / `96.02`** | `95.55` / `95.76` | `95.73` / `95.89` | — | `89.45` / `91.24` | — | — | **`4.59`** / `11.67` / `5.38` |
+| **Failures `<85%` / `<90%`** | **622** | **`0` / `2`** | `3` / `8` | `0` / `6` | — | `90` / `99` | — | — | **`0` `<85%` on all 622** |
 
-> *Markers:* `◦` = listed model statistically superior to `MindGrab`; `•` = `MindGrab` statistically superior; `·` = no significant difference (`p ≥ 0.05`). Across the 16 adult cohorts, `mindgrab-fast` wins `6`, ties `5`, and trails `5` vs `MindGrab` (winning `10/17` cohorts by mean Dice when including `Infant T1w`).
-> *†`deepbet` note:* `deepbet` (`v1.0.2`, `4.25M` params, `8.12 MiB` FP16 browser safetensors, `156 ms/scan` on A100) is designed specifically for **healthy-adult T1w MRI** (default `threshold=0.5`, `n_dilate=0`). Even on the 4 adult T1w cohorts (`N = 185`), `mindgrab-fast` edges `deepbet` (`96.9%` vs `96.8%`, `0` vs `1` `<85%` failure) with **`201×` fewer parameters**; outside adult T1w, `deepbet` generalizes decently to several soft-tissue MRI contrasts and PET (`95.7%`) but collapses on CT (`45.7%`, `20/20` `<85%`), qT1 (`70.1%`, `31/32` `<85%`), MRA (`82.9%`, `26/50` `<85%`), Infant T1w (`80.4%`, `5/16` `<85%`), and clinical tumor T2w (`89.9%`, `7/39` `<85%`).
+> *Markers:* `◦` = listed model statistically superior to `MindGrab`; `•` = `MindGrab` statistically superior; `·` = no significant difference (`p ≥ 0.05`, paired two-sided Wilcoxon). Across the 17 collections, **`mindgrab-fast` vs HD-BET v2 is `8–8–1`** (`mindgrab-fast` leads `fsm_t1`, `ixi_t1`, `fsm_qt1`, `asl_t1`, `fsm_t2`, `ixi_t2`, `qin_flair`, and `cim_ct`; HD-BET v2 leads `ixi_pd`, `ixi_mra`, `fsm_pd`, `qin_t1`, `cim_pet`, `qin_t2`, `asl_epi`, and `infant_t1`; `ixi_dwi` is inconclusive at `p = 0.074`). Against `MindGrab`, `mindgrab-fast` wins `6`, ties `5`, and trails `5` across the 16 adult cohorts.
+> *HD-BET v2 summary:* HD-BET v2 performs strongly across MRI modalities — recording `0` `<85%` failures across all `602` non-CT scans and leading on `8` collections including `Infant T1w` (`96.4%`), `QIN T1w` (`97.0%`), `FSM PDw` (`97.7%`), and `IXI MRA` (`97.0%`). It is trained on clinical MRI rather than CT, PET, MRA, or infants; all `3` `<85%` failures and its elevated `CIM CT` HD95 (`114.35 mm`) occur on CT, where raw nnU-Net output leaves distant false-positive regions without largest-connected-component post-processing. Across all 622 scans, `mindgrab-fast` achieves higher aggregate Dice (`96.02%` vs `95.76%`), higher 582-scan MRI micro Dice (`96.05%` vs `95.93%`), lower macro HD95 (`4.59` vs `11.67 mm`; `4.62` vs `5.07 mm` across MRI), and fewer `<90%` failures (`2` vs `8`). Neither result establishes formal statistical equivalence or universal superiority across every individual cohort.
+> *†`deepbet` note:* `deepbet` (`v1.0.2`, `4.25M` params, `8.12 MiB` FP16 browser safetensors, `156 ms/scan` on A100) targets healthy-adult T1w MRI (`threshold=0.5`, `n_dilate=0`). On the 4 adult T1w cohorts (`N = 185`), `mindgrab-fast` edges `deepbet` (`96.9%` vs `96.8%`, `0` vs `1` `<85%` failure) with **`201×` fewer parameters**, while remaining robust across non-T1 contrasts where `deepbet` degrades (`cim_ct` `45.7%`, `fsm_qt1` `70.1%`, `infant_t1` `80.4%`, `ixi_mra` `82.9%`, `qin_t2` `89.9%`).
 > *\*CIM CT note:* On the conformed SynthStrip CT archive, `mindgrab-fast` scores `96.6 ± 0.4` vs `MindGrab` `94.5 ± 3.5` (`p = 4.8e-4`, `0` vs `3` `<90%` failures); on native-space NIfTI CIM CT files (where `MindGrab` matches the paper's `95.9 ± 0.7`), `mindgrab-fast` scores `95.8 ± 0.7` (`p = 0.31`, statistical tie).
 > *INT8 Quantization Parity:* Across all 622 scans, `INT8 V4` (`95.91%` macro / `96.02%` micro) matches `FP16` (`95.90%` / `96.02%`) with zero degradation (`0.9997` Dice / `99.994%` voxel agreement against FP32 on `MRN[0]`).
 
@@ -132,6 +138,19 @@ All timings run on full `256³` volumes without cropping:
 
 *(Native CLI parity vs FP32 CPU reference on `t1_crop.nii.gz`: `34–38 / 16.77M` voxels on CUDA/HIP, `67` voxels on Metal exact, `0.99989` Dice on 8-bit turbo.)*
 
+### 4.1 Matched Head-to-Head vs HD-BET v2 (`fsm_t1` `N = 5`, RTX 2080 Ti)
+
+Same-node paired benchmark (`torch==2.16.0+cu132`, `hd-bet==2.0.1`, `nnunetv2==2.9.0`, `NVIDIA GeForce RTX 2080 Ti`, `fsm_t1` IDs `0–4`, locked `mindgrab-fast` SHA-256 `97fa088f...`; `mg_compiled` uses `torch.compile` FP16 single full-volume pass, while HD-BET v2 runs `20` sliding-window tiles with `8×` mirroring TTA = `160` forwards in default mode or `20` forwards with `--disable_tta`):
+
+| Implementation | Forward Calls | Network Inference | Brain Extraction Wall | Speedup (`mg_compiled`) | Peak GPU VRAM (`fsm_t1`) |
+| :--- | ---: | ---: | ---: | :---: | :--- |
+| **`mindgrab-fast`** (`torch.compile` FP16) | **`1`** | **`133.6 ± 0.8 ms`** | **`578.7 ± 8.9 ms`** | **`1.0×`** | **`1.06 GiB`** alloc |
+| `mindgrab-fast` (eager FP16) | `1` | `1,235.6 ± 2.9 ms` | `1,675.0 ± 7.8 ms` | `0.11×` fwd / `0.35×` wall | — |
+| **HD-BET v2** (`--disable_tta`) | `20` | `1,579.2 ± 7.5 ms` | `5,079.8 ± 228.3 ms` | **`11.8×` fwd / `8.8×` wall** | `2.06 GiB` alloc / `2.64 GiB` res |
+| **HD-BET v2** *(default TTA=True)* | `160` | `12,530.7 ± 24.9 ms` | `16,090.2 ± 225.7 ms` | **`93.8×` fwd / `27.8×` wall** | `1.97 GiB` alloc / `2.54 GiB` res |
+
+*(On `NVIDIA A100-SXM4-80GB` `.nii.gz` profiling, `N = 5` `fsm_t1`, HD-BET v2 ran in `7.86 s` predict / `8.95 s` E2E with TTA and `1.29 s` predict / `2.36 s` E2E without TTA; on an `Intel Xeon Gold 6130` CPU, `N = 1` `fsm_t1`, HD-BET v2 required `605.8 s` (`10.1 min`) with TTA and `73.4 s` without TTA — vs `1.81 s` on M2 Max CPU and `9.50 s` on a 2018 i5-8265U laptop CPU for `mindgrab-fast`.)*
+
 ---
 
 ## 5. Training Data & Privacy
@@ -148,9 +167,10 @@ A runtime firewall excluded `MRN[0:64]`, all 17 SynthStrip collections, and all 
 
 ## 6. Honest Limitations & Choosing Between `mindgrab-fast` and `mindgrab`
 
-- **Where `mindgrab` (`15ch 25L`) or `SynthStrip` still edge ahead:**
+- **Where larger models edge ahead on specific cohorts:**
+  - Across the 17 SynthStrip collections, `mindgrab-fast` (`21K` params) ties **HD-BET v2** (`30.8M` params) in cohort wins (`8–8–1`) while achieving slightly higher aggregate Dice (`96.02%` vs `95.76%` overall; `96.05%` vs `95.93%` on the `582` MRI scans) and far lower latency/VRAM (`28×`–`94×` faster than default HD-BET v2 on RTX 2080 Ti, `8.8×` faster wall without TTA). On individual collections where HD-BET v2 or `MindGrab` lead (full details in Section 3.1), those differences are typically `0.2–1.9 pp` Dice.
   - On quantitative T1 (`fsm_qt1`: `96.5%` vs `97.4%`), angiography (`ixi_mra`: `96.1%` vs `96.7%`), and ultra-low-field `64 mT` portable MRI (`93.9% / 92.6%` vs `94.9% / 93.8%`), published `mindgrab` holds a `0.6–1.1 pp` Dice edge.
-  - Across the 16 adult SynthStrip cohorts, `SynthStrip` averages `0.5 pp` higher macro Dice (`96.5%` vs `96.0%`), at the cost of `~135×` more parameters, `~6–50×` higher memory, `100–400×` slower Apple Silicon runtime, no browser support, and `19–24 pp` lower recall under `±90°` head rotations.
+  - Across the 16 adult SynthStrip cohorts, `SynthStrip` averages `0.5 pp` higher macro Dice (`96.5%` vs `96.0%`), at the cost of `~137×` more parameters, `~6–50×` higher memory, `100–400×` slower Apple Silicon runtime, no browser support, and `19–24 pp` lower recall under `±90°` head rotations.
 - **No `--crop` flag:** `--crop` is intentionally disabled on `mindgrab-fast` (`capabilities.crop = false`) because full-volume `256³` execution is already sub-second and cropping truncates the `255 mm` full-head receptive field.
 - **Single conformed pass without registration:** Extreme sub-voxel padding shifts, severe surgical hardware artifacts, or heavily clipped fields of view should be visually inspected.
 - **Cross-backend boundary consistency:** Default 8-bit turbo and FP16 GPU paths agree on `>99.9%` of voxels across platforms; for strict longitudinal or multi-site reproducibility, pin a single backend or run `-cpu 0 --no-turbo` for bit-exact FP32 CPU execution.

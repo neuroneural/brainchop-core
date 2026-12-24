@@ -2277,7 +2277,7 @@ asan: clean
 	@echo "asan builds ready as ./$(exe_mindgrab) and ./$(exe_model16chan18cls);"
 	@echo "run 'make clean' before a normal build"
 
-VERSION ?= 1.2.1
+VERSION ?= 1.2.2
 MACOS_SIGN_IDENTITY ?=
 MACOS_INSTALLER_IDENTITY ?=
 NOTARY_PROFILE ?= brainchopc-notary

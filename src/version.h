@@ -20,6 +20,6 @@
  * differ, and this project's whole test strategy is byte-identical output from
  * byte-identical input.
  */
-#define BC_VERSION "1.2.1"
+#define BC_VERSION "1.2.2"
 
 #endif

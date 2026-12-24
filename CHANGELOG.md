@@ -2,6 +2,16 @@
 
 All notable changes to BrainChop Core are documented in this file.
 
+## [1.2.2] - 2026-12-24
+
+Upgrades the shipped **`mindgrab-fast` (`MindGrab-8`)** weights to **`v1.1` (`v3_b4_locked`)** — cutting native clinical `QIN T1w` superior-crown tissue loss by `-50.4%` with zero architecture, latency, or memory changes — and includes the WebGPU CAT-Lite PVE GPU pipeline from `1.2.1`.
+
+### Model Weights (`mindgrab-fast`)
+- **MindGrab-8 `v1.1` Crown-Attenuation & Thick-Slice Hardened Weights (`#25`):** Drop-in `21,178`-parameter weight update (`model.bin` `9860ddd2...`, `model.safetensors` `d0160b6c...`) trained with paired clean→corrupted thick-slice/RF-attenuation consistency and disagreement-gated deep-parenchyma supervision across the 4-source zero-leakage stream. Cuts native `QIN T1w` (`N=54`) superior/crown missed brain volume by **`-50.4%`** (`3.27 → 1.62 mL`; `-48.6%` on the 4 hardest cases), improves `QIN T1w/T2w` Dice (`+0.09/+0.12 pp`), held-out `MRN[0:64]` cortical recall (`99.70%` with `-0.68 pp` less dura), `±90°` HCP rotation Dice (`+0.17 pp`), and 12-cohort clinical/64 mT macro Dice (`95.75%`) with `0` `<85%` failures across all 622 SynthStrip scans.
+
+### WebGPU Partial-Volume Fitting (`@brainchop/core`, `1.2.1`)
+- **GPU-Accelerated CAT-Lite PVE Fit & Reslice (`#24`):** Runs tissue-prior blurring, GMM fitting, and PVE reslicing on the GPU in WebGPU V4 with chunked pacing in `paced` mode and automatic fallback to the CPU tissue fit if GPU pipelines are unavailable.
+
 ## [1.2.0] - 2026-12-20
 
 Adds the new **`mindgrab-fast`** (8-channel DEEP13, 87.6 kB) fast omnimodal skull-stripping model across every native, GPU, Python, and browser backend alongside major I/O, batching, Metal, CUDA, and WebGPU V4 speedups.

@@ -519,6 +519,115 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
 }`;
 }
 
+function buildTransposeBitpackU8Wgsl() {
+  return `
+@group(0) @binding(0) var<storage, read> src_u32 : array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst_bits : array<u32>;
+
+var<workgroup> sh : array<u32, 32u * 33u>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(local_invocation_id) lid : vec3<u32>,
+        @builtin(workgroup_id) wid : vec3<u32>) {
+  let t = lid.y * 8u + lid.x;
+  let X0 = wid.x * 32u;
+  let Y = wid.y;
+  let Z0 = wid.z * 32u;
+
+  let x4Loc = t & 7u;
+  let zOff = t >> 3u;
+  let xBase = x4Loc * 4u;
+  for (var s : u32 = 0u; s < 4u; s = s + 1u) {
+    let zLoc = s * 8u + zOff;
+    let w = src_u32[((Z0 + zLoc) * 256u + Y) * 64u + wid.x * 8u + x4Loc];
+    let r = zLoc * 33u + xBase;
+    sh[r + 0u] = u32((w & 0xffu) != 0u);
+    sh[r + 1u] = u32(((w >> 8u) & 0xffu) != 0u);
+    sh[r + 2u] = u32(((w >> 16u) & 0xffu) != 0u);
+    sh[r + 3u] = u32(((w >> 24u) & 0xffu) != 0u);
+  }
+  workgroupBarrier();
+
+  if (t < 32u) {
+    var packed : u32 = 0u;
+    for (var zLoc : u32 = 0u; zLoc < 32u; zLoc = zLoc + 1u) {
+      packed = packed | (sh[zLoc * 33u + t] << zLoc);
+    }
+    dst_bits[((X0 + t) * 256u + Y) * 8u + wid.z] = packed;
+  }
+}`;
+}
+
+const BIT4_TO_U32 = (() => {
+  const u8 = new Uint8Array(64);
+  for (let nib = 0; nib < 16; nib++) {
+    u8[nib * 4 + 0] = nib & 1;
+    u8[nib * 4 + 1] = (nib >>> 1) & 1;
+    u8[nib * 4 + 2] = (nib >>> 2) & 1;
+    u8[nib * 4 + 3] = (nib >>> 3) & 1;
+  }
+  return new Uint32Array(u8.buffer);
+})();
+
+function unpackBitpackedMaskU32(srcBits, nvox) {
+  const out = new Uint8Array(nvox);
+  const outU32 = new Uint32Array(out.buffer);
+  const nWords = nvox >>> 5;
+  for (let i = 0; i < nWords; i++) {
+    const w = srcBits[i];
+    if (w === 0) continue;
+    const d = i << 3;
+    outU32[d]     = BIT4_TO_U32[w & 15];
+    outU32[d + 1] = BIT4_TO_U32[(w >>> 4) & 15];
+    outU32[d + 2] = BIT4_TO_U32[(w >>> 8) & 15];
+    outU32[d + 3] = BIT4_TO_U32[(w >>> 12) & 15];
+    outU32[d + 4] = BIT4_TO_U32[(w >>> 16) & 15];
+    outU32[d + 5] = BIT4_TO_U32[(w >>> 20) & 15];
+    outU32[d + 6] = BIT4_TO_U32[(w >>> 24) & 15];
+    outU32[d + 7] = BIT4_TO_U32[w >>> 28];
+  }
+  return out;
+}
+
+function buildBitpackLinearU8Wgsl() {
+  return `
+@group(0) @binding(0) var<storage, read> src_u32 : array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst_bits : array<u32>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
+  let idx = gid.y * 65536u + gid.x;
+  let base = idx * 8u;
+  var packed : u32 = 0u;
+  for (var k : u32 = 0u; k < 8u; k = k + 1u) {
+    let w = src_u32[base + k];
+    let b = k * 4u;
+    packed = packed
+      | (u32((w & 0xffu) != 0u) << b)
+      | (u32(((w >> 8u) & 0xffu) != 0u) << (b + 1u))
+      | (u32(((w >> 16u) & 0xffu) != 0u) << (b + 2u))
+      | (u32(((w >> 24u) & 0xffu) != 0u) << (b + 3u));
+  }
+  dst_bits[idx] = packed;
+}`;
+}
+
+function unpackBitpackedMaskF32(srcBits, nvox) {
+  const out = new Float32Array(nvox);
+  const nWords = nvox >>> 5;
+  for (let i = 0; i < nWords; i++) {
+    let w = srcBits[i];
+    if (w === 0) continue;
+    const base = i << 5;
+    while (w !== 0) {
+      const lsb = w & -w;
+      out[base + (31 - Math.clz32(lsb))] = 1.0;
+      w ^= lsb;
+    }
+  }
+  return out;
+}
+
 function buildTransposeF32Wgsl() {
   return `
 @group(0) @binding(0) var<storage, read> src_f32 : array<f32>;
@@ -721,9 +830,9 @@ async function getNetPipes128(
   const conv0Key = `128|conv0|${d.cs}|${d.dilations[0]}|${d.norm}|${f16Tag}|${sgTag}`;
   const prepKey = `128|prep|${d.chan}|${d.cs}|${d.activation}|${d.norm}|${f16Tag}`;
   const flushKey = `128|flush|${d.cs}|${f16Tag}`;
-  const normKey = `128|norm|${d.cs}|${d.activation}|${d.norm}|${f16Tag}`;
+  const normKey = `128|norm|${d.cs}|${d.activation}|${d.norm}|${f16Tag}|a4`;
   const convKey = `128|conv|${d.chan}|${d.cs}|${d.activation}|${d.norm}|${uWeffTag}|${f16Tag}|${sgTag}`;
-  const clsKey = `128|cls|${d.chan}|${d.cs}|${d.nclass}|${packed?.clsK4 ?? 0}|${shaders.numConvs}|${d.activation}|${d.norm}|${f16Tag}|${getProbCacheKey(probCfg)}`;
+  const clsKey = `128|cls|${d.chan}|${d.cs}|${d.nclass}|${packed?.clsK4 ?? 0}|${shaders.numConvs}|${d.activation}|${d.norm}|${f16Tag}|${getProbCacheKey(probCfg)}|c2`;
 
   const mkInit = () => getCachedKernelGroup(cache, initKey, () => {
     const mInit = createShaderModuleFast(device, 'init_act8_128', shaders.initActWgsl());
@@ -857,9 +966,9 @@ async function getNetPipesStd(
   const initKey = `std|init|${d.cs}|${d.activation}|${f16Tag}|${splitTag}`;
   const conv0Key = `std|conv0|${d.cs}|${d.dilations[0]}|${d.norm}|${f16Tag}|${sgTag}|${splitTag}`;
   const prepKey = `std|prep|${d.chan}|${d.cs}|${d.activation}|${d.norm}|${f16Tag}|${splitTag}`;
-  const normKey = `std|norm|${d.cs}|${d.activation}|${d.norm}|${f16Tag}|${splitTag}`;
+  const normKey = `std|norm|${d.cs}|${d.activation}|${d.norm}|${f16Tag}|${splitTag}|h16s`;
   const convKey = `std|conv|${d.chan}|${d.cs}|${d.activation}|${d.norm}|${uWeffTag}|${f16Tag}|${sgTag}|${splitTag}${chunkTag ? '|chk1' : ''}`;
-  const clsKey = `std|cls|${d.chan}|${d.cs}|${d.nclass}|${packed?.clsK4 ?? 0}|${d.activation}|${d.norm}|${f16Tag}|${splitTag}|${getProbCacheKey(probCfg)}`;
+  const clsKey = `std|cls|${d.chan}|${d.cs}|${d.nclass}|${packed?.clsK4 ?? 0}|${d.activation}|${d.norm}|${f16Tag}|${splitTag}|${getProbCacheKey(probCfg)}|c2`;
 
   const mkInit = () => getCachedKernelGroup(cache, initKey, () => {
     const mInit = createShaderModuleFast(device, 'init_act8', shaders.initActWgsl());
@@ -1009,8 +1118,15 @@ function preparePaddedInputAndHeadMask(src, padOut, headRow, hasF16, detectBbox)
   return { hasBgSkip: true };
 }
 
-function stencilExpandRows(rowMask, D) {
-  const out = new Uint8Array(DIM * DIM);
+const _coneBufA = new Uint8Array(DIM * DIM);
+const _coneBufB = new Uint8Array(DIM * DIM);
+const _coneBufC = new Uint8Array(DIM * DIM);
+const _dilateTmp = new Uint8Array(DIM * DIM);
+const _dilatePref = new Int32Array(DIM + 1);
+const _haloScratch = new Uint32Array(DIM * DIM);
+
+function stencilExpandRowsInto(rowMask, D, out) {
+  out.fill(0);
   for (let z = 0; z < DIM; z++) {
     const zOff = z * DIM;
     const z0 = z - D;
@@ -1039,11 +1155,16 @@ function stencilExpandRows(rowMask, D) {
   return out;
 }
 
-function dilateBoxRows(rowMask, R) {
-  if (R <= 0) return rowMask.slice();
-  const tmp = new Uint8Array(DIM * DIM);
-  const out = new Uint8Array(DIM * DIM);
-  const pref = new Int32Array(DIM + 1);
+function dilateBoxRowsInto(rowMask, R, out) {
+  if (R <= 0) {
+    out.set(rowMask);
+    return out;
+  }
+  const tmp = _dilateTmp;
+  const pref = _dilatePref;
+  tmp.fill(0);
+  out.fill(0);
+  pref[0] = 0;
   for (let z = 0; z < DIM; z++) {
     const b = z * DIM;
     for (let y = 0; y < DIM; y++) pref[y + 1] = pref[y] + rowMask[b + y];
@@ -1073,8 +1194,8 @@ function rowsToStripMask(rm) {
   return sm;
 }
 
-function stripMaskToRows(sm) {
-  const rm = new Uint8Array(DIM * DIM);
+function stripMaskToRowsInto(sm, rm) {
+  rm.fill(0);
   for (let z = 0; z < DIM; z++) {
     const rb = z * DIM;
     const sb = z * 64;
@@ -1141,6 +1262,8 @@ function buildKorobovMask(nPts) {
   return m;
 }
 
+const KOROBOV_MASK_MAX_EXT = buildKorobovMask(MAX_EXT_STRIPS);
+
 /**
  * Compute exact per-layer 2D-contour `R_pure` strip schedule and backward
  * unsnapped support-cone schedule with decoupled 2D Korobov exterior sampling.
@@ -1169,7 +1292,7 @@ function computeConeSchedule(headRow, info, dilations, canConeSkip) {
     };
   }
 
-  const clsStripMask = rowsToStripMask(dilateBoxRows(headRow, 3));
+  const clsStripMask = rowsToStripMask(dilateBoxRowsInto(headRow, 3, _coneBufA));
   const clsSkipped = countMask(clsStripMask) < 15800;
   const clsStrips = clsSkipped ? stripMaskToList(clsStripMask) : null;
 
@@ -1177,7 +1300,10 @@ function computeConeSchedule(headRow, info, dilations, canConeSkip) {
   let prevNonPure = null;
   for (let li = 0; li < numConvs; li++) {
     const D = dilations[li];
-    const nonPure = li === 0 ? stencilExpandRows(headRow, D) : stencilExpandRows(prevNonPure, D);
+    const dstBuf = (li & 1) === 0 ? _coneBufA : _coneBufB;
+    const nonPure = li === 0
+      ? stencilExpandRowsInto(headRow, D, dstBuf)
+      : stencilExpandRowsInto(prevNonPure, D, dstBuf);
     if (li > 0) {
       for (let z = 0; z < DIM; z++) {
         const zb = z < D || z >= DIM - D;
@@ -1211,7 +1337,7 @@ function computeConeSchedule(headRow, info, dilations, canConeSkip) {
   const bwdLattices = new Array(numConvs).fill(null);
 
   if (canBwd) {
-    const seedLat = buildKorobovMask(MAX_EXT_STRIPS);
+    const seedLat = KOROBOV_MASK_MAX_EXT;
     const bmLast = bwdStripMasks[numConvs - 1];
     const emLast = new Uint8Array(TOTAL_STRIPS);
     let cntLast = 0;
@@ -1322,18 +1448,29 @@ function computeConeSchedule(headRow, info, dilations, canConeSkip) {
     const L = layers[li];
     if (L.mode !== 'rpure') continue;
     const Lnext = layers[li + 1];
-    const nextReadRows = Lnext.isFull
-      ? new Uint8Array(DIM * DIM).fill(1)
-      : stencilExpandRows(stripMaskToRows(Lnext.computedMask), dilations[li + 1]);
-    const writtenRows = stripMaskToRows(L.writtenMask);
-    const list = [];
-    for (let z = 0; z < DIM; z++) {
-      const rb = z * DIM;
-      for (let y = 0; y < DIM; y++) {
-        if (nextReadRows[rb + y] && !writtenRows[rb + y]) list.push((z << 8) | y);
+    const writtenRows = stripMaskToRowsInto(L.writtenMask, _coneBufC);
+    let haloCount = 0;
+    if (Lnext.isFull) {
+      for (let z = 0; z < DIM; z++) {
+        const rb = z * DIM;
+        for (let y = 0; y < DIM; y++) {
+          if (!writtenRows[rb + y]) _haloScratch[haloCount++] = (z << 8) | y;
+        }
+      }
+    } else {
+      const nextReadRows = stencilExpandRowsInto(
+        stripMaskToRowsInto(Lnext.computedMask, _coneBufA),
+        dilations[li + 1],
+        _coneBufB
+      );
+      for (let z = 0; z < DIM; z++) {
+        const rb = z * DIM;
+        for (let y = 0; y < DIM; y++) {
+          if (nextReadRows[rb + y] && !writtenRows[rb + y]) _haloScratch[haloCount++] = (z << 8) | y;
+        }
       }
     }
-    if (list.length > 0) L.haloRows = new Uint32Array(list);
+    if (haloCount > 0) L.haloRows = _haloScratch.slice(0, haloCount);
   }
 
   return { clsSkipped, clsStrips, layers };
@@ -1461,7 +1598,22 @@ function packWeightsV4(desc, d) {
   };
 }
 
-function getActivationWgsl(activation) {
+function getActivationWgsl(activation, vec4 = false) {
+  if (vec4) {
+    if (activation === 'gelu_tanh') {
+      return `fn act4(x : vec4<f32>) -> vec4<f32> {
+  let u = clamp(vec4<f32>(0.7978845608028654) * (x + vec4<f32>(0.044715) * x * x * x), vec4<f32>(-9.0), vec4<f32>(9.0));
+  return vec4<f32>(0.5) * x * (vec4<f32>(1.0) + tanh(u));
+}`;
+    }
+    if (activation === 'relu') {
+      return `fn act4(x : vec4<f32>) -> vec4<f32> { return max(x, vec4<f32>(0.0)); }`;
+    }
+    if (activation === 'elu') {
+      return `fn act4(x : vec4<f32>) -> vec4<f32> { return select(exp(clamp(x, vec4<f32>(-20.0), vec4<f32>(0.0))) - vec4<f32>(1.0), x, x >= vec4<f32>(0.0)); }`;
+    }
+    throw new Error(`meshnet_fast_v4: unsupported activation '${activation}'`);
+  }
   if (activation === 'gelu_tanh') {
     return `fn act(x : f32) -> f32 {
   let u = clamp(0.7978845608028654 * (x + 0.044715 * x * x * x), -9.0, 9.0);
@@ -1505,10 +1657,10 @@ function getQuantConstants(activation) {
   };
 }
 
-function getNormPackExpr(qConst, isSqLaw) {
+function getNormPackExpr(qConst, isSqLaw, aqVar = 'a * inv_qs') {
   return isSqLaw
-    ? `pack4x8unorm((sign(a * inv_qs) * sqrt(abs(a * inv_qs)) + vec4<f32>(${qConst.zeroBin.toFixed(1)})) * (1.0 / 255.0))`
-    : `pack4x8unorm((a * inv_qs + vec4<f32>(${qConst.zeroBin.toFixed(1)})) * (1.0 / 255.0))`;
+    ? `pack4x8unorm((sign(${aqVar}) * sqrt(abs(${aqVar})) + vec4<f32>(${qConst.zeroBin.toFixed(1)})) * (1.0 / 255.0))`
+    : `pack4x8unorm((${aqVar} + vec4<f32>(${qConst.zeroBin.toFixed(1)})) * (1.0 / 255.0))`;
 }
 
 function emitActUnpack(vName, uExpr, hasF16, qConst, isSqLaw) {
@@ -1550,6 +1702,31 @@ function buildClassifierLoopsWgsl({
     }
     let k_base = k4 * 4u;
 ${readBiasStmt}`;
+
+  if (!probCfg && clsK4 === 1 && nclass === 2) {
+    return `  var acc0 = ${V4}(0.0${suf});
+  var acc1 = ${V4}(0.0${suf});
+  for (var c : u32 = 0u; c < ${chan}u; c = c + 1u) {
+    let wv = w16_4[w_cls + c];
+    let f = feat[c];
+    acc0 = fma(f, ${V4}(wv.x), acc0);
+    acc1 = fma(f, ${V4}(wv.y), acc1);
+  }
+  let k4 : u32 = 0u;
+  let k_base : u32 = 0u;
+${readBiasStmt}
+  var best_v = vec4<f32>(-1.0e29);
+  var best_k = vec4<u32>(0u);
+  let l0 = vec4<f32>(acc0) + vec4<f32>(${biasExpr(0)});
+  let m0 = l0 > best_v;
+  best_v = select(best_v, l0, m0);
+  best_k = select(best_k, vec4<u32>(0u), m0);
+  let l1 = vec4<f32>(acc1) + vec4<f32>(${biasExpr(1)});
+  let m1 = l1 > best_v;
+  best_k = select(best_k, vec4<u32>(1u), m1);
+
+  labels8[row_idx * ${X4_VALID}u + x4] = best_k.x | (best_k.y << 8u) | (best_k.z << 16u) | (best_k.w << 24u);`;
+  }
 
   if (!probCfg) {
     return `  var best_v = vec4<f32>(-1.0e29);
@@ -1622,6 +1799,7 @@ function createGpuIoController({
   device,
   hasF16,
   nvox,
+  nclass = 0,
   outBufBytes,
   inpBuf,
   act8_0,
@@ -1649,6 +1827,8 @@ function createGpuIoController({
   let prepU8Promise = null;
   let prepF32Promise = null;
   let transposeU8Promise = null;
+  let transposeBitpackPromise = null;
+  let linearBitpackPromise = null;
   let probGpuPromise = null;
 
   const mkBgEntries = (bgl, entries) =>
@@ -1675,7 +1855,7 @@ function createGpuIoController({
         const ubo = mkBuf(256 * 4, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
         const lutF32 = new Float32Array(256);
         const bg = mkBgEntries(bgl, [{ buffer: labels8Buf, offset: 0, size: nvox }, inpBuf, ubo]);
-        return { pipe, ubo, lutF32, bg };
+        return { pipe, ubo, lutF32, bg, lastOffset: NaN, lastRange: NaN, lastClamp: null };
       })().catch((err) => {
         prepU8Promise = null;
         throw err;
@@ -1737,6 +1917,56 @@ function createGpuIoController({
     return transposeU8Promise;
   }
 
+  function ensureTransposeBitpackU8() {
+    if (!transposeBitpackPromise) {
+      transposeBitpackPromise = (async () => {
+        const { bgl, pipe } = await getIoPipe(
+          device,
+          'transpose_bitpack_u8_v4',
+          buildTransposeBitpackU8Wgsl,
+          'main',
+          ['read-only-storage', 'storage']
+        );
+        if (disposed) return null;
+        const packedBytes = nvox >>> 3;
+        const bg = mkBgEntries(bgl, [
+          { buffer: labels8Buf, offset: 0, size: nvox },
+          { buffer: inpBuf, offset: 0, size: packedBytes },
+        ]);
+        return { pipe, bg, packedBytes };
+      })().catch((err) => {
+        transposeBitpackPromise = null;
+        throw err;
+      });
+    }
+    return transposeBitpackPromise;
+  }
+
+  function ensureLinearBitpackU8() {
+    if (!linearBitpackPromise) {
+      linearBitpackPromise = (async () => {
+        const { bgl, pipe } = await getIoPipe(
+          device,
+          'bitpack_linear_u8_v4',
+          buildBitpackLinearU8Wgsl,
+          'main',
+          ['read-only-storage', 'storage']
+        );
+        if (disposed) return null;
+        const packedBytes = nvox >>> 3;
+        const bg = mkBgEntries(bgl, [
+          { buffer: labels8Buf, offset: 0, size: nvox },
+          { buffer: inpBuf, offset: 0, size: packedBytes },
+        ]);
+        return { pipe, bg, packedBytes };
+      })().catch((err) => {
+        linearBitpackPromise = null;
+        throw err;
+      });
+    }
+    return linearBitpackPromise;
+  }
+
   function ensureProbGpu() {
     if (!probGpuPromise) {
       probGpuPromise = (async () => {
@@ -1789,7 +2019,8 @@ function createGpuIoController({
       if (canGpuProb) ensureProbGpu().catch(() => {});
     } else {
       ensurePrepU8().catch(() => {});
-      ensureTransposeU8().catch(() => {});
+      if (nclass === 2) ensureTransposeBitpackU8().catch(() => {});
+      else ensureTransposeU8().catch(() => {});
     }
   }
 
@@ -1807,15 +2038,20 @@ function createGpuIoController({
         const info = prepareHeadMaskFromNativeInput(volume, headRowHost, yzActive, normOffset, useCone);
         const st = await ensurePrepU8();
         const normClamp = Boolean(ioOpts.normClamp);
-        for (let v = 0; v < 256; v++) {
-          let val = v === normOffset ? 0 : (v - normOffset) / normRange;
-          if (normClamp) {
-            if (!(val > 0)) val = 0;
-            else if (val > 1) val = 1;
+        if (st.lastOffset !== normOffset || st.lastRange !== normRange || st.lastClamp !== normClamp) {
+          for (let v = 0; v < 256; v++) {
+            let val = v === normOffset ? 0 : (v - normOffset) / normRange;
+            if (normClamp) {
+              if (!(val > 0)) val = 0;
+              else if (val > 1) val = 1;
+            }
+            st.lutF32[v] = val;
           }
-          st.lutF32[v] = val;
+          device.queue.writeBuffer(st.ubo, 0, st.lutF32);
+          st.lastOffset = normOffset;
+          st.lastRange = normRange;
+          st.lastClamp = normClamp;
         }
-        device.queue.writeBuffer(st.ubo, 0, st.lutF32);
         device.queue.writeBuffer(labels8Buf, 0, volume, 0, nvox);
         return {
           info,
@@ -1948,6 +2184,26 @@ function createGpuIoController({
       }
 
       if (ioOpts?.gpuNativeOutput) {
+        if (nclass === 2) {
+          const tBits = await ensureTransposeBitpackU8();
+          const tp = enc.beginComputePass();
+          tp.setPipeline(tBits.pipe);
+          tp.setBindGroup(0, tBits.bg);
+          tp.dispatchWorkgroups(8, DIM, 8);
+          tp.end();
+          passCategories.push('postprocess');
+          inpHalosDirty = true;
+          enc.copyBufferToBuffer(inpBuf, 0, readbackBuf, 0, tBits.packedBytes);
+          device.queue.submit([enc.finish()]);
+          await readbackBuf.mapAsync(GPUMapMode.READ, 0, tBits.packedBytes);
+          const out = unpackBitpackedMaskU32(
+            new Uint32Array(readbackBuf.getMappedRange(0, tBits.packedBytes)),
+            nvox
+          );
+          readbackBuf.unmap();
+          if (paced && onProgress) onProgress(1.0, '');
+          return [out];
+        }
         const tU8 = await ensureTransposeU8();
         const tp = enc.beginComputePass();
         tp.setPipeline(tU8.pipe);
@@ -1960,6 +2216,27 @@ function createGpuIoController({
         device.queue.submit([enc.finish()]);
         await readbackBuf.mapAsync(GPUMapMode.READ);
         const out = new Uint8Array(readbackBuf.getMappedRange()).slice();
+        readbackBuf.unmap();
+        if (paced && onProgress) onProgress(1.0, '');
+        return [out];
+      }
+
+      if (nclass === 2) {
+        const lBits = await ensureLinearBitpackU8();
+        const lp = enc.beginComputePass();
+        lp.setPipeline(lBits.pipe);
+        lp.setBindGroup(0, lBits.bg);
+        lp.dispatchWorkgroups(256, 8, 1);
+        lp.end();
+        passCategories.push('postprocess');
+        inpHalosDirty = true;
+        enc.copyBufferToBuffer(inpBuf, 0, readbackBuf, 0, lBits.packedBytes);
+        device.queue.submit([enc.finish()]);
+        await readbackBuf.mapAsync(GPUMapMode.READ, 0, lBits.packedBytes);
+        const out = unpackBitpackedMaskF32(
+          new Uint32Array(readbackBuf.getMappedRange(0, lBits.packedBytes)),
+          nvox
+        );
         readbackBuf.unmap();
         if (paced && onProgress) onProgress(1.0, '');
         return [out];
@@ -2231,11 +2508,11 @@ function buildSubgroupOps(subgroupMode, norm) {
     if (subgroupMode === 'sg64') {
       return `fn ${fnName}(v : f32) -> f32 {
   var x = v;
-${step(16)}
-${step(8)}
-${step(4)}
-${step(2)}
 ${step(1)}
+${step(2)}
+${step(4)}
+${step(8)}
+${step(16)}
   return x;
 }\n`;
     }
@@ -2243,11 +2520,11 @@ ${step(1)}
     return `fn ${fnName}(v : f32, sg_size : u32) -> f32 {
   if (sg_size == 32u) { return ${direct}(v); }
   var x = v;
-${step(16)}
-${step(8)}
-${step(4)}
-${step(2)}
 ${step(1)}
+${step(2)}
+${step(4)}
+${step(8)}
+${step(16)}
   return x;
 }\n`;
   };
@@ -2427,7 +2704,6 @@ function buildShaders(cfg) {
 
   const qConst = getQuantConstants(activation);
   const isSqLaw = activation === 'gelu_tanh';
-  const normPackExpr = getNormPackExpr(qConst, isSqLaw);
   const f16Enable = hasF16 ? 'enable f16;\n' : '';
   const useSg = hasF16 && subgroupMode !== 'none';
   const sgEnable = useSg ? 'enable subgroups;\n' : '';
@@ -3213,8 +3489,9 @@ fn prep_weff(@builtin(local_invocation_index) lid : u32) {
   }
 }`;
 
-  // --- 3. NORM_QUANT8 + HALO FILL SHADER (@workgroup_size(64, 4, 1)) ---
-  const normWgsl = () => `${getActivationWgsl(activation)}
+  // --- 3. NORM_QUANT8 + HALO FILL SHADER ---
+  const normPackAqExpr = getNormPackExpr(qConst, isSqLaw, 'aq');
+  const normWgsl = () => `${getActivationWgsl(activation, true)}
 struct NormParams {
   is_full : u32,
   bg_row : u32,
@@ -3231,7 +3508,59 @@ struct NormParams {
 @group(0) @binding(7) var<storage, read> norm_aux : array<u32>;
 @group(0) @binding(8) var<uniform> np : NormParams;
 
-@compute @workgroup_size(64, 4, 1)
+${cs <= 32 ? `var<workgroup> sh_st : array<vec4<f32>, ${cs}>;
+var<workgroup> sh_rm : array<vec2<f32>, ${8 * cs}>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(local_invocation_index) lidx : u32,
+        @builtin(workgroup_id) wid : vec3<u32>) {
+  let x4 = lidx & 63u;
+  let ly = lidx >> 6u;
+  let sg = x4 >> 5u;
+  let x_pad = x4 + ${X4_HALO}u;
+  var y0 : u32;
+  var z : u32;
+  if (np.is_full != 0u) {
+    y0 = wid.y * 4u;
+    z = wid.z;
+  } else {
+    let pk = norm_aux[wid.z];
+    y0 = (pk & 255u) * 4u;
+    z = pk >> 8u;
+  }
+  let row0 = z * 256u + y0;
+  if (lidx < ${cs}u) {
+    let st = mom_stats[lidx * 2u + 1u];
+    sh_st[lidx] = vec4<f32>(st.x, st.y, mom_stats[lidx * 2u].w, 0.0);
+  }
+  if (lidx < ${8 * cs}u) {
+    let rm = mom_main[(row0 * 2u) * ${cs}u + lidx];
+    sh_rm[lidx] = vec2<f32>(rm.z, rm.w);
+  }
+  workgroupBarrier();
+
+  let row_idx = row0 + ly;
+  let y_base = row_idx * ${rowStrideY}u + x4;
+  let a_base = row_idx * ${rowStrideAct}u + x_pad;
+  let rm_base = (ly * 2u + sg) * ${cs}u;
+
+  for (var c : u32 = 0u; c < ${csHalf}u; c = c + 1u) {
+    let st = sh_st[c];
+    let rm = sh_rm[rm_base + c];
+    let yv = unpack4x8unorm(y8_0[y_base + c * ${X4_VALID}u]) * rm.y + vec4<f32>(rm.x);
+    let aq = act4(yv * st.x + vec4<f32>(st.y)) * st.z;
+    act8_0[a_base + c * ${X4_PAD}u] = ${normPackAqExpr};
+  }
+  ${splitHalves ? `
+  for (var c : u32 = 0u; c < ${csHalf}u; c = c + 1u) {
+    let cg = ${csHalf}u + c;
+    let st = sh_st[cg];
+    let rm = sh_rm[rm_base + cg];
+    let yv = unpack4x8unorm(y8_1[y_base + c * ${X4_VALID}u]) * rm.y + vec4<f32>(rm.x);
+    let aq = act4(yv * st.x + vec4<f32>(st.y)) * st.z;
+    act8_1[a_base + c * ${X4_PAD}u] = ${normPackAqExpr};
+  }` : ''}
+}` : `@compute @workgroup_size(64, 4, 1)
 fn main(@builtin(local_invocation_id) lid : vec3<u32>,
         @builtin(workgroup_id) wid : vec3<u32>) {
   let x4 = lid.x;
@@ -3258,13 +3587,8 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
     let st = mom_stats[c * 2u + 1u];
     let rm = mom_main[mom_base + c];
     let yv = unpack4x8unorm(y8_0[y_base + c * ${X4_VALID}u]) * rm.w + vec4<f32>(rm.z);
-    let a = vec4<f32>(
-      act(yv.x * st.x + st.y),
-      act(yv.y * st.x + st.y),
-      act(yv.z * st.x + st.y),
-      act(yv.w * st.x + st.y)
-    );
-    act8_0[a_base + c * ${X4_PAD}u] = ${normPackExpr};
+    let aq = act4(yv * st.x + vec4<f32>(st.y)) * inv_qs;
+    act8_0[a_base + c * ${X4_PAD}u] = ${normPackAqExpr};
   }
   ${splitHalves ? `
   for (var c : u32 = 0u; c < ${csHalf}u; c = c + 1u) {
@@ -3273,57 +3597,56 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
     let st = mom_stats[cg * 2u + 1u];
     let rm = mom_main[mom_base + cg];
     let yv = unpack4x8unorm(y8_1[y_base + c * ${X4_VALID}u]) * rm.w + vec4<f32>(rm.z);
-    let a = vec4<f32>(
-      act(yv.x * st.x + st.y),
-      act(yv.y * st.x + st.y),
-      act(yv.z * st.x + st.y),
-      act(yv.w * st.x + st.y)
-    );
-    act8_1[a_base + c * ${X4_PAD}u] = ${normPackExpr};
+    let aq = act4(yv * st.x + vec4<f32>(st.y)) * inv_qs;
+    act8_1[a_base + c * ${X4_PAD}u] = ${normPackAqExpr};
   }` : ''}
-}
+}`}
 
+var<workgroup> sh_bg0 : array<u32, ${csHalf * X4_VALID}>;
+${splitHalves ? `var<workgroup> sh_bg1 : array<u32, ${csHalf * X4_VALID}>;\n` : ''}
 @compute @workgroup_size(64, 4, 1)
 fn norm_halo_fill(@builtin(local_invocation_id) lid : vec3<u32>,
                   @builtin(workgroup_id) wid : vec3<u32>) {
-  let idx = wid.y * 4u + lid.y;
-  if (idx >= np.n_halo) { return; }
   let x4 = lid.x;
   let sg = x4 >> 5u;
-  let x_pad = x4 + ${X4_HALO}u;
   let y_base = np.bg_row * ${rowStrideY}u + x4;
   let mom_base = sg * ${cs}u;
-  let dst_row = norm_aux[np.halo_off + idx];
-  let a_base = dst_row * ${rowStrideAct}u + x_pad;
-
-  for (var c : u32 = 0u; c < ${csHalf}u; c = c + 1u) {
+  for (var c : u32 = lid.y; c < ${csHalf}u; c = c + 4u) {
     let inv_qs = mom_stats[c * 2u].w;
     let st = mom_stats[c * 2u + 1u];
     let rm = mom_ext[mom_base + c];
     let yv = unpack4x8unorm(y8_0[y_base + c * ${X4_VALID}u]) * rm.w + vec4<f32>(rm.z);
-    let a = vec4<f32>(
-      act(yv.x * st.x + st.y),
-      act(yv.y * st.x + st.y),
-      act(yv.z * st.x + st.y),
-      act(yv.w * st.x + st.y)
-    );
-    act8_0[a_base + c * ${X4_PAD}u] = ${normPackExpr};
+    let aq = act4(yv * st.x + vec4<f32>(st.y)) * inv_qs;
+    sh_bg0[c * ${X4_VALID}u + x4] = ${normPackAqExpr};
   }
   ${splitHalves ? `
-  for (var c : u32 = 0u; c < ${csHalf}u; c = c + 1u) {
+  for (var c : u32 = lid.y; c < ${csHalf}u; c = c + 4u) {
     let cg = ${csHalf}u + c;
     let inv_qs = mom_stats[cg * 2u].w;
     let st = mom_stats[cg * 2u + 1u];
     let rm = mom_ext[mom_base + cg];
     let yv = unpack4x8unorm(y8_1[y_base + c * ${X4_VALID}u]) * rm.w + vec4<f32>(rm.z);
-    let a = vec4<f32>(
-      act(yv.x * st.x + st.y),
-      act(yv.y * st.x + st.y),
-      act(yv.z * st.x + st.y),
-      act(yv.w * st.x + st.y)
-    );
-    act8_1[a_base + c * ${X4_PAD}u] = ${normPackExpr};
+    let aq = act4(yv * st.x + vec4<f32>(st.y)) * inv_qs;
+    sh_bg1[c * ${X4_VALID}u + x4] = ${normPackAqExpr};
   }` : ''}
+  workgroupBarrier();
+
+  let base_idx = wid.y * 16u + lid.y;
+  let x_pad = x4 + ${X4_HALO}u;
+  for (var r : u32 = 0u; r < 4u; r = r + 1u) {
+    let idx = base_idx + r * 4u;
+    if (idx < np.n_halo) {
+      let dst_row = norm_aux[np.halo_off + idx];
+      let a_base = dst_row * ${rowStrideAct}u + x_pad;
+      for (var c : u32 = 0u; c < ${csHalf}u; c = c + 1u) {
+        act8_0[a_base + c * ${X4_PAD}u] = sh_bg0[c * ${X4_VALID}u + x4];
+      }
+      ${splitHalves ? `
+      for (var c : u32 = 0u; c < ${csHalf}u; c = c + 1u) {
+        act8_1[a_base + c * ${X4_PAD}u] = sh_bg1[c * ${X4_VALID}u + x4];
+      }` : ''}
+    }
+  }
 }`;
 
   // --- 4. CONV_INT8 UNIFIED DILATION SHADER (@workgroup_size(64, 4, 1)) ---
@@ -3594,7 +3917,7 @@ ${epC.decls}${helpersAndEntries}`;
 
   // --- 5. CLASSIFY_V4 SHADER ---
   const clsWgsl = () => `${f16Enable}
-${getActivationWgsl(activation)}
+${getActivationWgsl(activation, true)}
 struct ClsParams {
   w_vec4_off : u32,
   bias_off : u32,
@@ -3644,13 +3967,7 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
     let q_word = y8_0[y_base + c * ${X4_VALID}u];
     `}
     let yv = unpack4x8unorm(q_word) * rm.w + vec4<f32>(rm.z);
-    let fv = vec4<f32>(
-      act(yv.x * st.x + st.y),
-      act(yv.y * st.x + st.y),
-      act(yv.z * st.x + st.y),
-      act(yv.w * st.x + st.y)
-    );
-    feat[c] = ${V4}(fv);
+    feat[c] = ${V4}(act4(yv * st.x + vec4<f32>(st.y)));
   }
 
   let w_cls = cp.w_vec4_off;
@@ -3716,7 +4033,6 @@ function buildShadersLowMem128(cfg) {
 
   const qConst = getQuantConstants(activation);
   const isSqLaw = activation === 'gelu_tanh';
-  const normPackExpr = getNormPackExpr(qConst, isSqLaw);
   const f16Enable = hasF16 ? 'enable f16;\n' : '';
   const useSg = hasF16 && subgroupMode !== 'none';
   const sgEnable = useSg ? 'enable subgroups;\n' : '';
@@ -4538,6 +4854,7 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
 }`;
 
   // --- 4. NORM_QUANT8 + HALO FILL SHADER (7 storage + 1 uniform) ---
+  const normPackAqExpr = getNormPackExpr(qConst, isSqLaw, 'aq');
   const emitNormQuarter = (q, isHalo) => {
     const cgBase = q * csQ;
     return `
@@ -4550,17 +4867,12 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
       ? `stage[s_bg_base + c * ${X4_VALID}u]`
       : `select(stage[s_base + c * ${X4_VALID}u], act8_${q}[a_base + cl * ${X4_PAD}u], use_act)`};
     let yv = unpack4x8unorm(q_word) * rm.w + vec4<f32>(rm.z);
-    let a = vec4<f32>(
-      act(yv.x * st.x + st.y),
-      act(yv.y * st.x + st.y),
-      act(yv.z * st.x + st.y),
-      act(yv.w * st.x + st.y)
-    );
-    act8_${q}[a_base + cl * ${X4_PAD}u] = ${normPackExpr};
+    let aq = act4(yv * st.x + vec4<f32>(st.y)) * inv_qs;
+    act8_${q}[a_base + cl * ${X4_PAD}u] = ${normPackAqExpr};
   }`;
   };
 
-  const normWgsl = () => `${getActivationWgsl(activation)}
+  const normWgsl = () => `${getActivationWgsl(activation, true)}
 struct NormParams {
   is_full : u32,
   bg_row : u32,
@@ -4872,19 +5184,13 @@ ${epC.decls}${helpersAndEntries}`;
       let rm = mom[mom_base + c];
       let q_word = select(stage[s_base + c * ${X4_VALID}u], act8_${q}[a_base + cl * ${X4_PAD}u], use_act);
       let yv = unpack4x8unorm(q_word) * rm.w + vec4<f32>(rm.z);
-      let fv = vec4<f32>(
-        act(yv.x * st.x + st.y),
-        act(yv.y * st.x + st.y),
-        act(yv.z * st.x + st.y),
-        act(yv.w * st.x + st.y)
-      );
-      feat[c] = ${V4}(fv);
+      feat[c] = ${V4}(act4(yv * st.x + vec4<f32>(st.y)));
     }
   }`;
   };
 
   const clsWgsl = () => `${f16Enable}
-${getActivationWgsl(activation)}
+${getActivationWgsl(activation, true)}
 struct ClsParams {
   w_vec4_off : u32,
   bias_off : u32,
@@ -5007,7 +5313,8 @@ async function setupNetLowMem128(device, d, packed, hasF16, subgroupMode, modelE
   const wEffBytes = hasF16 ? Math.ceil(shaders.totalWEffVec4s / 2) * 16 : shaders.totalWEffVec4s * 16;
   const canGpuProb = Boolean(probCfg && actQBytes >= outBufBytes);
 
-  const wsKey = `128|${d.cs}|${hasF16 ? 1 : 0}|${outBufBytes}|${canGpuProb ? 1 : 0}`;
+  const readbackBytes = !probCfg && d.nclass === 2 && d.cs === 8 ? (nvox >>> 3) : outBufBytes;
+  const wsKey = `128|${d.cs}|${hasF16 ? 1 : 0}|${outBufBytes}|${readbackBytes}|${canGpuProb ? 1 : 0}`;
   const ws = acquireV4Workspace(device, wsKey, () => {
     const buffers = [];
     const wsAlloc = createBufAllocator(device, buffers);
@@ -5021,7 +5328,7 @@ async function setupNetLowMem128(device, d, packed, hasF16, subgroupMode, modelE
       stageBuf: mkWs(stageBytes, S),
       momBuf: mkWs(momBytes, S),
       labels8Buf: mkWs(outBufBytes, S | CD | CS),
-      readbackBuf: mkWs(outBufBytes, GPUBufferUsage.MAP_READ | CD),
+      readbackBuf: mkWs(readbackBytes, GPUBufferUsage.MAP_READ | CD),
       probPackTmpBuf: canGpuProb ? mkWs(outBufBytes, S | CD | CS) : null,
     };
     return { buffers, named, bytes: wsAlloc.getBytes() };
@@ -5135,6 +5442,7 @@ async function setupNetLowMem128(device, d, packed, hasF16, subgroupMode, modelE
     device,
     hasF16,
     nvox,
+    nclass: d.nclass,
     outBufBytes,
     inpBuf,
     act8_0,
@@ -5924,7 +6232,8 @@ async function setupNetInner(device, safetensorBytes, callbackUI, modelEntry = {
   const momStatsBytes = (d.cs * 2 + 4) * 16;
   const wEffBytes = hasF16 ? Math.ceil(shaders.totalWEffVec4s / 2) * 16 : shaders.totalWEffVec4s * 16;
 
-  const wsKey = `std|${d.cs}|${splitHalves ? 1 : 0}|${hasF16 ? 1 : 0}|${outBufBytes}`;
+  const readbackBytes = !probCfg && d.nclass === 2 && d.cs === 8 ? (nvox >>> 3) : outBufBytes;
+  const wsKey = `std|${d.cs}|${splitHalves ? 1 : 0}|${hasF16 ? 1 : 0}|${outBufBytes}|${readbackBytes}`;
   const ws = acquireV4Workspace(device, wsKey, () => {
     const buffers = [];
     const wsAlloc = createBufAllocator(device, buffers);
@@ -5939,7 +6248,7 @@ async function setupNetInner(device, safetensorBytes, callbackUI, modelEntry = {
       momExtBuf: mkWs(momExtBytes, S),
       momStatsBuf: mkWs(momStatsBytes, S),
       labels8Buf: mkWs(outBufBytes, S | CD | CS),
-      readbackBuf: mkWs(outBufBytes, GPUBufferUsage.MAP_READ | CD),
+      readbackBuf: mkWs(readbackBytes, GPUBufferUsage.MAP_READ | CD),
     };
     return { buffers, named, bytes: wsAlloc.getBytes() };
   });
@@ -6043,6 +6352,7 @@ async function setupNetInner(device, safetensorBytes, callbackUI, modelEntry = {
     device,
     hasF16,
     nvox,
+    nclass: d.nclass,
     outBufBytes,
     inpBuf,
     act8_0,
@@ -6330,7 +6640,7 @@ async function setupNetInner(device, safetensorBytes, callbackUI, modelEntry = {
             }
             if (nHalo > 0) {
               pass.setPipeline(pNormHalo.pipe);
-              pass.dispatchWorkgroups(1, Math.ceil(nHalo / 4), 1);
+              pass.dispatchWorkgroups(1, Math.ceil(nHalo / 16), 1);
             }
             pass.end();
             passCategories.push('normHalo');
@@ -6607,7 +6917,7 @@ async function setupNetInner(device, safetensorBytes, callbackUI, modelEntry = {
           }
           if (nHalo > 0) {
             pass.setPipeline(pNormHalo.pipe);
-            pass.dispatchWorkgroups(1, Math.ceil(nHalo / 4), 1);
+            pass.dispatchWorkgroups(1, Math.ceil(nHalo / 16), 1);
           }
           pass.end();
           passCategories.push('normHalo');
@@ -6685,16 +6995,20 @@ export async function warmupV4CorePipelines(device) {
   if (shouldAbort()) return;
   await getIoPipe(device, 'transpose_u8_v4', buildTransposeU8Wgsl, 'main', ['read-only-storage', 'storage']);
   if (shouldAbort()) return;
+  await getIoPipe(device, 'transpose_bitpack_u8_v4', buildTransposeBitpackU8Wgsl, 'main', ['read-only-storage', 'storage']);
+  if (shouldAbort()) return;
 
-  // Incrementally warm all 3 GroupNorm+GELU backbones used across all 7 UI models:
-  //   - 24ch DEEP13 (models 4, 5, 14, 21, 23)
-  //   - 15ch MindGrab skull stripping (model 2)
-  //   - 16ch DEEP13 fast subcortical+tissue (model 3; shares init/norm/flush with 15ch)
+  // Incrementally warm all 4 GroupNorm+GELU backbones used across UI models:
+  //   - 24ch DEEP13 (mindmap, mindsnap, PVE tissues)
+  //   - 15ch MindGrab skull stripping
+  //   - 16ch DEEP13 fast subcortical+tissue (mindmap-fast; shares init/norm/flush with 15ch)
+  //   - 8ch DEEP13 fast skull stripping (mindgrab-fast)
   // Yields/aborts immediately if the user selects a model so setupNet never contends.
   const warmSpecs = [
     { chan: 24, cs: 24, nclass: 0, dilations: DEEP13, activation: 'gelu_tanh', norm: 'gn' },
     { chan: 15, cs: 16, nclass: 0, dilations: [16, 8, 4, 2, 1], activation: 'gelu_tanh', norm: 'gn' },
     { chan: 16, cs: 16, nclass: 0, dilations: DEEP13, activation: 'gelu_tanh', norm: 'gn' },
+    { chan: 8, cs: 8, nclass: 0, dilations: DEEP13, activation: 'gelu_tanh', norm: 'gn' },
   ];
   for (const d of warmSpecs) {
     if (shouldAbort()) return;
@@ -6759,6 +7073,14 @@ const load = async (device, weightPath) => {
 export function __buildShadersForTest(cfg, lowMem128 = false) {
   return lowMem128 ? buildShadersLowMem128(cfg) : buildShaders(cfg);
 }
+
+export const __v4InternalsForTest = {
+  buildTransposeBitpackU8Wgsl,
+  buildBitpackLinearU8Wgsl,
+  unpackBitpackedMaskU32,
+  unpackBitpackedMaskF32,
+  computeConeSchedule,
+};
 
 export const supportsGpuNativeIO = true;
 export default { load, setupNet, warmupV4CorePipelines, supportsF32Fallback, supportsGpuNativeIO };

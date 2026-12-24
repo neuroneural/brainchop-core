@@ -3185,6 +3185,7 @@ test('WebGPU V4 vectorized act4, cooperative normWgsl + 16-row norm_halo_fill, n
 
             if (!lowMem128) {
               const [mainFn, haloFn] = normSrc.split('fn norm_halo_fill')
+              assert.equal(shaders.haloRowsPerWg, 16)
               assert.ok(mainFn.includes('@compute @workgroup_size(256, 1, 1)'), 'std normWgsl main must use 1D @workgroup_size(256, 1, 1)')
               assert.ok(mainFn.includes(`var<workgroup> sh_st : array<vec4<f32>, ${cs}>;`))
               assert.ok(mainFn.includes(`var<workgroup> sh_rm : array<vec2<f32>, ${8 * cs}>;`))
@@ -3242,6 +3243,29 @@ test('WebGPU V4 vectorized act4, cooperative normWgsl + 16-row norm_halo_fill, n
         }
       }
     }
+  }
+
+  // Verify cs > 32 (e.g. cs=64, cs=72) std normWgsl falls back to zero-shared-memory 4-row main & norm_halo_fill (never exceeding 16 KiB)
+  for (const cs of [48, 64, 72]) {
+    const shWide = __buildShadersForTest({
+      cs,
+      chan: cs,
+      nclass: 18,
+      clsK4: 5,
+      dilations: allDilations,
+      activation: 'gelu_tanh',
+      norm: 'gn',
+      hasF16: true,
+      subgroupMode: 'sg32',
+      splitHalves: true,
+      numConvs: allDilations.length,
+      probCfg: null,
+      chunkableStd: false,
+    }, false)
+    assert.equal(shWide.haloRowsPerWg, 4, `cs=${cs} must fall back to 4 halo rows per workgroup`)
+    const normWide = shWide.normWgsl()
+    assert.equal(normWide.includes('var<workgroup>'), false, `cs=${cs} std normWgsl must allocate 0 bytes of workgroup storage`)
+    assert.ok(normWide.includes('fn act4(x : vec4<f32>) -> vec4<f32>'))
   }
 })
 
@@ -3310,6 +3334,20 @@ test('Bit-packed binary mask unpackers (U8 ZYX->XYZ transpose & F32 linear) and 
       // Native conformed buffer layout is [X, Y, Z] in row-major (`(x * 256 + y) * 256 + z`) after ZYX <-> XYZ transpose
       const nativeIdx = (x * 256 + y) * 256 + z
       assert.equal(unpacked256[nativeIdx], 1, `missing transposed voxel at (${x},${y},${z})`)
+    }
+
+    // Verify non-multiple-of-4 and non-multiple-of-32 nvox tail handling (no RangeError and no dropped tail bits)
+    const tailWords = new Uint32Array([0xa55a3cc3, 0x89abcdef, 0x01234567])
+    for (const nvoxTail of [0, 1, 3, 4, 5, 17, 31, 32, 33, 36, 63, 64, 65, 95]) {
+      const u8Tail = unpackBitpackedMaskU32(tailWords, nvoxTail)
+      const f32Tail = unpackBitpackedMaskF32(tailWords, nvoxTail)
+      assert.equal(u8Tail.length, nvoxTail)
+      assert.equal(f32Tail.length, nvoxTail)
+      for (let idx = 0; idx < nvoxTail; idx++) {
+        const expected = (tailWords[idx >>> 5] >>> (idx & 31)) & 1
+        assert.equal(u8Tail[idx], expected, `u8 tail mismatch at nvox=${nvoxTail} idx=${idx}`)
+        assert.equal(f32Tail[idx], expected, `f32 tail mismatch at nvox=${nvoxTail} idx=${idx}`)
+      }
     }
   }
 
@@ -3632,6 +3670,16 @@ test('WebGPU V4 binary nclass=2 workspace sizing shrinks mindgrab-fast readbackB
     })
     assert.equal(dev8.stats().ubo1024Writes, 2, 'changed normClamp must refresh prep_in_u8 LUT')
 
+    // Run 3b with changed normOffset & normRange -> invalidates LUT cache on each distinct parameter
+    await execMgFast(volU8, {
+      gpuNativeInput: true, gpuNativeOutput: true, normOffset: 12, normRange: 200, normClamp: false,
+    })
+    assert.equal(dev8.stats().ubo1024Writes, 3, 'changed normOffset must refresh prep_in_u8 LUT')
+    await execMgFast(volU8, {
+      gpuNativeInput: true, gpuNativeOutput: true, normOffset: 12, normRange: 210, normClamp: false,
+    })
+    assert.equal(dev8.stats().ubo1024Writes, 4, 'changed normRange must refresh prep_in_u8 LUT')
+
     // Run 4 with non-native output (Float32) -> dispatches bitpack_linear_u8_v4 into 2 MiB readbackBuf
     dev8.resetLog()
     const outLin = await execMgFast(volF32, { gpuNativeInput: false, gpuNativeOutput: false })
@@ -3639,38 +3687,117 @@ test('WebGPU V4 binary nclass=2 workspace sizing shrinks mindgrab-fast readbackB
     assert.ok(dev8.stats().dispatches.some((d) => d.label === 'bitpack_linear_u8_v4'))
     assert.equal(dev8.stats().copies.at(-1).copyBytes, 2 * 1024 * 1024)
 
-    execMgFast.dispose({ keepSharedWorkspace: false })
+    // Interleave cs=8, nclass=3 (model6chan3cls -> 16 MiB readbackBuf) on the same GPUDevice via wsKey swap
+    const buildSyntheticSafetensors = (chan, nhidden, nclass) => {
+      const tensors = []
+      let offset = 0
+      const header = {}
+      const add = (name, shape) => {
+        const len = shape.reduce((a, b) => a * b, 1)
+        const bytes = len * 4
+        header[name] = { dtype: 'F32', shape, data_offsets: [offset, offset + bytes] }
+        const data = new Float32Array(len)
+        data.fill(0.01)
+        tensors.push(new Uint8Array(data.buffer))
+        offset += bytes
+      }
+      for (let l = 0; l < nhidden; l++) {
+        add(`m.model.${l * 3}.weight`, [chan, l === 0 ? 1 : chan, 3, 3, 3])
+        add(`m.model.${l * 3 + 1}.weight`, [chan])
+        add(`m.model.${l * 3 + 1}.bias`, [chan])
+      }
+      add(`m.model.${nhidden * 3}.weight`, [nclass, chan, 1, 1, 1])
+      add(`m.model.${nhidden * 3}.bias`, [nclass])
+      let hdrBytes = new TextEncoder().encode(JSON.stringify(header))
+      const pad = (8 - (hdrBytes.length % 8)) % 8
+      if (pad > 0) {
+        const padded = new Uint8Array(hdrBytes.length + pad)
+        padded.set(hdrBytes)
+        padded.fill(0x20, hdrBytes.length)
+        hdrBytes = padded
+      }
+      const out = new Uint8Array(8 + hdrBytes.length + offset)
+      new DataView(out.buffer).setBigUint64(0, BigInt(hdrBytes.length), true)
+      out.set(hdrBytes, 8)
+      let pos = 8 + hdrBytes.length
+      for (const t of tensors) { out.set(t, pos); pos += t.length }
+      return out
+    }
+    const m6c3Bytes = buildSyntheticSafetensors(6, 13, 3)
+
+    execMgFast.dispose({ keepSharedWorkspace: true })
+    dev8.resetLog()
+    const execM6c3 = await setupNet(dev8, m6c3Bytes, undefined, {
+      model: 'model6chan3cls', quantize8Bit: true,
+    })
+    await execM6c3(volU8, {
+      gpuNativeInput: true, gpuNativeOutput: true, normOffset: 10, normRange: 200, normClamp: true,
+    })
+    assert.ok(dev8.stats().dispatches.some((d) => d.label === 'transpose_u8_v4'), 'cs=8 nclass=3 must route to transpose_u8_v4')
+    assert.equal(dev8.stats().copies.at(-1).dstSize, 16 * 1024 * 1024, 'cs=8 nclass=3 must swap to 16 MiB readbackBuf')
+    assert.equal(dev8.stats().copies.at(-1).copyBytes, 16 * 1024 * 1024)
+    execM6c3.dispose({ keepSharedWorkspace: false })
     releaseV4Workspace(dev8)
-    assert.equal(dev8.stats().liveBytes, 0, 'all mindgrab-fast GPU buffers must release to 0')
+    assert.equal(dev8.stats().liveBytes, 0, 'all cs=8 GPU buffers must release to 0')
 
-    // 2. mindgrab (cs=16, nclass=2) -> uses 2 MiB bitpacked readback transfer while keeping 16 MiB readbackBuf so mindmap-fast reuses the pooled cs=16 workspace
-    const dev16 = makeMockDevice(false)
-    const execMg = await setupNet(dev16, mgBytes, undefined, {
-      model: 'mindgrab', modelBinModel: 'mindgrab', quantize8Bit: true,
+    // 1b. LowMem128 (128 MiB limit): mindgrab-fast shrinks readbackBuf to 2 MiB (<= 271.9 MiB peak) and swaps cleanly with cs=8 nclass=3
+    const dev8Low = makeMockDevice(true)
+    const execMgFastLow = await setupNet(dev8Low, mgFastBytes, undefined, {
+      model: 'mindgrab-fast', modelBinModel: 'mindgrab-fast', quantize8Bit: true, forceLowMem128: true,
     })
-    await execMg(volU8, {
-      gpuNativeInput: true, gpuNativeOutput: true, normOffset: 5, normRange: 180, normClamp: true,
+    await execMgFastLow(volU8, {
+      gpuNativeInput: true, gpuNativeOutput: true, normOffset: 10, normRange: 200, normClamp: true,
     })
-    assert.ok(dev16.stats().dispatches.some((d) => d.label === 'transpose_bitpack_u8_v4'), 'mindgrab must also use bitpacked 2 MiB readback')
-    assert.equal(dev16.stats().copies.at(-1).copyBytes, 2 * 1024 * 1024, 'mindgrab must copy only 2 MiB over IPC')
-    assert.equal(dev16.stats().copies.at(-1).dstSize, 16 * 1024 * 1024, 'mindgrab keeps 16 MiB readbackBuf for cs=16 workspace pooling')
-    execMg.dispose({ keepSharedWorkspace: true })
-    const wsBytesAfterMg = dev16.stats().liveBytes
-    assert.ok(wsBytesAfterMg > 600 * 1024 * 1024)
-
-    // Warm switch to mindmap-fast (cs=16, nclass=18) must reuse the exact same pooled workspace without allocating a second 680 MiB workspace
-    const peakBeforeMmFast = dev16.stats().peakBytes
-    const execMmFast = await setupNet(dev16, mmFastBytes, undefined, {
-      model: 'mindmap-fast', modelBinModel: 'mindmap-fast', quantize8Bit: true,
-    })
-    // Only tiny per-model weight/UBO buffers (< 2 MiB) should be added on top of the pooled cs=16 workspace
+    assert.equal(dev8Low.stats().copies.at(-1).dstSize, 2 * 1024 * 1024, 'LowMem128 mindgrab-fast readbackBuf must be 2 MiB')
+    assert.equal(dev8Low.stats().copies.at(-1).copyBytes, 2 * 1024 * 1024)
     assert.ok(
-      dev16.stats().peakBytes - peakBeforeMmFast < 2 * 1024 * 1024,
-      `mindgrab -> mindmap-fast must reuse pooled cs=16 workspace (delta=${dev16.stats().peakBytes - peakBeforeMmFast})`,
+      dev8Low.stats().peakBytes <= Math.round(271.9 * 1024 * 1024),
+      `expected LowMem128 mindgrab-fast peak GPU memory <= 271.90 MiB, got ${(dev8Low.stats().peakBytes / 1048576).toFixed(2)} MiB`,
     )
-    execMmFast.dispose({ keepSharedWorkspace: false })
-    releaseV4Workspace(dev16)
-    assert.equal(dev16.stats().liveBytes, 0)
+    execMgFastLow.dispose({ keepSharedWorkspace: true })
+    dev8Low.resetLog()
+    const execM6c3Low = await setupNet(dev8Low, m6c3Bytes, undefined, {
+      model: 'model6chan3cls', quantize8Bit: true, forceLowMem128: true,
+    })
+    await execM6c3Low(volU8, {
+      gpuNativeInput: true, gpuNativeOutput: true, normOffset: 10, normRange: 200, normClamp: true,
+    })
+    assert.equal(dev8Low.stats().copies.at(-1).dstSize, 16 * 1024 * 1024, 'LowMem128 cs=8 nclass=3 must swap to 16 MiB readbackBuf')
+    execM6c3Low.dispose({ keepSharedWorkspace: false })
+    releaseV4Workspace(dev8Low)
+    assert.equal(dev8Low.stats().liveBytes, 0)
+
+    // 2. mindgrab (cs=16, nclass=2) -> uses 2 MiB bitpacked readback transfer while keeping 16 MiB readbackBuf so mindmap-fast reuses the pooled cs=16 workspace (both std and LowMem128)
+    for (const lowMem of [false, true]) {
+      const dev16 = makeMockDevice(lowMem)
+      const extraOpts = lowMem ? { forceLowMem128: true } : {}
+      const execMg = await setupNet(dev16, mgBytes, undefined, {
+        model: 'mindgrab', modelBinModel: 'mindgrab', quantize8Bit: true, ...extraOpts,
+      })
+      await execMg(volU8, {
+        gpuNativeInput: true, gpuNativeOutput: true, normOffset: 5, normRange: 180, normClamp: true,
+      })
+      assert.ok(dev16.stats().dispatches.some((d) => d.label === 'transpose_bitpack_u8_v4'), 'mindgrab must also use bitpacked 2 MiB readback')
+      assert.equal(dev16.stats().copies.at(-1).copyBytes, 2 * 1024 * 1024, 'mindgrab must copy only 2 MiB over IPC')
+      assert.equal(dev16.stats().copies.at(-1).dstSize, 16 * 1024 * 1024, 'mindgrab keeps 16 MiB readbackBuf for cs=16 workspace pooling')
+      execMg.dispose({ keepSharedWorkspace: true })
+      const wsBytesAfterMg = dev16.stats().liveBytes
+      assert.ok(wsBytesAfterMg > (lowMem ? 450 : 600) * 1024 * 1024)
+
+      // Warm switch to mindmap-fast (cs=16, nclass=18) must reuse the exact same pooled workspace without allocating a second workspace
+      const peakBeforeMmFast = dev16.stats().peakBytes
+      const execMmFast = await setupNet(dev16, mmFastBytes, undefined, {
+        model: 'mindmap-fast', modelBinModel: 'mindmap-fast', quantize8Bit: true, ...extraOpts,
+      })
+      // Only tiny per-model weight/UBO buffers (< 2 MiB) should be added on top of the pooled cs=16 workspace
+      assert.ok(
+        dev16.stats().peakBytes - peakBeforeMmFast < 2 * 1024 * 1024,
+        `mindgrab -> mindmap-fast (${lowMem ? 'LowMem128' : 'std'}) must reuse pooled cs=16 workspace (delta=${dev16.stats().peakBytes - peakBeforeMmFast})`,
+      )
+      execMmFast.dispose({ keepSharedWorkspace: false })
+      releaseV4Workspace(dev16)
+      assert.equal(dev16.stats().liveBytes, 0)
+    }
   } finally {
     globalThis.GPUShaderStage = prevStage
     globalThis.GPUBufferUsage = prevUsage

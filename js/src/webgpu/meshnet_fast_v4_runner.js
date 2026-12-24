@@ -571,20 +571,28 @@ const BIT4_TO_U32 = (() => {
 
 function unpackBitpackedMaskU32(srcBits, nvox) {
   const out = new Uint8Array(nvox);
-  const outU32 = new Uint32Array(out.buffer);
   const nWords = nvox >>> 5;
-  for (let i = 0; i < nWords; i++) {
-    const w = srcBits[i];
-    if (w === 0) continue;
-    const d = i << 3;
-    outU32[d]     = BIT4_TO_U32[w & 15];
-    outU32[d + 1] = BIT4_TO_U32[(w >>> 4) & 15];
-    outU32[d + 2] = BIT4_TO_U32[(w >>> 8) & 15];
-    outU32[d + 3] = BIT4_TO_U32[(w >>> 12) & 15];
-    outU32[d + 4] = BIT4_TO_U32[(w >>> 16) & 15];
-    outU32[d + 5] = BIT4_TO_U32[(w >>> 20) & 15];
-    outU32[d + 6] = BIT4_TO_U32[(w >>> 24) & 15];
-    outU32[d + 7] = BIT4_TO_U32[w >>> 28];
+  if (nWords > 0) {
+    const outU32 = new Uint32Array(out.buffer, 0, nWords << 3);
+    for (let i = 0; i < nWords; i++) {
+      const w = srcBits[i];
+      if (w === 0) continue;
+      const d = i << 3;
+      outU32[d]     = BIT4_TO_U32[w & 15];
+      outU32[d + 1] = BIT4_TO_U32[(w >>> 4) & 15];
+      outU32[d + 2] = BIT4_TO_U32[(w >>> 8) & 15];
+      outU32[d + 3] = BIT4_TO_U32[(w >>> 12) & 15];
+      outU32[d + 4] = BIT4_TO_U32[(w >>> 16) & 15];
+      outU32[d + 5] = BIT4_TO_U32[(w >>> 20) & 15];
+      outU32[d + 6] = BIT4_TO_U32[(w >>> 24) & 15];
+      outU32[d + 7] = BIT4_TO_U32[w >>> 28];
+    }
+  }
+  const rem = nvox & 31;
+  if (rem > 0) {
+    const w = srcBits[nWords] >>> 0;
+    const base = nWords << 5;
+    for (let b = 0; b < rem; b++) out[base + b] = (w >>> b) & 1;
   }
   return out;
 }
@@ -623,6 +631,14 @@ function unpackBitpackedMaskF32(srcBits, nvox) {
       const lsb = w & -w;
       out[base + (31 - Math.clz32(lsb))] = 1.0;
       w ^= lsb;
+    }
+  }
+  const rem = nvox & 31;
+  if (rem > 0) {
+    const w = srcBits[nWords] >>> 0;
+    const base = nWords << 5;
+    for (let b = 0; b < rem; b++) {
+      if ((w >>> b) & 1) out[base + b] = 1.0;
     }
   }
   return out;
@@ -3490,6 +3506,8 @@ fn prep_weff(@builtin(local_invocation_index) lid : u32) {
 }`;
 
   // --- 3. NORM_QUANT8 + HALO FILL SHADER ---
+  const useStagedNorm = cs <= 32;
+  const haloRowsPerWg = useStagedNorm ? 16 : 4;
   const normPackAqExpr = getNormPackExpr(qConst, isSqLaw, 'aq');
   const normWgsl = () => `${getActivationWgsl(activation, true)}
 struct NormParams {
@@ -3508,7 +3526,7 @@ struct NormParams {
 @group(0) @binding(7) var<storage, read> norm_aux : array<u32>;
 @group(0) @binding(8) var<uniform> np : NormParams;
 
-${cs <= 32 ? `var<workgroup> sh_st : array<vec4<f32>, ${cs}>;
+${useStagedNorm ? `var<workgroup> sh_st : array<vec4<f32>, ${cs}>;
 var<workgroup> sh_rm : array<vec2<f32>, ${8 * cs}>;
 
 @compute @workgroup_size(256, 1, 1)
@@ -3602,7 +3620,7 @@ fn main(@builtin(local_invocation_id) lid : vec3<u32>,
   }` : ''}
 }`}
 
-var<workgroup> sh_bg0 : array<u32, ${csHalf * X4_VALID}>;
+${useStagedNorm ? `var<workgroup> sh_bg0 : array<u32, ${csHalf * X4_VALID}>;
 ${splitHalves ? `var<workgroup> sh_bg1 : array<u32, ${csHalf * X4_VALID}>;\n` : ''}
 @compute @workgroup_size(64, 4, 1)
 fn norm_halo_fill(@builtin(local_invocation_id) lid : vec3<u32>,
@@ -3647,7 +3665,38 @@ fn norm_halo_fill(@builtin(local_invocation_id) lid : vec3<u32>,
       }` : ''}
     }
   }
-}`;
+}` : `@compute @workgroup_size(64, 4, 1)
+fn norm_halo_fill(@builtin(local_invocation_id) lid : vec3<u32>,
+                  @builtin(workgroup_id) wid : vec3<u32>) {
+  let idx = wid.y * 4u + lid.y;
+  if (idx >= np.n_halo) { return; }
+  let x4 = lid.x;
+  let sg = x4 >> 5u;
+  let x_pad = x4 + ${X4_HALO}u;
+  let y_base = np.bg_row * ${rowStrideY}u + x4;
+  let mom_base = sg * ${cs}u;
+  let dst_row = norm_aux[np.halo_off + idx];
+  let a_base = dst_row * ${rowStrideAct}u + x_pad;
+
+  for (var c : u32 = 0u; c < ${csHalf}u; c = c + 1u) {
+    let inv_qs = mom_stats[c * 2u].w;
+    let st = mom_stats[c * 2u + 1u];
+    let rm = mom_ext[mom_base + c];
+    let yv = unpack4x8unorm(y8_0[y_base + c * ${X4_VALID}u]) * rm.w + vec4<f32>(rm.z);
+    let aq = act4(yv * st.x + vec4<f32>(st.y)) * inv_qs;
+    act8_0[a_base + c * ${X4_PAD}u] = ${normPackAqExpr};
+  }
+  ${splitHalves ? `
+  for (var c : u32 = 0u; c < ${csHalf}u; c = c + 1u) {
+    let cg = ${csHalf}u + c;
+    let inv_qs = mom_stats[cg * 2u].w;
+    let st = mom_stats[cg * 2u + 1u];
+    let rm = mom_ext[mom_base + cg];
+    let yv = unpack4x8unorm(y8_1[y_base + c * ${X4_VALID}u]) * rm.w + vec4<f32>(rm.z);
+    let aq = act4(yv * st.x + vec4<f32>(st.y)) * inv_qs;
+    act8_1[a_base + c * ${X4_PAD}u] = ${normPackAqExpr};
+  }` : ''}
+}`}`;
 
   // --- 4. CONV_INT8 UNIFIED DILATION SHADER (@workgroup_size(64, 4, 1)) ---
   // Single shader module for all hidden dilations (encoded in cp.d_pack), with
@@ -3994,6 +4043,7 @@ ${buildClassifierLoopsWgsl({
     totalWEffVec4s,
     useUniformWeff,
     csHalf,
+    haloRowsPerWg,
     chunkableStd,
     halfPass0: !hasF16 && splitHalves,
     halfPassConv: !hasF16 && splitHalves,
@@ -6640,7 +6690,7 @@ async function setupNetInner(device, safetensorBytes, callbackUI, modelEntry = {
             }
             if (nHalo > 0) {
               pass.setPipeline(pNormHalo.pipe);
-              pass.dispatchWorkgroups(1, Math.ceil(nHalo / 16), 1);
+              pass.dispatchWorkgroups(1, Math.ceil(nHalo / shaders.haloRowsPerWg), 1);
             }
             pass.end();
             passCategories.push('normHalo');
@@ -6917,7 +6967,7 @@ async function setupNetInner(device, safetensorBytes, callbackUI, modelEntry = {
           }
           if (nHalo > 0) {
             pass.setPipeline(pNormHalo.pipe);
-            pass.dispatchWorkgroups(1, Math.ceil(nHalo / 16), 1);
+            pass.dispatchWorkgroups(1, Math.ceil(nHalo / shaders.haloRowsPerWg), 1);
           }
           pass.end();
           passCategories.push('normHalo');

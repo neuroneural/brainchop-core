@@ -167,7 +167,7 @@ from `model24chan104cls_v3_repbn`) are taken from
 branch), `model16chan18cls` (`mindmap-fast`) ships the locked MindMap-16
 v4.1 (`A35C35D30`) checkpoint (replacing v3.5), and `mindgrab_fast`
 (`mindgrab-fast`) ships the locked 8-channel DEEP13 MindGrab-Fast (`MindGrab-8`
-v1) checkpoint. Files derived from them here
+v1.1, `v3_b4_locked`) checkpoint (replacing v1.0). Files derived from them here
 (the Metal headers, the CUDA and HIP modules) carry the same licence.
 
 MIT License

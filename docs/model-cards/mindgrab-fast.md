@@ -136,11 +136,11 @@ All timings run on full `256³` volumes without cropping:
 | **Apple M2 Max CPU-Only (turbo / exact E2E)** | `7.17 s` / `9.57 s` | **`1.81 s` / `4.41 s`** | **`3.97×` / `2.17×`** | Zero GPU required |
 | **Intel i5-8265U Linux Laptop CPU (2018 ultrabook)** | `29.3 s` / `36.4 s` | **`9.50 s` / `9.35 s`** | **`3.08×` / `3.89×`** | Zero GPU required |
 
-*(Native CLI parity vs FP32 CPU reference on `t1_crop.nii.gz`: `34–38 / 16.77M` voxels on CUDA/HIP, `67` voxels on Metal exact, `0.99989` Dice on 8-bit turbo.)*
+*(Native CLI parity vs FP32 CPU reference on `t1_crop.nii.gz`: `34–38 / 16.77M` voxels on CUDA/HIP, `41` voxels on Metal exact, `0.99986` Dice / `99.972%` foreground agreement on 8-bit turbo.)*
 
 ### 4.1 Matched Head-to-Head vs HD-BET v2 (`fsm_t1` `N = 5`, RTX 2080 Ti)
 
-Same-node paired benchmark (`torch==2.16.0+cu132`, `hd-bet==2.0.1`, `nnunetv2==2.9.0`, `NVIDIA GeForce RTX 2080 Ti`, `fsm_t1` IDs `0–4`, locked `mindgrab-fast` SHA-256 `97fa088f...`; `mg_compiled` uses `torch.compile` FP16 single full-volume pass, while HD-BET v2 runs `20` sliding-window tiles with `8×` mirroring TTA = `160` forwards in default mode or `20` forwards with `--disable_tta`):
+Same-node paired benchmark (`torch==2.16.0+cu132`, `hd-bet==2.0.1`, `nnunetv2==2.9.0`, `NVIDIA GeForce RTX 2080 Ti`, `fsm_t1` IDs `0–4`, identical `21,178`-param `8ch DEEP13` graph timed on `v1.0` `97fa088f...`; `mg_compiled` uses `torch.compile` FP16 single full-volume pass, while HD-BET v2 runs `20` sliding-window tiles with `8×` mirroring TTA = `160` forwards in default mode or `20` forwards with `--disable_tta`):
 
 | Implementation | Forward Calls | Network Inference | Brain Extraction Wall | Speedup (`mg_compiled`) | Peak GPU VRAM (`fsm_t1`) |
 | :--- | ---: | ---: | ---: | :---: | :--- |
@@ -155,10 +155,10 @@ Same-node paired benchmark (`torch==2.16.0+cu132`, `hd-bet==2.0.1`, `nnunetv2==2
 
 ## 5. Training Data & Privacy
 
-`mindgrab-fast` was trained strictly on-the-fly (`106,496` streamed volumes, zero pre-generated volumes saved on disk) using four zero-leakage sources:
-- **35% Real full-head MRI:** `MRN[64:6102]` (with `MRN[0:64]` strictly held out) and `HCP` (`769` scans) preserving necks, jaws, eyeballs, and extracranial tissue.
-- **35% Live synthetic streaming (`wirehead`):** Online GPU domain-randomized brain synthesis covering broad contrast, bias, and resolution shifts.
-- **20% Real clinical head CT:** `233` training volumes (`SynthRAD` + `PHE-SICH`), with `49` held out for validation; teacher always runs on Cormack-enhanced CT while the student trains on raw-HU (`55%`) and Cormack (`45%`).
+`mindgrab-fast` was trained strictly on-the-fly (`106,496` streamed base volumes in `v1.0` followed by `2,048` 4-source `v1.1` fine-tuning volumes, zero pre-generated volumes saved on disk) using four zero-leakage sources:
+- **34–35% Real full-head MRI:** `MRN[64:6102]` (with `MRN[0:64]` strictly held out) and `HCP` (`769` scans) preserving necks, jaws, eyeballs, and extracranial tissue.
+- **35–38% Live synthetic streaming (`wirehead`):** Online GPU domain-randomized brain synthesis covering broad contrast, bias, and resolution shifts, augmented in `v1.1` with paired clean→corrupted thick-slice (`2.5–7.0 mm`), superior RF receive-coil roll-off, noisy/painted air-floor, and disagreement-gated 26-class deep-parenchyma supervision.
+- **18–20% Real clinical head CT:** `233` training volumes (`SynthRAD` + `PHE-SICH`), with `49` held out for validation; teacher always runs on Cormack-enhanced CT while the student trains on raw-HU (`55%`) and Cormack (`45%`).
 - **10% Real 7T MRI:** `128` training volumes (OpenNeuro), with `18` held out for validation.
 
 A runtime firewall excluded `MRN[0:64]`, all 17 SynthStrip collections, and all 12 external test cohorts throughout training and selection. At inference time, **all computation runs 100% locally** on the user's device (including in-browser on `brainchop.org`) — no scans or PHI ever leave the machine.

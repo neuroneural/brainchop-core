@@ -111,4 +111,14 @@ class RuntimeCache(unittest.TestCase):
         with mock.patch.object(a,'abi',return_value=win_11),mock.patch.object(a,'probe',side_effect=AssertionError('prebuilt baseline wheel must not spawn hardware-probe')):
             self.assertEqual(a.select(Path('/fake/pkg'),manifest),(Path('/fake/pkg'),manifest))
 
+    def test_signature_preserves_cross_compiled_target_architecture(self):
+        with mock.patch.object(a.platform,'system',return_value='Darwin'), \
+             mock.patch.object(a.platform,'machine',return_value='x86_64'), \
+             mock.patch.object(a.platform,'mac_ver',return_value=('15.4',(),'x86_64')):
+            sig=a.signature(dict(system='Darwin',machine='arm64',cpu='baseline',
+                                 devices=[dict(backend='metal',index=0,arch='apple')]))
+        self.assertEqual(sig['abi'],dict(system='Darwin',machine='arm64',libc=[],os_version='15.4'))
+        self.assertTrue(a.abi_compatible(sig['abi'],dict(system='Darwin',machine='arm64',libc=[],os_version='14.7'),portable=True))
+        self.assertFalse(a.abi_compatible(sig['abi'],dict(system='Darwin',machine='x86_64',libc=[],os_version='15.4'),portable=True))
+
 if __name__=='__main__': unittest.main()

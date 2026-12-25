@@ -20,7 +20,7 @@ import tarfile
 import tempfile
 import zipfile
 
-from brainchop_hardware import MODELS, detect, prune, tool_environment, fatbin_images
+from brainchop_hardware import MODELS, darwin_target_arch, detect, prune, tool_environment, fatbin_images
 from brainchop_cli.adaptive import signature
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -159,8 +159,11 @@ def platform_tag():
     if override:
         if not re.fullmatch(r'[a-z0-9_]+', override):
             raise ValueError(f'invalid BRAINCHOP_PLATFORM_TAG: {override!r}')
+        if platform.system()=='Darwin':
+            darwin_target_arch()
         return override
     if platform.system()=='Darwin':
+        machine = darwin_target_arch()
         # Honor an explicit MACOSX_DEPLOYMENT_TARGET (e.g. 13.2 in release
         # builds); otherwise never tag a locally linked host executable for an
         # older OS merely because Python itself used an older deployment target.
@@ -168,22 +171,26 @@ def platform_tag():
         if target and re.fullmatch(r'\d+\.\d+(?:\.\d+)?', target):
             major, minor = map(int, target.split('.')[:2])
             if major == 10:
-                return f'macosx_{major}_{minor}_{platform.machine()}'
+                return f'macosx_{major}_{minor}_{machine}'
             # PEP 425 macOS 11+ tags only use minor=0 (e.g. macosx_14_0_arm64).
             # Round a nonzero minor (like 13.2) up to the next major (14_0) so
             # pip accepts the tag and never installs a 13.2 binary on 13.0/13.1.
             tag_major = major if minor == 0 else major + 1
-            return f'macosx_{tag_major}_0_{platform.machine()}'
+            return f'macosx_{tag_major}_0_{machine}'
         major,minor=map(int,platform.mac_ver()[0].split('.')[:2])
         # Before macOS 11, minor versions are distinct deployment targets.
         # A 10.15-linked executable must not advertise compatibility with 10.0.
-        return f'macosx_{major}_{minor if major==10 else 0}_{platform.machine()}'
+        return f'macosx_{major}_{minor if major==10 else 0}_{machine}'
     return sysconfig.get_platform().replace('-','_').replace('.','_')
 
-def audit_linkage(binary, env=None):
-    """Reject developer-local libraries before a reusable wheel is produced."""
+def audit_linkage(binary, env=None, expected_arch=None):
+    """Reject developer-local libraries (and wrong Mach-O slices) before a reusable wheel is produced."""
     system=platform.system()
     if system=='Darwin':
+        if expected_arch:
+            archs=subprocess.check_output(['lipo','-archs',str(binary)],env=env,text=True).split()
+            if archs!=[expected_arch]:
+                raise RuntimeError(f'{binary.name}: Mach-O architectures {archs} != expected {[expected_arch]}')
         output=subprocess.check_output(['otool','-L',str(binary)],env=env,text=True)
         deps=[line.strip().split(' (')[0] for line in output.splitlines()[1:]]
         if any(not dep.startswith(('/usr/lib/','/System/Library/')) for dep in deps):
@@ -228,6 +235,8 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
         shutil.copytree(source/'packaging/brainchop',api_package)
         binary_dir=package/'bin'; binary_dir.mkdir()
         common=['make','-C',str(src),'-j'+str(min(os.cpu_count() or 1,4)),'X86_ISA=']
+        if hardware['system']=='Darwin':
+            common+=['MACOS_ARCH='+hardware['machine']]
         if os.name=='nt':
             # A globally installed MSVC-targeting clang can pass make's tiny
             # link probe but cannot build this POSIX/pthread runtime. Pin the
@@ -245,10 +254,11 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
             data=path.read_bytes()
             records[path.name]=dict(sha256=hashlib.sha256(data).hexdigest(),bytes=len(data))
             shutil.copy2(path,binary_dir/path.name)
+        expected_arch=hardware['machine'] if hardware['system']=='Darwin' else None
         for path in binary_dir.rglob('*'):
             if path.is_file():
                 data=path.read_bytes()
-                records[path.relative_to(binary_dir).as_posix()]=dict(sha256=hashlib.sha256(data).hexdigest(),bytes=len(data),linkage=audit_linkage(path,env))
+                records[path.relative_to(binary_dir).as_posix()]=dict(sha256=hashlib.sha256(data).hexdigest(),bytes=len(data),linkage=audit_linkage(path,env,expected_arch=expected_arch))
         manifest=dict(version=VERSION,hardware=hardware,options=options,cpu_target='avx2-fma' if optimized else 'baseline',
                       artifacts=artifacts,diagnostics=diagnostics,executables=records,
                       runtime_environment=signature(hardware),build_policy=policy,artifact_policy=inventory,

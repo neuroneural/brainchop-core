@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -65,22 +66,65 @@ def tool_environment():
         env['MSYSTEM']='UCRT64'
     return env
 
+def _normalize_machine(machine):
+    machine=machine.strip().lower()
+    if machine=='amd64': return 'x86_64'
+    if machine=='aarch64': return 'arm64'
+    return machine
+
+def darwin_target_arch(env=None):
+    """Resolve target Mach-O architecture on Darwin from MACOS_ARCH, ARCHFLAGS, or BRAINCHOP_PLATFORM_TAG."""
+    env=os.environ if env is None else env
+    explicit=None
+    macos_arch=env.get('MACOS_ARCH','').strip()
+    archflags=env.get('ARCHFLAGS','').strip()
+    if macos_arch:
+        norm=_normalize_machine(macos_arch)
+        if norm not in ('arm64','x86_64'):
+            raise ValueError(f'MACOS_ARCH must be arm64 or x86_64, got {macos_arch!r}')
+        explicit=norm
+    if archflags:
+        archs=[_normalize_machine(m) for m in re.findall(r'(?:^|\s)-arch\s+(\S+)',archflags)]
+        if not archs:
+            raise ValueError(f'ARCHFLAGS did not contain a valid -arch flag: {archflags!r}')
+        if len(set(archs))>1:
+            raise ValueError(f'universal2 ARCHFLAGS are not supported; specify a single -arch: {archflags!r}')
+        if archs[0] not in ('arm64','x86_64'):
+            raise ValueError(f'unsupported Darwin -arch in ARCHFLAGS: {archs[0]!r}')
+        if explicit and explicit!=archs[0]:
+            raise ValueError(f'MACOS_ARCH={macos_arch!r} conflicts with ARCHFLAGS={archflags!r}')
+        explicit=archs[0]
+    tag=env.get('BRAINCHOP_PLATFORM_TAG','').strip()
+    if tag:
+        tag_arch='arm64' if tag.endswith('_arm64') else 'x86_64' if tag.endswith('_x86_64') else None
+        if tag_arch:
+            if explicit and explicit!=tag_arch:
+                raise ValueError(f'target architecture {explicit!r} conflicts with BRAINCHOP_PLATFORM_TAG={tag!r}')
+            explicit=tag_arch
+    return explicit or _normalize_machine(platform.machine())
+
 def detect(root, work, env):
-    system, machine=platform.system(), platform.machine().lower()
+    system=platform.system()
+    host_machine=_normalize_machine(platform.machine())
+    machine=darwin_target_arch(env) if system=='Darwin' else host_machine
     if struct.calcsize('P')!=8:
         raise RuntimeError('brainchop requires 64-bit Python and a 64-bit native toolchain')
-    if system=='Windows' and machine not in ('amd64','x86_64'):
+    if system=='Windows' and machine!='x86_64':
         raise RuntimeError('Windows source builds currently support x64 only')
-    if system not in ('Darwin','Linux','Windows') or machine not in ('arm64','aarch64','x86_64','amd64'):
+    if system not in ('Darwin','Linux','Windows') or machine not in ('arm64','x86_64'):
         raise RuntimeError(f'unsupported native platform: {system}/{machine}')
     cc=shutil.which('gcc' if system=='Windows' else 'cc',path=env['PATH']) or shutil.which('gcc',path=env['PATH'])
     if not cc or not shutil.which('make',path=env['PATH']):
         raise RuntimeError('brainchop requires a native C compiler, GNU make and zlib development files; see docs/pypi.md (macOS: Xcode Command Line Tools; Linux: build-essential zlib1g-dev; Windows: MSYS2 UCRT64 GCC, make, zlib)')
     probe=work/('probe.exe' if os.name=='nt' else 'probe')
     command=[cc,'-O2','-I'+str(root/'src'),str(root/'packaging/probe.c'),'-o',str(probe)]
+    if system=='Darwin': command+=['-arch',machine]
     if system=='Linux': command+=['-ldl']
     if system=='Windows': command+=['-static','-static-libgcc']
     subprocess.run(command,env=env,check=True)
+    if system=='Darwin' and machine!=host_machine:
+        devices=[dict(backend='metal',index=0,arch='apple')] if machine=='arm64' else []
+        return dict(system=system,machine=machine,cpu='baseline',devices=devices,opencl_build=False,diagnostics=[])
     output=[]; diagnostics=[]
     for backend in ('cuda','hip','opencl'):
         try:

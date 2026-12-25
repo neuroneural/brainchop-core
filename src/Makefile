@@ -151,11 +151,43 @@ ifeq ($(filter $(LIBDEFLATE),0 1),)
 $(error LIBDEFLATE must be 0 or 1)
 endif
 
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+
+# Optional Darwin cross-architecture target (e.g. MACOS_ARCH=arm64 on an Intel
+# macOS runner). Universal Xcode SDKs carry both arm64 and x86_64 stubs for
+# libSystem, libz, libc++, Foundation, and Metal.
+MACOS_ARCH ?=
+ifneq ($(strip $(MACOS_ARCH)),)
+ifneq ($(UNAME_S),Darwin)
+$(error MACOS_ARCH is only supported on Darwin)
+endif
+ifeq ($(filter $(MACOS_ARCH),arm64 x86_64),)
+$(error MACOS_ARCH must be arm64 or x86_64)
+endif
+BC_ARCH_FLAGS := -arch $(MACOS_ARCH)
+CFLAGS += $(BC_ARCH_FLAGS)
+LDFLAGS += $(BC_ARCH_FLAGS)
+TARGET_M := $(MACOS_ARCH)
+# Prevent single-arch Homebrew prefixes (/opt/homebrew or /usr/local) in the
+# host shell from shadowing the universal Xcode SDK's /usr/lib/libz.tbd.
+unexport LIBRARY_PATH CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH
+else
+BC_ARCH_FLAGS :=
+TARGET_M := $(UNAME_M)
+endif
+
 # .nii.zst I/O (HAVE_ZSTD in nifti_io.c) when pkg-config finds libzstd; ZSTD=0
 # disables. It links dynamically, so the release packagers pass ZSTD=0: their
-# audits accept only system libraries. The resolved flags and version go into
-# .build-config, so a different libzstd forces a rebuild.
+# audits accept only system libraries. Cross-architecture Darwin builds also
+# default ZSTD=0 so a single-arch Homebrew libzstd on the build host does not
+# break linking. The resolved flags and version go into .build-config, so a
+# different libzstd forces a rebuild.
+ifneq ($(TARGET_M),$(UNAME_M))
+ZSTD ?= 0
+else
 ZSTD ?= $(if $(shell pkg-config --exists libzstd 2>/dev/null && echo 1),1,0)
+endif
 ifeq ($(ZSTD),1)
 BC_ZSTD_CFLAGS := $(shell pkg-config --cflags libzstd)
 BC_ZSTD_LIBS := $(shell pkg-config --libs libzstd)
@@ -163,9 +195,6 @@ BC_ZSTD_ID := $(shell pkg-config --modversion libzstd) $(BC_ZSTD_CFLAGS) $(BC_ZS
 CPPFLAGS += -DHAVE_ZSTD $(BC_ZSTD_CFLAGS)
 LDLIBS += $(BC_ZSTD_LIBS)
 endif
-
-UNAME_S := $(shell uname -s)
-UNAME_M := $(shell uname -m)
 
 # ------------------------------------------------------------------- Windows
 #
@@ -450,10 +479,10 @@ endif
 # guaranteed a priori -- an FMA rounds once where a multiply-then-add rounds
 # twice -- so re-check `make test` if this default is changed.
 X86_ISA ?= x86-64-v3
-ifeq ($(UNAME_M),x86_64)
+ifeq ($(TARGET_M),x86_64)
 ifneq ($(strip $(X86_ISA)),)
 BC_ISA_OK := $(shell printf 'int main(void){return 0;}' | \
-	$(CC) -march=$(X86_ISA) -x c - -o $(BC_PROBE_ISA) 2>/dev/null && \
+	$(CC) $(BC_ARCH_FLAGS) -march=$(X86_ISA) -x c - -o $(BC_PROBE_ISA) 2>/dev/null && \
 	rm -f $(BC_PROBE_ISA) && echo 1)
 ifeq ($(BC_ISA_OK),1)
 CFLAGS += -march=$(X86_ISA)
@@ -508,7 +537,7 @@ BC_LIBDEFLATE_OBJS := $(patsubst %.c,build/libdeflate/%.o,$(BC_LIBDEFLATE_SRCS))
 # (matches upstream libdeflate CMakeLists.txt).
 ifeq ($(UNAME_S),Darwin)
 BC_LD_NO_OUTLINE := $(shell printf 'int f(void){return 0;}\n' | \
-	$(CC) -mno-outline -c -x c - -o $(BC_PROBE_LD) 2>/dev/null && \
+	$(CC) $(BC_ARCH_FLAGS) -mno-outline -c -x c - -o $(BC_PROBE_LD) 2>/dev/null && \
 	rm -f $(BC_PROBE_LD) && echo 1)
 ifeq ($(BC_LD_NO_OUTLINE),1)
 BC_LIBDEFLATE_DCOMP_FLAGS += -mno-outline
@@ -838,7 +867,7 @@ all: models dispatcher
 # a different one would link silently. Objects depend on a stamp that changes
 # whenever the selected backends do. CUDA_MODELS is in it because adding a
 # fatbin drops a model's -UHAVE_CUDA; without it the new module was ignored.
-BUILD_CONFIG := CPUFLAGS=$(subst $() ,+,$(CPUFLAGS)) CC=$(CC) METAL=$(METAL) CUDA=$(CUDA) HIP=$(HIP) HIP_ARCH=$(HIP_ARCH) OPENCL=$(OPENCL) THREADS=$(THREADS) TURBO_CONE=$(TURBO_CONE) CUDA_GENCODE=$(CUDA_GENCODE) X86_ISA=$(X86_ISA) LIBDEFLATE=$(LIBDEFLATE) ZLIB=$(BC_ZLIB_ID) ZSTD=$(subst $() ,+,$(strip $(ZSTD) $(BC_ZSTD_ID))) WINDOWS_STATIC=$(WINDOWS_STATIC) MACOSX_DEPLOYMENT_TARGET=$(MACOSX_DEPLOYMENT_TARGET) CUDA_MODELS=$(subst $() ,+,$(sort $(CUDA_MODELS))) HIP_MODELS=$(subst $() ,+,$(sort $(HIP_MODELS)))
+BUILD_CONFIG := CPUFLAGS=$(subst $() ,+,$(CPUFLAGS)) CC=$(CC) METAL=$(METAL) CUDA=$(CUDA) HIP=$(HIP) HIP_ARCH=$(HIP_ARCH) OPENCL=$(OPENCL) THREADS=$(THREADS) TURBO_CONE=$(TURBO_CONE) CUDA_GENCODE=$(CUDA_GENCODE) X86_ISA=$(X86_ISA) LIBDEFLATE=$(LIBDEFLATE) ZLIB=$(BC_ZLIB_ID) ZSTD=$(subst $() ,+,$(strip $(ZSTD) $(BC_ZSTD_ID))) WINDOWS_STATIC=$(WINDOWS_STATIC) MACOSX_DEPLOYMENT_TARGET=$(MACOSX_DEPLOYMENT_TARGET) MACOS_ARCH=$(MACOS_ARCH) CUDA_MODELS=$(subst $() ,+,$(sort $(CUDA_MODELS))) HIP_MODELS=$(subst $() ,+,$(sort $(HIP_MODELS)))
 .build-config: FORCE
 	@[ "$$(cat $@ 2>/dev/null)" = "$(BUILD_CONFIG)" ] || \
 		{ echo "$(BUILD_CONFIG)" > $@; echo "configuration changed; rebuilding"; }
@@ -1319,7 +1348,7 @@ build/$(1)/%.o: %.c | build/$(1)
 		-Imodels/$(1) $$(CFLAGS) -c $$< -o $$@
 
 build/$(1)/payload.o: payload.S $$(bin_$(1)) | build/$(1)
-	$$(CC) -I. -DBC_PAYLOAD_PATH='"$$(bin_$(1))"' \
+	$$(CC) $$(BC_ARCH_FLAGS) -I. -DBC_PAYLOAD_PATH='"$$(bin_$(1))"' \
 		-DBC_PAYLOAD_SYM=bc_model_payload -c $$< -o $$@
 
 build/$(1)/cuda_module.o: payload.S cuda_modules/$(1).fatbin | build/$(1)
@@ -1331,7 +1360,7 @@ build/$(1)/hip_kernels.o: payload.S $$($(1)_HIP_DIR)/kernels.bin | build/$(1)
 		-DBC_PAYLOAD_SYM=bc_hip_kernels -c $$< -o $$@
 
 build/$(1)/backend_metal.o: backend_metal.mm $$(metal_hdr_$(1)) | build/$(1)
-	$$(CXX) $$(CPPFLAGS) $$(BC_DEPFLAGS) -D$$(sel_$(1))=1 -Imodels/$(1) \
+	$$(CXX) $$(BC_ARCH_FLAGS) $$(CPPFLAGS) $$(BC_DEPFLAGS) -D$$(sel_$(1))=1 -Imodels/$(1) \
 		-DBC_METAL_HEADER='"$$(metal_hdr_$(1))"' \
 		-DBC_METAL_SYM=$$(metal_sym_$(1)) -DBC_METAL_SYM_UC=$$(metal_uc_$(1)) \
 		-O3 -std=c++17 -fobjc-arc -ffast-math -flto -Wall -Wextra -c $$< -o $$@
@@ -1535,7 +1564,7 @@ TEST_M16_NATIVE_WASM = ../test/labels16_native_majority_wasm.nii.gz
 # The frozen x86 and wasm model16 results coincide; ARM differs at one
 # conformed voxel newly sampled by majority voting. Both remain exact gates.
 # See docs/nvidia-browser-parity-validation.md for baseline provenance.
-ifeq ($(UNAME_M),x86_64)
+ifeq ($(TARGET_M),x86_64)
 TEST_M16_NATIVE = $(TEST_M16_NATIVE_WASM)
 endif
 # Frozen fixtures retain pre-cleanup semantics; replay with --legacy-cleanup.

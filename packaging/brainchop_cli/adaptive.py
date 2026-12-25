@@ -24,8 +24,16 @@ def abi():
 
 
 def signature(hardware):
+    target_abi=abi()
+    if hardware.get('system'):
+        target_abi['system']=hardware['system']
+    if hardware.get('machine'):
+        machine=hardware['machine'].strip().lower()
+        if machine=='amd64': machine='x86_64'
+        if machine=='aarch64': machine='arm64'
+        target_abi['machine']=machine
     devices={json.dumps({k:d[k] for k in ('backend','arch','driver') if k in d},sort_keys=True) for d in hardware['devices']}
-    return dict(abi=abi(),cpu=hardware['cpu'],devices=[json.loads(d) for d in sorted(devices)])
+    return dict(abi=target_abi,cpu=hardware['cpu'],devices=[json.loads(d) for d in sorted(devices)])
 
 
 def cuda_choice(architectures, arch):

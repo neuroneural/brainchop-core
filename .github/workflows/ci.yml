@@ -47,8 +47,8 @@ jobs:
 
   macos:
     if: ${{ !inputs.cuda_only }}
-    # Apple Silicon runner (macos-15).
-    runs-on: macos-15
+    # Apple Silicon runner (macos-26 / macos-latest).
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       # No dependency step: threading is pthreads, which macOS has in libSystem.

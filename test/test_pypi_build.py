@@ -31,21 +31,64 @@ class BuildTests(unittest.TestCase):
 
     def test_macos_tag_does_not_claim_older_deployment_targets(self):
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop('MACOSX_DEPLOYMENT_TARGET', None)
-            os.environ.pop('BRAINCHOP_PLATFORM_TAG', None)
+            for key in ('MACOSX_DEPLOYMENT_TARGET', 'BRAINCHOP_PLATFORM_TAG', 'MACOS_ARCH', 'ARCHFLAGS'):
+                os.environ.pop(key, None)
             for version,machine,expected in [('10.15.7','x86_64','macosx_10_15_x86_64'),('26.1','arm64','macosx_26_0_arm64')]:
                 with patch.object(build.platform,'system',return_value='Darwin'), patch.object(build.platform,'mac_ver',return_value=(version,(),machine)), patch.object(build.platform,'machine',return_value=machine):
                     self.assertEqual(build.platform_tag(),expected)
         with patch.dict(os.environ, {'MACOSX_DEPLOYMENT_TARGET': '13.2'}, clear=False):
-            os.environ.pop('BRAINCHOP_PLATFORM_TAG', None)
+            for key in ('BRAINCHOP_PLATFORM_TAG', 'MACOS_ARCH', 'ARCHFLAGS'):
+                os.environ.pop(key, None)
             with patch.object(build.platform,'system',return_value='Darwin'), patch.object(build.platform,'machine',return_value='arm64'):
                 self.assertEqual(build.platform_tag(),'macosx_14_0_arm64')
         with patch.dict(os.environ, {'MACOSX_DEPLOYMENT_TARGET': '14.0'}, clear=False):
-            os.environ.pop('BRAINCHOP_PLATFORM_TAG', None)
+            for key in ('BRAINCHOP_PLATFORM_TAG', 'MACOS_ARCH', 'ARCHFLAGS'):
+                os.environ.pop(key, None)
             with patch.object(build.platform,'system',return_value='Darwin'), patch.object(build.platform,'machine',return_value='arm64'):
                 self.assertEqual(build.platform_tag(),'macosx_14_0_arm64')
         with patch.dict(os.environ, {'BRAINCHOP_PLATFORM_TAG': 'manylinux_2_28_x86_64'}, clear=False):
+            for key in ('MACOS_ARCH', 'ARCHFLAGS'):
+                os.environ.pop(key, None)
             self.assertEqual(build.platform_tag(),'manylinux_2_28_x86_64')
+
+    def test_macos_cross_arch_targeting_and_validation(self):
+        # Cross-compiling arm64 wheels on an x86_64 Intel macOS runner via MACOS_ARCH or ARCHFLAGS.
+        for env_override in ({'MACOS_ARCH': 'arm64'}, {'ARCHFLAGS': '-arch arm64'}):
+            with patch.dict(os.environ, {'MACOSX_DEPLOYMENT_TARGET': '13.2', **env_override}, clear=True):
+                with patch.object(build.platform,'system',return_value='Darwin'), patch.object(build.platform,'machine',return_value='x86_64'):
+                    self.assertEqual(build.platform_tag(),'macosx_14_0_arm64')
+        # Conflicting or unsupported cross-arch settings must fail loudly.
+        for bad_env in (
+            {'MACOS_ARCH': 'ppc64'},
+            {'ARCHFLAGS': '-O3'},
+            {'ARCHFLAGS': '-arch arm64 -arch x86_64'},
+            {'ARCHFLAGS': '-arch riscv64'},
+            {'MACOS_ARCH': 'arm64', 'ARCHFLAGS': '-arch x86_64'},
+            {'MACOS_ARCH': 'arm64', 'BRAINCHOP_PLATFORM_TAG': 'macosx_14_0_x86_64'},
+        ):
+            with self.subTest(bad_env=bad_env), patch.dict(os.environ, bad_env, clear=True):
+                with patch.object(build.platform,'system',return_value='Darwin'), patch.object(build.platform,'machine',return_value='x86_64'):
+                    with self.assertRaises(ValueError):
+                        build.platform_tag()
+
+    def test_macos_cross_arch_detect_compiles_target_probe_without_executing_foreign_binary(self):
+        calls=[]
+        def fake_run(command,**kwargs):
+            calls.append(command)
+            if str(command[0]).endswith('probe'):
+                raise AssertionError('cross-arch detect must not execute foreign Mach-O probe on host')
+            return subprocess.CompletedProcess(command,0,'','')
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(hardware.platform,'system',return_value='Darwin'), \
+             patch.object(hardware.platform,'machine',return_value='x86_64'), \
+             patch.object(hardware.shutil,'which',return_value='/usr/bin/cc'), \
+             patch.object(hardware.subprocess,'run',side_effect=fake_run):
+            found=hardware.detect(build.ROOT,Path(tmp),dict(PATH='/usr/bin',MACOS_ARCH='arm64'))
+        self.assertEqual(found,dict(system='Darwin',machine='arm64',cpu='baseline',
+                                    devices=[dict(backend='metal',index=0,arch='apple')],
+                                    opencl_build=False,diagnostics=[]))
+        self.assertEqual(len(calls),1)
+        self.assertEqual(calls[0][-2:],['-arch','arm64'])
 
     def test_source_capsule_is_reproducible_after_extraction(self):
         from brainchop_cli.adaptive import unpack_source

@@ -69,13 +69,18 @@ jobs:
         run: make -C src test
       - name: Cross-compile Apple Silicon (arm64 + Metal) and audit Mach-O slices
         run: |
+          python3 -m unittest discover -s test -p 'test_pypi*.py'
           make -C src clean
-          make -C src -j4 MACOS_ARCH=arm64 ZSTD=0 all
+          make -C src -j4 MACOS_ARCH=arm64 all
           for bin in src/brainchop src/brainchop-mindgrab src/brainchop-mindgrab-fast src/brainchop-mindmap-fast src/brainchop-mindmap src/brainchop-mindsnap; do
             test "$(lipo -archs "$bin")" = "arm64"
             test "$(otool -l "$bin" | awk '$1 == "minos" { print $2; exit }')" = "13.2"
+            codesign --verify --strict "$bin"
+            ! otool -L "$bin" | tail -n +2 | awk '{ print $1 }' | grep -Ev '^(/usr/lib/|/System/Library/)'
+            case "$bin" in
+              src/brainchop-*) otool -L "$bin" | grep -q '/System/Library/Frameworks/Metal.framework' ;;
+            esac
           done
-          otool -L src/brainchop-mindmap-fast | grep -q '/System/Library/Frameworks/Metal.framework'
 
   linux:
     if: ${{ !inputs.cuda_only }}

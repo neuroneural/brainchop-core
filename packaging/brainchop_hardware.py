@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 import platform
-import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -84,7 +84,20 @@ def darwin_target_arch(env=None):
             raise ValueError(f'MACOS_ARCH must be arm64 or x86_64, got {macos_arch!r}')
         explicit=norm
     if archflags:
-        archs=[_normalize_machine(m) for m in re.findall(r'(?:^|\s)-arch\s+(\S+)',archflags)]
+        try:
+            tokens=shlex.split(archflags)
+        except ValueError as exc:
+            raise ValueError(f'malformed ARCHFLAGS {archflags!r}: {exc}') from exc
+        archs=[]
+        i=0
+        while i<len(tokens):
+            if tokens[i]=='-arch':
+                if i+1>=len(tokens) or tokens[i+1].startswith('-'):
+                    raise ValueError(f'ARCHFLAGS -arch missing architecture argument: {archflags!r}')
+                archs.append(_normalize_machine(tokens[i+1]))
+                i+=2
+            else:
+                i+=1
         if not archs:
             raise ValueError(f'ARCHFLAGS did not contain a valid -arch flag: {archflags!r}')
         if len(set(archs))>1:
@@ -96,7 +109,12 @@ def darwin_target_arch(env=None):
         explicit=archs[0]
     tag=env.get('BRAINCHOP_PLATFORM_TAG','').strip()
     if tag:
-        tag_arch='arm64' if tag.endswith('_arm64') else 'x86_64' if tag.endswith('_x86_64') else None
+        if tag.startswith('macosx_'):
+            if tag.endswith('_arm64'): tag_arch='arm64'
+            elif tag.endswith('_x86_64'): tag_arch='x86_64'
+            else: raise ValueError(f'Darwin BRAINCHOP_PLATFORM_TAG must target arm64 or x86_64 (universal/fat tags are not supported): {tag!r}')
+        else:
+            tag_arch='arm64' if tag.endswith('_arm64') else 'x86_64' if tag.endswith('_x86_64') else None
         if tag_arch:
             if explicit and explicit!=tag_arch:
                 raise ValueError(f'target architecture {explicit!r} conflicts with BRAINCHOP_PLATFORM_TAG={tag!r}')
@@ -121,7 +139,8 @@ def detect(root, work, env):
     if system=='Darwin': command+=['-arch',machine]
     if system=='Linux': command+=['-ldl']
     if system=='Windows': command+=['-static','-static-libgcc']
-    subprocess.run(command,env=env,check=True)
+    probe_env=dict(env,MACOSX_DEPLOYMENT_TARGET='13.2') if system=='Darwin' and not env.get('MACOSX_DEPLOYMENT_TARGET','').strip() else env
+    subprocess.run(command,env=probe_env,check=True)
     if system=='Darwin' and machine!=host_machine:
         devices=[dict(backend='metal',index=0,arch='apple')] if machine=='arm64' else []
         return dict(system=system,machine=machine,cpu='baseline',devices=devices,opencl_build=False,diagnostics=[])

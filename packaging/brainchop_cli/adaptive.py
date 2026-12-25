@@ -50,7 +50,7 @@ def parse_probe(text):
         elif len(f)==4 and f[0]=='cuda': devices.append(dict(backend='cuda',index=int(f[1]),arch=int(f[2]),driver=int(f[3])))
         elif len(f)==3 and f[0] in ('hip','opencl'): devices.append(dict(backend=f[0],index=int(f[1]),arch=f[2]))
     # ponytail: every Apple Silicon Mac has Metal; no separate Metal probe.
-    if platform.system()=='Darwin' and platform.machine()=='arm64': devices.append(dict(backend='metal',index=0,arch='apple'))
+    if platform.system()=='Darwin' and abi()['machine']=='arm64': devices.append(dict(backend='metal',index=0,arch='apple'))
     return cpu, devices
 
 
@@ -242,10 +242,13 @@ def select(package, manifest):
     with tempfile.TemporaryDirectory(prefix='.build-',dir=root) as temp:
         work=Path(temp)
         source=None
+        # Runtime cache rebuilds always target the running Python host ABI;
+        # strip wheel-packaging cross-compile overrides from ambient shells.
+        rebuild_env={k:v for k,v in os.environ.items() if k not in ('MACOS_ARCH','ARCHFLAGS','BRAINCHOP_PLATFORM_TAG')}
         if current is None:
             source=unpack_source(capsule,work)
             script="import sys,json;from pathlib import Path;sys.path.insert(0,sys.argv[1]);from brainchop_hardware import detect,tool_environment;from brainchop_cli.adaptive import signature;print(json.dumps(signature(detect(Path(sys.argv[2]),Path(sys.argv[3]),tool_environment()))))"
-            result=subprocess.run([sys.executable,'-I','-c',script,str(source/'packaging'),str(source),str(work)],capture_output=True,text=True,timeout=120)
+            result=subprocess.run([sys.executable,'-I','-c',script,str(source/'packaging'),str(source),str(work)],env=rebuild_env,capture_output=True,text=True,timeout=120)
             if result.returncode: raise RuntimeError('cannot compile a hardware probe; a native C compiler and make are required: '+result.stderr)
             current=json.loads(result.stdout.splitlines()[-1])
         key=hashlib.sha256(json.dumps(dict(source=digest,hardware=current,policy=manifest['build_policy']),sort_keys=True).encode()).hexdigest()
@@ -263,7 +266,7 @@ def select(package, manifest):
             script="import sys,json;sys.path.insert(0,sys.argv[1]);import brainchop_build;brainchop_build.build_wheel(sys.argv[2],json.loads(sys.argv[3]))"
             try:
                 with log.open('w') as stream:
-                    result=subprocess.run([sys.executable,'-I','-c',script,str(source/'packaging'),str(output),json.dumps(settings)],stdout=stream,stderr=subprocess.STDOUT,timeout=600)
+                    result=subprocess.run([sys.executable,'-I','-c',script,str(source/'packaging'),str(output),json.dumps(settings)],env=rebuild_env,stdout=stream,stderr=subprocess.STDOUT,timeout=600)
             except subprocess.TimeoutExpired as error: raise RuntimeError('native rebuild timed out; see '+str(log)) from error
             if result.returncode:
                 raise RuntimeError('native rebuild failed; an ordinary C compiler, make and zlib development files are required (no GPU compiler). See '+str(log))

@@ -184,13 +184,17 @@ def platform_tag():
     return sysconfig.get_platform().replace('-','_').replace('.','_')
 
 def audit_linkage(binary, env=None, expected_arch=None):
-    """Reject developer-local libraries (and wrong Mach-O slices) before a reusable wheel is produced."""
+    """Reject developer-local libraries (and wrong/unsigned Mach-O slices) before a reusable wheel is produced."""
     system=platform.system()
     if system=='Darwin':
         if expected_arch:
             archs=subprocess.check_output(['lipo','-archs',str(binary)],env=env,text=True).split()
             if archs!=[expected_arch]:
                 raise RuntimeError(f'{binary.name}: Mach-O architectures {archs} != expected {[expected_arch]}')
+        if expected_arch=='arm64':
+            check=subprocess.run(['codesign','--verify','--strict',str(binary)],env=env,capture_output=True,text=True)
+            if check.returncode!=0:
+                raise RuntimeError(f'{binary.name}: invalid Apple Silicon Mach-O code signature: {check.stderr.strip()}')
         output=subprocess.check_output(['otool','-L',str(binary)],env=env,text=True)
         deps=[line.strip().split(' (')[0] for line in output.splitlines()[1:]]
         if any(not dep.startswith(('/usr/lib/','/System/Library/')) for dep in deps):

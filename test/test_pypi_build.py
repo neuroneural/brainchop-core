@@ -53,7 +53,11 @@ class BuildTests(unittest.TestCase):
 
     def test_macos_cross_arch_targeting_and_validation(self):
         # Cross-compiling arm64 wheels on an x86_64 Intel macOS runner via MACOS_ARCH or ARCHFLAGS.
-        for env_override in ({'MACOS_ARCH': 'arm64'}, {'ARCHFLAGS': '-arch arm64'}):
+        for env_override in (
+            {'MACOS_ARCH': 'arm64'},
+            {'ARCHFLAGS': '-arch arm64'},
+            {'ARCHFLAGS': '-Wno-unused-command-line-argument -arch "arm64" -arch arm64'},
+        ):
             with patch.dict(os.environ, {'MACOSX_DEPLOYMENT_TARGET': '13.2', **env_override}, clear=True):
                 with patch.object(build.platform,'system',return_value='Darwin'), patch.object(build.platform,'machine',return_value='x86_64'):
                     self.assertEqual(build.platform_tag(),'macosx_14_0_arm64')
@@ -61,10 +65,15 @@ class BuildTests(unittest.TestCase):
         for bad_env in (
             {'MACOS_ARCH': 'ppc64'},
             {'ARCHFLAGS': '-O3'},
+            {'ARCHFLAGS': '-arch'},
+            {'ARCHFLAGS': '-arch -O2'},
+            {'ARCHFLAGS': '-arch "arm64'},
             {'ARCHFLAGS': '-arch arm64 -arch x86_64'},
             {'ARCHFLAGS': '-arch riscv64'},
             {'MACOS_ARCH': 'arm64', 'ARCHFLAGS': '-arch x86_64'},
             {'MACOS_ARCH': 'arm64', 'BRAINCHOP_PLATFORM_TAG': 'macosx_14_0_x86_64'},
+            {'BRAINCHOP_PLATFORM_TAG': 'macosx_14_0_universal2'},
+            {'BRAINCHOP_PLATFORM_TAG': 'macosx_14_0_intel'},
         ):
             with self.subTest(bad_env=bad_env), patch.dict(os.environ, bad_env, clear=True):
                 with patch.object(build.platform,'system',return_value='Darwin'), patch.object(build.platform,'machine',return_value='x86_64'):
@@ -72,9 +81,10 @@ class BuildTests(unittest.TestCase):
                         build.platform_tag()
 
     def test_macos_cross_arch_detect_compiles_target_probe_without_executing_foreign_binary(self):
-        calls=[]
+        calls=[]; envs=[]
         def fake_run(command,**kwargs):
             calls.append(command)
+            envs.append(kwargs.get('env',{}))
             if str(command[0]).endswith('probe'):
                 raise AssertionError('cross-arch detect must not execute foreign Mach-O probe on host')
             return subprocess.CompletedProcess(command,0,'','')
@@ -89,6 +99,14 @@ class BuildTests(unittest.TestCase):
                                     opencl_build=False,diagnostics=[]))
         self.assertEqual(len(calls),1)
         self.assertEqual(calls[0][-2:],['-arch','arm64'])
+        self.assertEqual(envs[0].get('MACOSX_DEPLOYMENT_TARGET'),'13.2')
+
+    def test_audit_linkage_enforces_arm64_codesign_on_darwin(self):
+        with patch.object(build.platform,'system',return_value='Darwin'), \
+             patch.object(build.subprocess,'check_output',side_effect=['arm64\n','bin:\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n']), \
+             patch.object(build.subprocess,'run',return_value=subprocess.CompletedProcess(['codesign'],1,'','code object is not signed at all')):
+            with self.assertRaisesRegex(RuntimeError,'code signature'):
+                build.audit_linkage(Path('/tmp/brainchop-mindgrab'),expected_arch='arm64')
 
     def test_source_capsule_is_reproducible_after_extraction(self):
         from brainchop_cli.adaptive import unpack_source

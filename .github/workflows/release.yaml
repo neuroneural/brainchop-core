@@ -190,6 +190,7 @@ jobs:
           def check_macho(path: pathlib.Path, require_metal: bool) -> None:
               archs = subprocess.check_output(['lipo', '-archs', str(path)], text=True).split()
               assert archs == ['arm64'], f'{path}: expected arm64 slice, got {archs}'
+              subprocess.run(['codesign', '--verify', '--strict', str(path)], check=True)
               load_cmds = subprocess.check_output(['otool', '-l', str(path)], text=True)
               minos = next((line.split()[1] for line in load_cmds.splitlines() if line.strip().startswith('minos ')), None)
               assert minos == '13.2', f'{path}: expected minos 13.2, got {minos}'

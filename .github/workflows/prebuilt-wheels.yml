@@ -18,6 +18,7 @@ on:
       - 'packaging/brainchop_build.py'
       - 'packaging/brainchop_hardware.py'
       - 'packaging/brainchop_cli/adaptive.py'
+      - 'packaging/probe.c'
       - 'src/backend.c'
 
 permissions:
@@ -128,6 +129,7 @@ jobs:
               for b in bins:
                   archs = subprocess.check_output(['lipo', '-archs', str(b)], text=True).split()
                   assert archs == ['arm64'], f'{b}: expected arm64 slice, got {archs}'
+                  subprocess.run(['codesign', '--verify', '--strict', str(b)], check=True)
                   load_cmds = subprocess.check_output(['otool', '-l', str(b)], text=True)
                   minos = next((line.split()[1] for line in load_cmds.splitlines() if line.strip().startswith('minos ')), None)
                   assert minos == '13.2', f'{b}: expected minos 13.2, got {minos}'

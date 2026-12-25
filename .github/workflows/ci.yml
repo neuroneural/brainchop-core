@@ -47,8 +47,12 @@ jobs:
 
   macos:
     if: ${{ !inputs.cuda_only }}
-    # Apple Silicon runner (macos-26 / macos-latest).
-    runs-on: macos-26
+    # Intel macOS runner pool (macos-15-intel) avoids GitHub-hosted arm64 runner
+    # capacity timeouts (verified on both macos-15 and macos-26), executes the
+    # full Darwin Apple Clang + METAL=1 build and bit-exact CPU regression suite,
+    # and cross-compiles -arch arm64 (with METAL=1 and minos 13.2) so Apple
+    # Silicon + Metal compile/link coverage remains enforced on every push/PR.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       # No dependency step: threading is pthreads, which macOS has in libSystem.
@@ -56,13 +60,22 @@ jobs:
         # METAL=1 is the default here, so this also compiles backend_metal.mm
         # and the selected model's generated Metal header -- compile coverage
         # for the GPU path even though the runner cannot execute it.
-        run: make -C src -j3 all
+        run: make -C src -j4 all
       - name: Test
         # CPU only. GitHub-hosted macOS runners are virtualized and do not offer
         # dependable Metal GPU access, so `make test-metal` is deliberately not
         # run here: it would either fail spuriously or pass without testing
         # anything, and a test that cannot fail is worse than no test.
         run: make -C src test
+      - name: Cross-compile Apple Silicon (arm64 + Metal) and audit Mach-O slices
+        run: |
+          make -C src clean
+          make -C src -j4 MACOS_ARCH=arm64 ZSTD=0 all
+          for bin in src/brainchop src/brainchop-mindgrab src/brainchop-mindgrab-fast src/brainchop-mindmap-fast src/brainchop-mindmap src/brainchop-mindsnap; do
+            test "$(lipo -archs "$bin")" = "arm64"
+            test "$(otool -l "$bin" | awk '$1 == "minos" { print $2; exit }')" = "13.2"
+          done
+          otool -L src/brainchop-mindmap-fast | grep -q '/System/Library/Frameworks/Metal.framework'
 
   linux:
     if: ${{ !inputs.cuda_only }}

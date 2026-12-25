@@ -35,7 +35,7 @@ import {
   parseWebGpuUrlOverrides,
   applyWebGpuUrlOverrides,
 } from '../src/webgpu/gpu-compatibility.js'
-import { __buildShadersForTest } from '../src/webgpu/meshnet_fast_v4_runner.js'
+import { __buildShadersForTest, __v4InternalsForTest, setupNet, releaseV4Workspace } from '../src/webgpu/meshnet_fast_v4_runner.js'
 import { runGpuCatLite } from '../src/webgpu/cat-lite-gpu.js'
 import {
   hasWebgl2ContextLossLog,
@@ -3111,6 +3111,693 @@ test('runGpuCatLite chunks cat_eval and cat_reslice_u8 in paced mode while keepi
     ])
     assert.equal(slow.onWorkDoneCalls, 4)
     assert.equal(slow.yields, 7) // 4 eval chunks + 3 inter-reslice-chunk yields
+  } finally {
+    globalThis.GPUShaderStage = prevStage
+    globalThis.GPUBufferUsage = prevUsage
+    globalThis.GPUMapMode = prevMap
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 26. WebGPU V4 bit-packed binary readback, vectorized act4 + cooperative
+//     normWgsl / 16-row norm_halo_fill, nclass=2 clsWgsl pruning, sg64
+//     bottom-up butterfly, prep_in_u8 LUT cache, and zero-alloc cone schedule
+// ---------------------------------------------------------------------------
+test('WebGPU V4 vectorized act4, cooperative normWgsl + 16-row norm_halo_fill, nclass=2 clsWgsl pruning, and sg64 bottom-up butterfly hold across cs=8..32 and LowMem128', () => {
+  const allDilations = [1, 2, 3, 4, 5, 7, 13, 19, 31]
+  const modes = ['sg32', 'sg64', 'sg32_64', 'sg_small', 'none']
+  const configs = [
+    { norm: 'gn', activation: 'gelu_tanh', hasF16: true },
+    { norm: 'none', activation: 'relu', hasF16: true },
+    { norm: 'none', activation: 'elu', hasF16: true },
+    { norm: 'gn', activation: 'gelu_tanh', hasF16: false },
+  ]
+  const strides = [
+    { cs: 8, chan: 8, nclass: 2, clsK4: 1 },
+    { cs: 16, chan: 15, nclass: 2, clsK4: 1 },
+    { cs: 16, chan: 16, nclass: 18, clsK4: 5 },
+    { cs: 24, chan: 24, nclass: 18, clsK4: 5 },
+    { cs: 24, chan: 24, nclass: 104, clsK4: 26 },
+    { cs: 32, chan: 32, nclass: 18, clsK4: 5 },
+  ]
+
+  for (const lowMem128 of [false, true]) {
+    for (const subgroupMode of modes) {
+      for (const chunkableStd of [false, true]) {
+        if (lowMem128 && chunkableStd) continue
+        for (const { norm, activation, hasF16 } of configs) {
+          if (!hasF16 && subgroupMode !== 'none') continue
+          for (const { cs, chan, nclass, clsK4 } of strides) {
+            const splitHalves = cs >= 16
+            const shaders = __buildShadersForTest({
+              cs,
+              chan,
+              nclass,
+              clsK4,
+              dilations: allDilations,
+              activation,
+              norm,
+              hasF16,
+              subgroupMode,
+              splitHalves,
+              numConvs: allDilations.length,
+              probCfg: null,
+              chunkableStd,
+            }, lowMem128)
+
+            // Unified single hidden-conv module (no cs=8 2adjX specialization)
+            assert.equal(shaders.useCs8AdjX, undefined)
+            assert.equal(shaders.cs8ConvKinds, undefined)
+            assert.ok(shaders.initActWgsl().length > 0 && shaders.conv0Wgsl().length > 0 && shaders.prepWgsl().length > 0)
+
+            const normSrc = shaders.normWgsl()
+            const clsSrc = shaders.clsWgsl()
+            assert.ok(normSrc.includes('fn act4(x : vec4<f32>) -> vec4<f32>'), 'normWgsl must emit vectorized act4')
+            assert.ok(clsSrc.includes('fn act4(x : vec4<f32>) -> vec4<f32>'), 'clsWgsl must emit vectorized act4')
+
+            if (nclass === 2) {
+              assert.equal(clsSrc.includes('acc2'), false, 'nclass === 2 clsWgsl must prune dead padding classes 2 and 3')
+              assert.equal(clsSrc.includes('acc3'), false, 'nclass === 2 clsWgsl must prune dead padding classes 2 and 3')
+            } else {
+              assert.equal(clsSrc.includes('acc2'), true, 'nclass > 2 clsWgsl must keep all 4 class accumulators')
+              assert.equal(clsSrc.includes('acc3'), true)
+            }
+
+            if (!lowMem128) {
+              const [mainFn, haloFn] = normSrc.split('fn norm_halo_fill')
+              assert.equal(shaders.haloRowsPerWg, 16)
+              assert.ok(mainFn.includes('@compute @workgroup_size(256, 1, 1)'), 'std normWgsl main must use 1D @workgroup_size(256, 1, 1)')
+              assert.ok(mainFn.includes(`var<workgroup> sh_st : array<vec4<f32>, ${cs}>;`))
+              assert.ok(mainFn.includes(`var<workgroup> sh_rm : array<vec2<f32>, ${8 * cs}>;`))
+              assert.ok(mainFn.includes('workgroupBarrier()'), 'std normWgsl main must cooperatively stage mom_stats + mom_main')
+              assert.ok(haloFn, 'missing norm_halo_fill')
+              const barIdx = haloFn.indexOf('workgroupBarrier()')
+              const guardIdx = haloFn.indexOf('idx < np.n_halo')
+              assert.ok(barIdx > 0 && guardIdx > barIdx, 'norm_halo_fill workgroupBarrier() must precede idx < np.n_halo')
+              assert.ok(haloFn.includes('wid.y * 16u + lid.y'), 'norm_halo_fill must tile 16 halo rows per workgroup')
+              // Verify combined module workgroup storage fits strictly under WebGPU's 16 KiB baseline limit
+              const mainSharedBytes = cs * 16 + 8 * cs * 8
+              const haloSharedBytes = cs * 64 * 4
+              assert.ok(mainSharedBytes + haloSharedBytes <= 16384, `cs=${cs} shared memory ${mainSharedBytes + haloSharedBytes} exceeds 16 KiB`)
+            }
+
+            const conv0Src = shaders.conv0Wgsl()
+            const convSrc = shaders.convWgsl()
+            assert.ok(conv0Src.includes('@compute @workgroup_size(256, 1, 1)'))
+            assert.ok(convSrc.includes('@compute @workgroup_size(256, 1, 1)'))
+            assert.equal(convSrc.includes('@workgroup_size(128, 1, 1)'), false)
+            assert.equal(convSrc.includes('@workgroup_size(64, 4, 1)'), false)
+
+            // Verify cs=8 also obeys runtime-opaque ic loop & hoisted divergent moment store (crbug.com/535116173)
+            if (cs === 8) {
+              if (!lowMem128) {
+                assert.ok(convSrc.includes('for (var ic : u32 = 0u; ic < (8u + cp.pad0); ic = ic + 1u)'))
+              }
+              if (hasF16 && subgroupMode !== 'none') {
+                for (const [lbl, wgsl] of [['conv0', conv0Src], ['conv', convSrc]]) {
+                  for (const entry of wgsl.split('@compute @workgroup_size(256, 1, 1)').slice(1)) {
+                    const storeIdx = subgroupMode === 'sg_small'
+                      ? entry.indexOf('if (sg_size == 32u && slane <')
+                      : entry.indexOf('if (slane <')
+                    const sgOpsRe = /(?:subgroup(?:Add|Min|Max|ShuffleXor)|sg32_(?:add|min|max)|reduce_pack4_sg)\s*\(/g
+                    let lastOpEnd = -1
+                    for (const m of entry.matchAll(sgOpsRe)) lastOpEnd = m.index + m[0].length
+                    assert.ok(storeIdx > lastOpEnd && lastOpEnd > 0, `cs=8 ${lbl}/${subgroupMode} subgroup op after divergent store`)
+                  }
+                }
+              }
+            }
+
+            // Verify sg64 / sg32_64 buildSubgroupOps reduces bottom-up (XOR 1 -> 2 -> 4 -> 8 -> 16)
+            if (subgroupMode === 'sg64' || subgroupMode === 'sg32_64') {
+              for (const wgsl of [conv0Src, convSrc]) {
+                const x1 = wgsl.indexOf('subgroupShuffleXor(x, 1u)')
+                const x2 = wgsl.indexOf('subgroupShuffleXor(x, 2u)')
+                const x4 = wgsl.indexOf('subgroupShuffleXor(x, 4u)')
+                const x8 = wgsl.indexOf('subgroupShuffleXor(x, 8u)')
+                const x16 = wgsl.indexOf('subgroupShuffleXor(x, 16u)')
+                assert.ok(x1 > 0 && x2 > x1 && x4 > x2 && x8 > x4 && x16 > x8, `${subgroupMode} must reduce bottom-up 1->2->4->8->16`)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Verify cs > 32 (e.g. cs=64, cs=72) std normWgsl falls back to zero-shared-memory 4-row main & norm_halo_fill (never exceeding 16 KiB)
+  for (const cs of [48, 64, 72]) {
+    const shWide = __buildShadersForTest({
+      cs,
+      chan: cs,
+      nclass: 18,
+      clsK4: 5,
+      dilations: allDilations,
+      activation: 'gelu_tanh',
+      norm: 'gn',
+      hasF16: true,
+      subgroupMode: 'sg32',
+      splitHalves: true,
+      numConvs: allDilations.length,
+      probCfg: null,
+      chunkableStd: false,
+    }, false)
+    assert.equal(shWide.haloRowsPerWg, 4, `cs=${cs} must fall back to 4 halo rows per workgroup`)
+    const normWide = shWide.normWgsl()
+    assert.equal(normWide.includes('var<workgroup>'), false, `cs=${cs} std normWgsl must allocate 0 bytes of workgroup storage`)
+    assert.ok(normWide.includes('fn act4(x : vec4<f32>) -> vec4<f32>'))
+  }
+})
+
+test('Bit-packed binary mask unpackers (U8 ZYX->XYZ transpose & F32 linear) and zero-alloc computeConeSchedule match unoptimized references bit-for-bit', () => {
+  const {
+    buildTransposeBitpackU8Wgsl,
+    buildBitpackLinearU8Wgsl,
+    unpackBitpackedMaskU32,
+    unpackBitpackedMaskF32,
+    computeConeSchedule,
+  } = __v4InternalsForTest
+
+  const tWgsl = buildTransposeBitpackU8Wgsl()
+  const lWgsl = buildBitpackLinearU8Wgsl()
+  assert.ok(tWgsl.includes('@compute @workgroup_size(8, 8, 1)') && tWgsl.includes('workgroupBarrier()'))
+  assert.ok(lWgsl.includes('@compute @workgroup_size(256, 1, 1)') && lWgsl.includes('gid.y * 65536u + gid.x'))
+
+  // 1. Exact simulation of transpose_bitpack_u8_v4 WGSL -> unpackBitpackedMaskU32 on 32x4x64 mini-grid and full 256^3 corners/edges
+  {
+    // Test boundary bit patterns directly: all-0, bit-0, bit-31 (0x80000000), all-1 (0xFFFFFFFF), alternating nibbles, and random words
+    const nWords = 1024
+    const nvox = nWords * 32
+    const words = new Uint32Array(nWords)
+    words[0] = 0x00000000
+    words[1] = 0x00000001
+    words[2] = 0x80000000
+    words[3] = 0xffffffff
+    words[4] = 0xa55a3cc3
+    let seed = 0x13579bdf
+    for (let i = 5; i < nWords; i++) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+      words[i] = i % 7 === 0 ? 0 : seed
+    }
+    const u8 = unpackBitpackedMaskU32(words, nvox)
+    const f32 = unpackBitpackedMaskF32(words, nvox)
+    assert.equal(u8.length, nvox)
+    assert.equal(f32.length, nvox)
+    for (let i = 0; i < nWords; i++) {
+      const w = words[i]
+      for (let b = 0; b < 32; b++) {
+        const expected = (w >>> b) & 1
+        assert.equal(u8[i * 32 + b], expected, `u8 bit mismatch at word ${i} bit ${b}`)
+        assert.equal(f32[i * 32 + b], expected, `f32 bit mismatch at word ${i} bit ${b}`)
+      }
+    }
+
+    // Verify full 256^3 ZYX -> XYZ transpose_bitpack_u8_v4 indexing formula on targeted corner/interior coordinates
+    const N = 256 * 256 * 256
+    const packedBits = new Uint32Array(N >>> 5)
+    const coords = [
+      [0, 0, 0], [255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255],
+      [1, 2, 3], [31, 0, 31], [32, 127, 32], [73, 149, 211], [254, 128, 63],
+    ]
+    // Simulate WGSL transpose_bitpack_u8_v4 write for voxel at native (x, y, z) -> ZYX source [z, y, x]
+    for (const [x, y, z] of coords) {
+      const widX = x >>> 5, t = x & 31
+      const widZ = z >>> 5, zLoc = z & 31
+      const dstIdx = (((widX * 32 + t) * 256 + y) * 8) + widZ
+      packedBits[dstIdx] = (packedBits[dstIdx] | (1 << zLoc)) >>> 0
+    }
+    const unpacked256 = unpackBitpackedMaskU32(packedBits, N)
+    let totalOnes = 0
+    for (let i = 0; i < N; i++) totalOnes += unpacked256[i]
+    assert.equal(totalOnes, coords.length)
+    for (const [x, y, z] of coords) {
+      // Native conformed buffer layout is [X, Y, Z] in row-major (`(x * 256 + y) * 256 + z`) after ZYX <-> XYZ transpose
+      const nativeIdx = (x * 256 + y) * 256 + z
+      assert.equal(unpacked256[nativeIdx], 1, `missing transposed voxel at (${x},${y},${z})`)
+    }
+
+    // Verify non-multiple-of-4 and non-multiple-of-32 nvox tail handling (no RangeError and no dropped tail bits)
+    const tailWords = new Uint32Array([0xa55a3cc3, 0x89abcdef, 0x01234567])
+    for (const nvoxTail of [0, 1, 3, 4, 5, 17, 31, 32, 33, 36, 63, 64, 65, 95]) {
+      const u8Tail = unpackBitpackedMaskU32(tailWords, nvoxTail)
+      const f32Tail = unpackBitpackedMaskF32(tailWords, nvoxTail)
+      assert.equal(u8Tail.length, nvoxTail)
+      assert.equal(f32Tail.length, nvoxTail)
+      for (let idx = 0; idx < nvoxTail; idx++) {
+        const expected = (tailWords[idx >>> 5] >>> (idx & 31)) & 1
+        assert.equal(u8Tail[idx], expected, `u8 tail mismatch at nvox=${nvoxTail} idx=${idx}`)
+        assert.equal(f32Tail[idx], expected, `f32 tail mismatch at nvox=${nvoxTail} idx=${idx}`)
+      }
+    }
+  }
+
+  // 2. Zero-alloc computeConeSchedule bit-exact parity vs fresh-allocation reference across back-to-back calls
+  {
+    const DIM = 256, TOTAL_STRIPS = 256 * 64, MAX_EXT_STRIPS = 1024
+    const countMask = (m) => { let c = 0; for (let i = 0; i < m.length; i++) c += m[i]; return c }
+    const stripMaskToList = (m) => {
+      const out = new Uint32Array(countMask(m))
+      let p = 0
+      for (let z = 0; z < DIM; z++) {
+        const sb = z * 64
+        for (let yw = 0; yw < 64; yw++) if (m[sb + yw]) out[p++] = (z << 8) | yw
+      }
+      return out
+    }
+    const stencilRef = (rowMask, D) => {
+      const out = new Uint8Array(DIM * DIM)
+      for (let z = 0; z < DIM; z++) {
+        const zOff = z * DIM, z0 = z - D, z2 = z + D
+        for (let y = 0; y < DIM; y++) {
+          if (!rowMask[zOff + y]) continue
+          const y0 = y - D, y2 = y + D
+          for (const zz of [z0, z, z2]) {
+            if (zz < 0 || zz >= DIM) continue
+            for (const yy of [y0, y, y2]) if (yy >= 0 && yy < DIM) out[zz * DIM + yy] = 1
+          }
+        }
+      }
+      return out
+    }
+    const dilateRef = (rowMask, R) => {
+      if (R <= 0) return rowMask.slice()
+      const out = new Uint8Array(DIM * DIM)
+      for (let z = 0; z < DIM; z++) {
+        for (let y = 0; y < DIM; y++) {
+          if (!rowMask[z * DIM + y]) continue
+          for (let dz = -R; dz <= R; dz++) {
+            const zz = z + dz
+            if (zz < 0 || zz >= DIM) continue
+            for (let dy = -R; dy <= R; dy++) {
+              const yy = y + dy
+              if (yy >= 0 && yy < DIM) out[zz * DIM + yy] = 1
+            }
+          }
+        }
+      }
+      return out
+    }
+    const rowsToSm = (rm) => {
+      const sm = new Uint8Array(TOTAL_STRIPS)
+      for (let z = 0; z < DIM; z++)
+        for (let yw = 0; yw < 64; yw++) {
+          const y = z * DIM + (yw << 2)
+          if (rm[y] | rm[y + 1] | rm[y + 2] | rm[y + 3]) sm[z * 64 + yw] = 1
+        }
+      return sm
+    }
+    const smToRows = (sm) => {
+      const rm = new Uint8Array(DIM * DIM)
+      for (let z = 0; z < DIM; z++)
+        for (let yw = 0; yw < 64; yw++)
+          if (sm[z * 64 + yw]) rm.fill(1, z * DIM + (yw << 2), z * DIM + (yw << 2) + 4)
+      return rm
+    }
+    const korobovRef = () => {
+      const m = new Uint8Array(TOTAL_STRIPS)
+      for (let tz = 0; tz < 32; tz++) {
+        for (let ty = 0; ty < 32; ty++) {
+          const z = tz * 8 + ((tz * 3 + ty * 5) & 7)
+          const yw = ty * 2 + ((tz + ty) & 1)
+          m[z * 64 + yw] = 1
+        }
+      }
+      return m
+    }
+    const scheduleRef = (headRow, info, dilations, canConeSkip) => {
+      const numConvs = dilations.length
+      const makeFull = () => ({
+        isFull: true, mode: 'full', writtenMask: null, computedMask: null,
+        mainStrips: null, extStrips: null, nMomExt: 0, normStrips: null,
+        haloRows: null, bgStrip: null, extWeight: 0,
+      })
+      if (!canConeSkip || !info.hasBgSkip) return { clsSkipped: false, clsStrips: null, layers: Array.from({ length: numConvs }, makeFull) }
+      const clsStripMask = rowsToSm(dilateRef(headRow, 3))
+      const clsSkipped = countMask(clsStripMask) < 15800
+      const clsStrips = clsSkipped ? stripMaskToList(clsStripMask) : null
+      const pureStripMasks = new Array(numConvs)
+      let prev = null
+      for (let li = 0; li < numConvs; li++) {
+        const D = dilations[li]
+        const np = stencilRef(li === 0 ? headRow : prev, D)
+        if (li > 0) {
+          for (let z = 0; z < DIM; z++)
+            for (let y = 0; y < DIM; y++)
+              if (z < D || z >= DIM - D || y < D || y >= DIM - D) np[z * DIM + y] = 1
+        }
+        prev = np
+        const pm = new Uint8Array(TOTAL_STRIPS)
+        for (let z = 0; z < DIM; z++)
+          for (let yw = 0; yw < 64; yw++) {
+            const y = z * DIM + (yw << 2)
+            if (!(np[y] | np[y + 1] | np[y + 2] | np[y + 3])) pm[z * 64 + yw] = 1
+          }
+        pureStripMasks[li] = pm
+      }
+      let bwdExt = null, seedLat = null
+      if (clsSkipped && numConvs >= 4 && dilations[numConvs - 1] <= 2) {
+        seedLat = korobovRef()
+        const em = new Uint8Array(TOTAL_STRIPS)
+        let cnt = 0
+        for (let i = 0; i < TOTAL_STRIPS; i++) if (seedLat[i] && !clsStripMask[i]) { em[i] = 1; cnt++ }
+        if (cnt > 0 && cnt <= MAX_EXT_STRIPS && countMask(clsStripMask) + cnt <= 15360) bwdExt = em
+      }
+      const layers = new Array(numConvs)
+      for (let li = 0; li < numConvs; li++) {
+        const pureCnt = countMask(pureStripMasks[li])
+        const rpureWork = TOTAL_STRIPS - pureCnt
+        const hasBwd = li === numConvs - 1 && bwdExt !== null
+        const bwdWork = hasBwd ? countMask(clsStripMask) + countMask(bwdExt) : Infinity
+        if (pureCnt >= 512 && rpureWork <= bwdWork) {
+          const mm = new Uint8Array(TOTAL_STRIPS)
+          let bgIdx = -1
+          for (let i = 0; i < TOTAL_STRIPS; i++) if (pureStripMasks[li][i]) { if (bgIdx < 0) bgIdx = i } else mm[i] = 1
+          const cm = mm.slice(); cm[bgIdx] = 1
+          const bgStrip = { z: bgIdx >>> 6, yWg: bgIdx & 63, packed: ((bgIdx >>> 6) << 8) | (bgIdx & 63) }
+          const mainStrips = stripMaskToList(mm)
+          layers[li] = {
+            isFull: false, mode: 'rpure', writtenMask: mm, computedMask: cm, mainStrips,
+            extStrips: li === 0 ? null : new Uint32Array([bgStrip.packed]), nMomExt: li === 0 ? 0 : 1,
+            normStrips: mainStrips, haloRows: null, bgStrip, extWeight: pureCnt,
+          }
+        } else if (hasBwd && bwdWork <= 15360) {
+          const mainStrips = stripMaskToList(clsStripMask)
+          const uList = []
+          for (let z = 0; z < DIM; z++)
+            for (let yw = 0; yw < 64; yw++)
+              if (bwdExt[z * 64 + yw] && seedLat[z * 64 + yw]) uList.push((z << 8) | yw)
+          const extStrips = new Uint32Array(uList)
+          const wm = clsStripMask.slice()
+          const cm = new Uint8Array(TOTAL_STRIPS)
+          for (let i = 0; i < TOTAL_STRIPS; i++) cm[i] = clsStripMask[i] | bwdExt[i]
+          layers[li] = {
+            isFull: false, mode: 'bwd', writtenMask: wm, computedMask: cm, mainStrips,
+            extStrips, nMomExt: uList.length, normStrips: null, haloRows: null, bgStrip: null,
+            extWeight: (TOTAL_STRIPS - mainStrips.length) / uList.length,
+          }
+        } else layers[li] = makeFull()
+      }
+      for (let li = 0; li < numConvs - 1; li++) {
+        const L = layers[li]
+        if (L.mode !== 'rpure') continue
+        const Lnext = layers[li + 1]
+        const nextRead = Lnext.isFull ? new Uint8Array(DIM * DIM).fill(1) : stencilRef(smToRows(Lnext.computedMask), dilations[li + 1])
+        const written = smToRows(L.writtenMask)
+        const list = []
+        for (let z = 0; z < DIM; z++)
+          for (let y = 0; y < DIM; y++)
+            if (nextRead[z * DIM + y] && !written[z * DIM + y]) list.push((z << 8) | y)
+        if (list.length > 0) L.haloRows = new Uint32Array(list)
+      }
+      return { clsSkipped, clsStrips, layers }
+    }
+
+    const makeEllipsoidMask = (zc, yc, rz, ry) => {
+      const m = new Uint8Array(DIM * DIM)
+      for (let z = 0; z < DIM; z++)
+        for (let y = 0; y < DIM; y++) {
+          const dz = (z - zc) / rz, dy = (y - yc) / ry
+          if (dz * dz + dy * dy <= 1) m[z * DIM + y] = 1
+        }
+      return m
+    }
+
+    const masks = [
+      makeEllipsoidMask(128, 128, 72, 84),  // typical adult head
+      makeEllipsoidMask(96, 140, 38, 44),   // off-center infant / cropped brain (triggers both rpure -> full and rpure -> rpure + bwd)
+      makeEllipsoidMask(128, 128, 118, 118), // near-FOV large head
+    ]
+    const dilSets = [
+      DESCRIPTORS['mindgrab-fast'].dilations,
+      DESCRIPTORS.mindgrab.dilations,
+      DESCRIPTORS.model5_gw_ae.dilations,
+    ]
+    for (const dils of dilSets) {
+      for (const mask of masks) {
+        const got = computeConeSchedule(mask, { hasBgSkip: true }, dils, true)
+        const ref = scheduleRef(mask, { hasBgSkip: true }, dils, true)
+        assert.deepEqual(got, ref)
+      }
+    }
+    assert.deepEqual(
+      computeConeSchedule(masks[0], { hasBgSkip: false }, dilSets[0], true),
+      scheduleRef(masks[0], { hasBgSkip: false }, dilSets[0], true),
+    )
+  }
+})
+
+test('WebGPU V4 binary nclass=2 workspace sizing shrinks mindgrab-fast readbackBuf to 2 MiB while preserving mindgrab/mindmap-fast cs=16 workspace pooling and prep_in_u8 LUT caching', async () => {
+  const prevStage = globalThis.GPUShaderStage
+  const prevUsage = globalThis.GPUBufferUsage
+  const prevMap = globalThis.GPUMapMode
+  globalThis.GPUShaderStage = { COMPUTE: 4 }
+  globalThis.GPUBufferUsage = {
+    MAP_READ: 1, COPY_SRC: 4, COPY_DST: 8, UNIFORM: 64, STORAGE: 128,
+  }
+  globalThis.GPUMapMode = { READ: 1 }
+
+  const makeMockDevice = (lowMem = false) => {
+    let liveBytes = 0
+    let peakBytes = 0
+    let ubo1024Writes = 0
+    const copies = []
+    const dispatches = []
+    const device = {
+      features: new Set(['shader-f16', 'subgroups']),
+      limits: {
+        maxBufferSize: (lowMem ? 128 : 1024) * 1048576,
+        maxStorageBufferBindingSize: (lowMem ? 128 : 1024) * 1048576,
+        maxStorageBuffersPerShaderStage: 8,
+        maxUniformBufferBindingSize: 65536,
+        minUniformBufferOffsetAlignment: 256,
+      },
+      __adapterInfo: { vendor: 'apple', architecture: 'metal-3', subgroupMinSize: 32, subgroupMaxSize: 32 },
+      createShaderModule: ({ label, code }) => ({ label, code }),
+      createBindGroupLayout: (d) => d,
+      createPipelineLayout: (d) => d,
+      async createComputePipelineAsync({ label, compute }) {
+        return { label, entryPoint: compute.entryPoint }
+      },
+      createBuffer({ size, usage }) {
+        liveBytes += size
+        if (liveBytes > peakBytes) peakBytes = liveBytes
+        let destroyed = false
+        let mappedAb = null
+        return {
+          size,
+          usage,
+          destroy() {
+            if (!destroyed) {
+              destroyed = true
+              liveBytes -= size
+            }
+          },
+          async mapAsync(_mode, offset = 0, mapSize = size - offset) {
+            mappedAb = new ArrayBuffer(mapSize)
+          },
+          getMappedRange(offset = 0, mapSize = mappedAb ? mappedAb.byteLength : size - offset) {
+            void offset
+            return mappedAb.slice(0, mapSize)
+          },
+          unmap() { mappedAb = null },
+        }
+      },
+      createBindGroup: (d) => d,
+      createCommandEncoder: () => ({
+        clearBuffer() {},
+        beginComputePass() {
+          let curLabel = ''
+          return {
+            setPipeline(p) { curLabel = p.label },
+            setBindGroup() {},
+            dispatchWorkgroups(x, y, z) { dispatches.push({ label: curLabel, x, y, z }) },
+            end() {},
+          }
+        },
+        copyBufferToBuffer(src, srcOff, dst, dstOff, copyBytes) {
+          copies.push({ srcSize: src.size, dstSize: dst.size, copyBytes })
+        },
+        finish() { return {} },
+      }),
+      queue: {
+        writeBuffer(buf, _off, data) {
+          if (buf.size === 1024 && data.byteLength === 1024) ubo1024Writes++
+        },
+        submit() {},
+        async onSubmittedWorkDone() {},
+      },
+      stats: () => ({ liveBytes, peakBytes, ubo1024Writes, copies, dispatches }),
+      resetLog: () => { copies.length = 0; dispatches.length = 0 },
+    }
+    return device
+  }
+
+  try {
+    const mgFastBytes = new Uint8Array(readFileSync(join(repoRoot, 'src', 'models', 'mindgrab_fast', 'model.bin')))
+    const mgBytes = new Uint8Array(readFileSync(join(repoRoot, 'src', 'models', 'mindgrab', 'model.bin')))
+    const mmFastBytes = new Uint8Array(readFileSync(join(repoRoot, 'src', 'models', 'model16chan18cls', 'model.bin')))
+    const volU8 = new Uint8Array(256 * 256 * 256)
+    const volF32 = new Float32Array(256 * 256 * 256)
+
+    // 1. mindgrab-fast (cs=8, nclass=2) in std layout: 2 MiB readbackBuf, 367.67 MiB workspace, LUT cache & bitpack readback
+    const dev8 = makeMockDevice(false)
+    const execMgFast = await setupNet(dev8, mgFastBytes, undefined, {
+      model: 'mindgrab-fast', modelBinModel: 'mindgrab-fast', quantize8Bit: true,
+    })
+    // Run 1: native Uint8 I/O -> uploads 1 KiB LUT once, dispatches transpose_bitpack_u8_v4, copies 2 MiB to 2 MiB readbackBuf
+    const outNative = await execMgFast(volU8, {
+      gpuNativeInput: true, gpuNativeOutput: true, normOffset: 10, normRange: 200, normClamp: true,
+    })
+    assert.ok(outNative[0] instanceof Uint8Array && outNative[0].length === 16777216)
+    assert.equal(dev8.stats().ubo1024Writes, 1, 'initial native u8 call must upload LUT once')
+    assert.equal(dev8.stats().copies.at(-1).dstSize, 2 * 1024 * 1024, 'mindgrab-fast readbackBuf must be 2 MiB')
+    assert.equal(dev8.stats().copies.at(-1).copyBytes, 2 * 1024 * 1024, 'mindgrab-fast readback copy must be 2 MiB')
+    assert.ok(dev8.stats().dispatches.some((d) => d.label === 'transpose_bitpack_u8_v4'))
+    assert.ok(
+      dev8.stats().peakBytes <= Math.round(367.75 * 1024 * 1024),
+      `expected mindgrab-fast peak GPU memory <= 367.75 MiB, got ${(dev8.stats().peakBytes / 1048576).toFixed(2)} MiB`,
+    )
+
+    // Run 2 with identical (normOffset, normRange, normClamp) -> 0 redundant LUT writes
+    await execMgFast(volU8, {
+      gpuNativeInput: true, gpuNativeOutput: true, normOffset: 10, normRange: 200, normClamp: true,
+    })
+    assert.equal(dev8.stats().ubo1024Writes, 1, 'matching normalization params must hit prep_in_u8 LUT cache')
+
+    // Run 3 with changed normClamp -> invalidates LUT cache and re-uploads
+    await execMgFast(volU8, {
+      gpuNativeInput: true, gpuNativeOutput: true, normOffset: 10, normRange: 200, normClamp: false,
+    })
+    assert.equal(dev8.stats().ubo1024Writes, 2, 'changed normClamp must refresh prep_in_u8 LUT')
+
+    // Run 3b with changed normOffset & normRange -> invalidates LUT cache on each distinct parameter
+    await execMgFast(volU8, {
+      gpuNativeInput: true, gpuNativeOutput: true, normOffset: 12, normRange: 200, normClamp: false,
+    })
+    assert.equal(dev8.stats().ubo1024Writes, 3, 'changed normOffset must refresh prep_in_u8 LUT')
+    await execMgFast(volU8, {
+      gpuNativeInput: true, gpuNativeOutput: true, normOffset: 12, normRange: 210, normClamp: false,
+    })
+    assert.equal(dev8.stats().ubo1024Writes, 4, 'changed normRange must refresh prep_in_u8 LUT')
+
+    // Run 4 with non-native output (Float32) -> dispatches bitpack_linear_u8_v4 into 2 MiB readbackBuf
+    dev8.resetLog()
+    const outLin = await execMgFast(volF32, { gpuNativeInput: false, gpuNativeOutput: false })
+    assert.ok(outLin[0] instanceof Float32Array && outLin[0].length === 16777216)
+    assert.ok(dev8.stats().dispatches.some((d) => d.label === 'bitpack_linear_u8_v4'))
+    assert.equal(dev8.stats().copies.at(-1).copyBytes, 2 * 1024 * 1024)
+
+    // Interleave cs=8, nclass=3 (model6chan3cls -> 16 MiB readbackBuf) on the same GPUDevice via wsKey swap
+    const buildSyntheticSafetensors = (chan, nhidden, nclass) => {
+      const tensors = []
+      let offset = 0
+      const header = {}
+      const add = (name, shape) => {
+        const len = shape.reduce((a, b) => a * b, 1)
+        const bytes = len * 4
+        header[name] = { dtype: 'F32', shape, data_offsets: [offset, offset + bytes] }
+        const data = new Float32Array(len)
+        data.fill(0.01)
+        tensors.push(new Uint8Array(data.buffer))
+        offset += bytes
+      }
+      for (let l = 0; l < nhidden; l++) {
+        add(`m.model.${l * 3}.weight`, [chan, l === 0 ? 1 : chan, 3, 3, 3])
+        add(`m.model.${l * 3 + 1}.weight`, [chan])
+        add(`m.model.${l * 3 + 1}.bias`, [chan])
+      }
+      add(`m.model.${nhidden * 3}.weight`, [nclass, chan, 1, 1, 1])
+      add(`m.model.${nhidden * 3}.bias`, [nclass])
+      let hdrBytes = new TextEncoder().encode(JSON.stringify(header))
+      const pad = (8 - (hdrBytes.length % 8)) % 8
+      if (pad > 0) {
+        const padded = new Uint8Array(hdrBytes.length + pad)
+        padded.set(hdrBytes)
+        padded.fill(0x20, hdrBytes.length)
+        hdrBytes = padded
+      }
+      const out = new Uint8Array(8 + hdrBytes.length + offset)
+      new DataView(out.buffer).setBigUint64(0, BigInt(hdrBytes.length), true)
+      out.set(hdrBytes, 8)
+      let pos = 8 + hdrBytes.length
+      for (const t of tensors) { out.set(t, pos); pos += t.length }
+      return out
+    }
+    const m6c3Bytes = buildSyntheticSafetensors(6, 13, 3)
+
+    execMgFast.dispose({ keepSharedWorkspace: true })
+    dev8.resetLog()
+    const execM6c3 = await setupNet(dev8, m6c3Bytes, undefined, {
+      model: 'model6chan3cls', quantize8Bit: true,
+    })
+    await execM6c3(volU8, {
+      gpuNativeInput: true, gpuNativeOutput: true, normOffset: 10, normRange: 200, normClamp: true,
+    })
+    assert.ok(dev8.stats().dispatches.some((d) => d.label === 'transpose_u8_v4'), 'cs=8 nclass=3 must route to transpose_u8_v4')
+    assert.equal(dev8.stats().copies.at(-1).dstSize, 16 * 1024 * 1024, 'cs=8 nclass=3 must swap to 16 MiB readbackBuf')
+    assert.equal(dev8.stats().copies.at(-1).copyBytes, 16 * 1024 * 1024)
+    execM6c3.dispose({ keepSharedWorkspace: false })
+    releaseV4Workspace(dev8)
+    assert.equal(dev8.stats().liveBytes, 0, 'all cs=8 GPU buffers must release to 0')
+
+    // 1b. LowMem128 (128 MiB limit): mindgrab-fast shrinks readbackBuf to 2 MiB (<= 271.9 MiB peak) and swaps cleanly with cs=8 nclass=3
+    const dev8Low = makeMockDevice(true)
+    const execMgFastLow = await setupNet(dev8Low, mgFastBytes, undefined, {
+      model: 'mindgrab-fast', modelBinModel: 'mindgrab-fast', quantize8Bit: true, forceLowMem128: true,
+    })
+    await execMgFastLow(volU8, {
+      gpuNativeInput: true, gpuNativeOutput: true, normOffset: 10, normRange: 200, normClamp: true,
+    })
+    assert.equal(dev8Low.stats().copies.at(-1).dstSize, 2 * 1024 * 1024, 'LowMem128 mindgrab-fast readbackBuf must be 2 MiB')
+    assert.equal(dev8Low.stats().copies.at(-1).copyBytes, 2 * 1024 * 1024)
+    assert.ok(
+      dev8Low.stats().peakBytes <= Math.round(271.9 * 1024 * 1024),
+      `expected LowMem128 mindgrab-fast peak GPU memory <= 271.90 MiB, got ${(dev8Low.stats().peakBytes / 1048576).toFixed(2)} MiB`,
+    )
+    execMgFastLow.dispose({ keepSharedWorkspace: true })
+    dev8Low.resetLog()
+    const execM6c3Low = await setupNet(dev8Low, m6c3Bytes, undefined, {
+      model: 'model6chan3cls', quantize8Bit: true, forceLowMem128: true,
+    })
+    await execM6c3Low(volU8, {
+      gpuNativeInput: true, gpuNativeOutput: true, normOffset: 10, normRange: 200, normClamp: true,
+    })
+    assert.equal(dev8Low.stats().copies.at(-1).dstSize, 16 * 1024 * 1024, 'LowMem128 cs=8 nclass=3 must swap to 16 MiB readbackBuf')
+    execM6c3Low.dispose({ keepSharedWorkspace: false })
+    releaseV4Workspace(dev8Low)
+    assert.equal(dev8Low.stats().liveBytes, 0)
+
+    // 2. mindgrab (cs=16, nclass=2) -> uses 2 MiB bitpacked readback transfer while keeping 16 MiB readbackBuf so mindmap-fast reuses the pooled cs=16 workspace (both std and LowMem128)
+    for (const lowMem of [false, true]) {
+      const dev16 = makeMockDevice(lowMem)
+      const extraOpts = lowMem ? { forceLowMem128: true } : {}
+      const execMg = await setupNet(dev16, mgBytes, undefined, {
+        model: 'mindgrab', modelBinModel: 'mindgrab', quantize8Bit: true, ...extraOpts,
+      })
+      await execMg(volU8, {
+        gpuNativeInput: true, gpuNativeOutput: true, normOffset: 5, normRange: 180, normClamp: true,
+      })
+      assert.ok(dev16.stats().dispatches.some((d) => d.label === 'transpose_bitpack_u8_v4'), 'mindgrab must also use bitpacked 2 MiB readback')
+      assert.equal(dev16.stats().copies.at(-1).copyBytes, 2 * 1024 * 1024, 'mindgrab must copy only 2 MiB over IPC')
+      assert.equal(dev16.stats().copies.at(-1).dstSize, 16 * 1024 * 1024, 'mindgrab keeps 16 MiB readbackBuf for cs=16 workspace pooling')
+      execMg.dispose({ keepSharedWorkspace: true })
+      const wsBytesAfterMg = dev16.stats().liveBytes
+      assert.ok(wsBytesAfterMg > (lowMem ? 450 : 600) * 1024 * 1024)
+
+      // Warm switch to mindmap-fast (cs=16, nclass=18) must reuse the exact same pooled workspace without allocating a second workspace
+      const peakBeforeMmFast = dev16.stats().peakBytes
+      const execMmFast = await setupNet(dev16, mmFastBytes, undefined, {
+        model: 'mindmap-fast', modelBinModel: 'mindmap-fast', quantize8Bit: true, ...extraOpts,
+      })
+      // Only tiny per-model weight/UBO buffers (< 2 MiB) should be added on top of the pooled cs=16 workspace
+      assert.ok(
+        dev16.stats().peakBytes - peakBeforeMmFast < 2 * 1024 * 1024,
+        `mindgrab -> mindmap-fast (${lowMem ? 'LowMem128' : 'std'}) must reuse pooled cs=16 workspace (delta=${dev16.stats().peakBytes - peakBeforeMmFast})`,
+      )
+      execMmFast.dispose({ keepSharedWorkspace: false })
+      releaseV4Workspace(dev16)
+      assert.equal(dev16.stats().liveBytes, 0)
+    }
   } finally {
     globalThis.GPUShaderStage = prevStage
     globalThis.GPUBufferUsage = prevUsage

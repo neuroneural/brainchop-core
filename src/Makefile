@@ -151,11 +151,47 @@ ifeq ($(filter $(LIBDEFLATE),0 1),)
 $(error LIBDEFLATE must be 0 or 1)
 endif
 
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+
+# Optional Darwin cross-architecture target (e.g. MACOS_ARCH=arm64 on an Intel
+# macOS runner). Universal Xcode SDKs carry both arm64 and x86_64 stubs for
+# libSystem, libz, libc++, Foundation, and Metal.
+MACOS_ARCH ?=
+BC_MACOS_ARCH := $(strip $(MACOS_ARCH))
+ifneq ($(BC_MACOS_ARCH),)
+ifneq ($(UNAME_S),Darwin)
+$(error MACOS_ARCH is only supported on Darwin)
+endif
+ifneq ($(words $(BC_MACOS_ARCH)),1)
+$(error MACOS_ARCH must be a single architecture: arm64 or x86_64)
+endif
+ifeq ($(filter arm64 x86_64,$(BC_MACOS_ARCH)),)
+$(error MACOS_ARCH must be arm64 or x86_64)
+endif
+BC_ARCH_FLAGS := -arch $(BC_MACOS_ARCH)
+override CFLAGS += $(BC_ARCH_FLAGS)
+override LDFLAGS += $(BC_ARCH_FLAGS)
+TARGET_M := $(BC_MACOS_ARCH)
+# Prevent single-arch Homebrew prefixes (/opt/homebrew or /usr/local) in the
+# host shell from shadowing the universal Xcode SDK's /usr/lib/libz.tbd.
+unexport LIBRARY_PATH CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH
+else
+BC_ARCH_FLAGS :=
+TARGET_M := $(UNAME_M)
+endif
+
 # .nii.zst I/O (HAVE_ZSTD in nifti_io.c) when pkg-config finds libzstd; ZSTD=0
 # disables. It links dynamically, so the release packagers pass ZSTD=0: their
-# audits accept only system libraries. The resolved flags and version go into
-# .build-config, so a different libzstd forces a rebuild.
+# audits accept only system libraries. Cross-architecture Darwin builds also
+# default ZSTD=0 so a single-arch Homebrew libzstd on the build host does not
+# break linking. The resolved flags and version go into .build-config, so a
+# different libzstd forces a rebuild.
+ifneq ($(TARGET_M),$(UNAME_M))
+ZSTD ?= 0
+else
 ZSTD ?= $(if $(shell pkg-config --exists libzstd 2>/dev/null && echo 1),1,0)
+endif
 ifeq ($(ZSTD),1)
 BC_ZSTD_CFLAGS := $(shell pkg-config --cflags libzstd)
 BC_ZSTD_LIBS := $(shell pkg-config --libs libzstd)
@@ -163,9 +199,6 @@ BC_ZSTD_ID := $(shell pkg-config --modversion libzstd) $(BC_ZSTD_CFLAGS) $(BC_ZS
 CPPFLAGS += -DHAVE_ZSTD $(BC_ZSTD_CFLAGS)
 LDLIBS += $(BC_ZSTD_LIBS)
 endif
-
-UNAME_S := $(shell uname -s)
-UNAME_M := $(shell uname -m)
 
 # ------------------------------------------------------------------- Windows
 #
@@ -392,14 +425,14 @@ endif
 # main but cannot compile this runtime. Keep MinGW clang eligible.
 ifeq ($(origin CC),default)
 BC_CLANG_OK := $(shell command -v clang >/dev/null 2>&1 && \
-	clang -flto -pthread compiler_probe.c -o $(BC_PROBE_CC) 2>/dev/null && \
+	clang $(BC_ARCH_FLAGS) -flto -pthread compiler_probe.c -o $(BC_PROBE_CC) 2>/dev/null && \
 	rm -f $(BC_PROBE_CC) && echo 1)
 BC_CC_FALLBACK := $(if $(shell command -v cc 2>/dev/null),cc,gcc)
 ifeq ($(BC_CLANG_OK),1)
 CC := clang
 else
 BC_CLANG_LLD_OK := $(shell command -v clang >/dev/null 2>&1 && \
-	clang -flto -fuse-ld=lld -pthread compiler_probe.c -o $(BC_PROBE_CC) 2>/dev/null && \
+	clang $(BC_ARCH_FLAGS) -flto -fuse-ld=lld -pthread compiler_probe.c -o $(BC_PROBE_CC) 2>/dev/null && \
 	rm -f $(BC_PROBE_CC) && echo 1)
 ifeq ($(BC_CLANG_LLD_OK),1)
 CC := clang
@@ -450,10 +483,10 @@ endif
 # guaranteed a priori -- an FMA rounds once where a multiply-then-add rounds
 # twice -- so re-check `make test` if this default is changed.
 X86_ISA ?= x86-64-v3
-ifeq ($(UNAME_M),x86_64)
+ifeq ($(TARGET_M),x86_64)
 ifneq ($(strip $(X86_ISA)),)
 BC_ISA_OK := $(shell printf 'int main(void){return 0;}' | \
-	$(CC) -march=$(X86_ISA) -x c - -o $(BC_PROBE_ISA) 2>/dev/null && \
+	$(CC) $(BC_ARCH_FLAGS) -march=$(X86_ISA) -x c - -o $(BC_PROBE_ISA) 2>/dev/null && \
 	rm -f $(BC_PROBE_ISA) && echo 1)
 ifeq ($(BC_ISA_OK),1)
 CFLAGS += -march=$(X86_ISA)
@@ -508,7 +541,7 @@ BC_LIBDEFLATE_OBJS := $(patsubst %.c,build/libdeflate/%.o,$(BC_LIBDEFLATE_SRCS))
 # (matches upstream libdeflate CMakeLists.txt).
 ifeq ($(UNAME_S),Darwin)
 BC_LD_NO_OUTLINE := $(shell printf 'int f(void){return 0;}\n' | \
-	$(CC) -mno-outline -c -x c - -o $(BC_PROBE_LD) 2>/dev/null && \
+	$(CC) $(BC_ARCH_FLAGS) -mno-outline -c -x c - -o $(BC_PROBE_LD) 2>/dev/null && \
 	rm -f $(BC_PROBE_LD) && echo 1)
 ifeq ($(BC_LD_NO_OUTLINE),1)
 BC_LIBDEFLATE_DCOMP_FLAGS += -mno-outline
@@ -838,7 +871,7 @@ all: models dispatcher
 # a different one would link silently. Objects depend on a stamp that changes
 # whenever the selected backends do. CUDA_MODELS is in it because adding a
 # fatbin drops a model's -UHAVE_CUDA; without it the new module was ignored.
-BUILD_CONFIG := CPUFLAGS=$(subst $() ,+,$(CPUFLAGS)) CC=$(CC) METAL=$(METAL) CUDA=$(CUDA) HIP=$(HIP) HIP_ARCH=$(HIP_ARCH) OPENCL=$(OPENCL) THREADS=$(THREADS) TURBO_CONE=$(TURBO_CONE) CUDA_GENCODE=$(CUDA_GENCODE) X86_ISA=$(X86_ISA) LIBDEFLATE=$(LIBDEFLATE) ZLIB=$(BC_ZLIB_ID) ZSTD=$(subst $() ,+,$(strip $(ZSTD) $(BC_ZSTD_ID))) WINDOWS_STATIC=$(WINDOWS_STATIC) MACOSX_DEPLOYMENT_TARGET=$(MACOSX_DEPLOYMENT_TARGET) CUDA_MODELS=$(subst $() ,+,$(sort $(CUDA_MODELS))) HIP_MODELS=$(subst $() ,+,$(sort $(HIP_MODELS)))
+BUILD_CONFIG := CPUFLAGS=$(subst $() ,+,$(CPUFLAGS)) CC=$(CC) METAL=$(METAL) CUDA=$(CUDA) HIP=$(HIP) HIP_ARCH=$(HIP_ARCH) OPENCL=$(OPENCL) THREADS=$(THREADS) TURBO_CONE=$(TURBO_CONE) CUDA_GENCODE=$(CUDA_GENCODE) X86_ISA=$(X86_ISA) LIBDEFLATE=$(LIBDEFLATE) ZLIB=$(BC_ZLIB_ID) ZSTD=$(subst $() ,+,$(strip $(ZSTD) $(BC_ZSTD_ID))) WINDOWS_STATIC=$(WINDOWS_STATIC) MACOSX_DEPLOYMENT_TARGET=$(MACOSX_DEPLOYMENT_TARGET) MACOS_ARCH=$(BC_MACOS_ARCH) CUDA_MODELS=$(subst $() ,+,$(sort $(CUDA_MODELS))) HIP_MODELS=$(subst $() ,+,$(sort $(HIP_MODELS)))
 .build-config: FORCE
 	@[ "$$(cat $@ 2>/dev/null)" = "$(BUILD_CONFIG)" ] || \
 		{ echo "$(BUILD_CONFIG)" > $@; echo "configuration changed; rebuilding"; }
@@ -1319,19 +1352,19 @@ build/$(1)/%.o: %.c | build/$(1)
 		-Imodels/$(1) $$(CFLAGS) -c $$< -o $$@
 
 build/$(1)/payload.o: payload.S $$(bin_$(1)) | build/$(1)
-	$$(CC) -I. -DBC_PAYLOAD_PATH='"$$(bin_$(1))"' \
+	$$(CC) $$(BC_ARCH_FLAGS) -I. -DBC_PAYLOAD_PATH='"$$(bin_$(1))"' \
 		-DBC_PAYLOAD_SYM=bc_model_payload -c $$< -o $$@
 
 build/$(1)/cuda_module.o: payload.S cuda_modules/$(1).fatbin | build/$(1)
-	$$(CC) -I. -DBC_PAYLOAD_PATH='"cuda_modules/$(1).fatbin"' \
+	$$(CC) $$(BC_ARCH_FLAGS) -I. -DBC_PAYLOAD_PATH='"cuda_modules/$(1).fatbin"' \
 		-DBC_PAYLOAD_SYM=bc_cuda_module -c $$< -o $$@
 
 build/$(1)/hip_kernels.o: payload.S $$($(1)_HIP_DIR)/kernels.bin | build/$(1)
-	$$(CC) -I. -DBC_PAYLOAD_PATH='"$$($(1)_HIP_DIR)/kernels.bin"' \
+	$$(CC) $$(BC_ARCH_FLAGS) -I. -DBC_PAYLOAD_PATH='"$$($(1)_HIP_DIR)/kernels.bin"' \
 		-DBC_PAYLOAD_SYM=bc_hip_kernels -c $$< -o $$@
 
 build/$(1)/backend_metal.o: backend_metal.mm $$(metal_hdr_$(1)) | build/$(1)
-	$$(CXX) $$(CPPFLAGS) $$(BC_DEPFLAGS) -D$$(sel_$(1))=1 -Imodels/$(1) \
+	$$(CXX) $$(BC_ARCH_FLAGS) $$(CPPFLAGS) $$(BC_DEPFLAGS) -D$$(sel_$(1))=1 -Imodels/$(1) \
 		-DBC_METAL_HEADER='"$$(metal_hdr_$(1))"' \
 		-DBC_METAL_SYM=$$(metal_sym_$(1)) -DBC_METAL_SYM_UC=$$(metal_uc_$(1)) \
 		-O3 -std=c++17 -fobjc-arc -ffast-math -flto -Wall -Wextra -c $$< -o $$@
@@ -1535,7 +1568,7 @@ TEST_M16_NATIVE_WASM = ../test/labels16_native_majority_wasm.nii.gz
 # The frozen x86 and wasm model16 results coincide; ARM differs at one
 # conformed voxel newly sampled by majority voting. Both remain exact gates.
 # See docs/nvidia-browser-parity-validation.md for baseline provenance.
-ifeq ($(UNAME_M),x86_64)
+ifeq ($(TARGET_M),x86_64)
 TEST_M16_NATIVE = $(TEST_M16_NATIVE_WASM)
 endif
 # Frozen fixtures retain pre-cleanup semantics; replay with --legacy-cleanup.
@@ -2159,7 +2192,7 @@ benchmark-compare: models | $(BC_TMP)
 # the same order-only prerequisite. Omitting it works on Unix, where BC_TMP is
 # /tmp, and fails on exactly the platform nobody here can test.
 tsan-threads: | $(BC_TMP)
-	@$(CC) -O1 -g -std=c11 -Wall -Wextra -fsanitize=thread -pthread -DBC_THREADS -I. \
+	@$(CC) $(BC_ARCH_FLAGS) -O1 -g -std=c11 -Wall -Wextra -fsanitize=thread -pthread -DBC_THREADS -I. \
 		../test/threads_race_check.c bc_threads.c \
 		-o $(BC_TMP)/bc-tsan-threads$(EXEEXT) || exit 1
 	@echo "  clean mode: TSan must report nothing"
@@ -2193,21 +2226,21 @@ tsan-threads: | $(BC_TMP)
 	@echo "tsan-threads: disjoint writes clean, planted race caught"
 
 tsan-pve: | $(BC_TMP)
-	@$(CC) -I. -DBC_PAYLOAD_PATH='"models/mindmap/model.bin"' \
+	@$(CC) $(BC_ARCH_FLAGS) -I. -DBC_PAYLOAD_PATH='"models/mindmap/model.bin"' \
 		-DBC_PAYLOAD_SYM=bc_model_payload -c payload.S -o $(BC_TMP)/bc-tsan-pve-payload.o || exit 1
 	@ld_objs=""; ld_defs=""; \
 	if [ "$(LIBDEFLATE)" = "1" ]; then \
 		mkdir -p $(BC_TMP)/bc-tsan-pve-ld; \
 		for src in $(BC_LIBDEFLATE_SRCS); do \
 			obj="$(BC_TMP)/bc-tsan-pve-ld/$$(printf '%s' "$$src" | tr '/.' '__').o"; \
-			$(CC) -O1 -g -std=c11 -DNDEBUG -Wall -Wno-unused-parameter \
+			$(CC) $(BC_ARCH_FLAGS) -O1 -g -std=c11 -DNDEBUG -Wall -Wno-unused-parameter \
 				-fsanitize=thread -pthread -I$(BC_LIBDEFLATE_DIR) $(BC_LIBDEFLATE_EXTRA_FLAGS) \
 				-c "$(BC_LIBDEFLATE_DIR)/$$src" -o "$$obj" || exit 1; \
 			ld_objs="$$ld_objs $$obj"; \
 		done; \
 		ld_defs="-DHAVE_LIBDEFLATE"; \
 	fi; \
-	$(CC) -O1 -g -std=c11 -Wall -Wextra -Wpedantic -fsanitize=thread -pthread \
+	$(CC) $(BC_ARCH_FLAGS) -O1 -g -std=c11 -Wall -Wextra -Wpedantic -fsanitize=thread -pthread \
 		-DBC_THREADS -DHAVE_ZLIB $$ld_defs -DBC_MODEL_IS_MINDMAP=1 -I. -Imodels/mindmap \
 		$(if $(BC_ZNG_INC),-I$(dir $(BC_ZNG_INC)),) \
 		../test/pve_tsan_check.c $(filter-out brainchopc.c,$(COMMON_SOURCES)) \
@@ -2239,7 +2272,7 @@ test-batch: models dispatcher
 
 tsan-batch: build/model16chan18cls/payload.o | $(BC_TMP)
 	@mkdir -p $(BC_TMP)/bc-tsan-batch
-	@$(CC) -O1 -g -std=c11 -Wall -Wextra -fsanitize=thread -pthread -DBC_THREADS \
+	@$(CC) $(BC_ARCH_FLAGS) -O1 -g -std=c11 -Wall -Wextra -fsanitize=thread -pthread -DBC_THREADS \
 		-DHAVE_ZLIB $(if $(filter 1,$(ZSTD)),-DHAVE_ZSTD $(BC_ZSTD_CFLAGS),) \
 		-DBC_MODEL_IS_MODEL16CHAN18CLS=1 -I. -Imodels/model16chan18cls \
 		../test/batch_pipeline_tsan.c cli.c preprocess.c backend.c backend_accel.c \
@@ -2476,9 +2509,9 @@ cuda-modules-check:
 
 cuda-module-smoke-build: cuda-modules-check | $(BC_TMP)
 	@set -e; for m in $(CUDA_MODELS); do \
-		$(CC) -I. -DBC_PAYLOAD_PATH=\"cuda_modules/$$m.fatbin\" \
+		$(CC) $(BC_ARCH_FLAGS) -I. -DBC_PAYLOAD_PATH=\"cuda_modules/$$m.fatbin\" \
 			-DBC_PAYLOAD_SYM=bc_cuda_module -c payload.S -o "$(BC_TMP)/cuda-module-$$m.o"; \
-		$(CC) -std=c11 -O2 -Wall -Wextra -Wpedantic -I. -Imodels/$$m \
+		$(CC) $(BC_ARCH_FLAGS) -std=c11 -O2 -Wall -Wextra -Wpedantic -I. -Imodels/$$m \
 			-DBC_MODEL_IS_$$(printf "%s" "$$m" | tr a-z A-Z)=1 ../test/cuda_module_smoke.c \
 			"$(BC_TMP)/cuda-module-$$m.o" -lm $(if $(filter Linux,$(UNAME_S)),-ldl,) \
 			-o "$(BC_TMP)/cuda-module-smoke-$$m$(EXEEXT)"; \
@@ -2513,7 +2546,7 @@ endif
 .PHONY: test-cuda-driver-contract
 test-cuda-driver-contract: cuda-module-smoke-build
 	@set -e; $(foreach m,$(CUDA_MODELS), \
-		$(CC) -std=c11 -O2 -Wall -Wextra -I. -I models/$(m) -D$(sel_$(m))=1 \
+		$(CC) $(BC_ARCH_FLAGS) -std=c11 -O2 -Wall -Wextra -I. -I models/$(m) -D$(sel_$(m))=1 \
 			../test/cuda_driver_contract.c backend_accel.c model_specs.c bc_threads.c \
 			"$(BC_TMP)/cuda-module-$(m).o" -lm $(if $(filter Linux,$(UNAME_S)),-ldl,) \
 			-o "$(BC_TMP)/cuda-driver-contract-$(m)$(EXEEXT)"; \
@@ -2527,7 +2560,7 @@ cuda-module-smoke: cuda-module-smoke-build
 # Browser-oracle gate is explicit about its external source dependency.
 .PHONY: test-label-cleanup
 test-label-cleanup: | $(BC_TMP)
-	$(CC) -std=c11 -O2 -I. ../test/label_cleanup_check.c bwlabel.c -lm -o $(BC_TMP)/label-cleanup-check$(EXEEXT)
+	$(CC) $(BC_ARCH_FLAGS) -std=c11 -O2 -I. ../test/label_cleanup_check.c bwlabel.c -lm -o $(BC_TMP)/label-cleanup-check$(EXEEXT)
 	$(BC_TMP)/label-cleanup-check$(EXEEXT) --selftest
 	@if [ -f "$(BC_BRAINCHOP_TEST)/bwlabels.js" ] && command -v node >/dev/null 2>&1; then \
 		node ../test/label_cleanup_check.mjs $(BC_TMP)/label-cleanup-check$(EXEEXT) $(BC_BRAINCHOP_TEST); \

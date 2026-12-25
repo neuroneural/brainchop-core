@@ -15,7 +15,10 @@ on:
   pull_request:
     paths:
       - '.github/workflows/prebuilt-wheels.yml'
+      - 'packaging/brainchop_build.py'
+      - 'packaging/brainchop_hardware.py'
       - 'packaging/brainchop_cli/adaptive.py'
+      - 'packaging/probe.c'
       - 'src/backend.c'
 
 permissions:
@@ -86,8 +89,10 @@ jobs:
           path: dist/wheels/*.whl
 
   wheel-macos:
-    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.platform == 'macos' || inputs.platform == 'all') }}
-    runs-on: macos-15
+    if: ${{ github.event_name == 'pull_request' || inputs.platform == 'macos' || inputs.platform == 'all' }}
+    # Cross-compile arm64 wheels on the separate Intel macOS runner pool via
+    # Xcode's universal MacOSX.sdk (-arch arm64) to avoid arm64 queue timeouts.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -96,6 +101,7 @@ jobs:
       - name: Build prebuilt macosx_14_0_arm64 wheel (target=all, minos 13.2)
         env:
           MACOSX_DEPLOYMENT_TARGET: '13.2'
+          MACOS_ARCH: arm64
         run: |
           mkdir -p dist/wheels
           python -m pip wheel . --no-build-isolation --no-deps \
@@ -103,6 +109,37 @@ jobs:
             --config-settings brainchop.cpu=baseline \
             -w dist/wheels
           ls -lh dist/wheels
+      - name: Audit arm64 Mach-O slices, minos 13.2, Metal linkage, and wheel metadata
+        run: |
+          python - <<'PY'
+          import json, pathlib, subprocess, tempfile, zipfile
+
+          wheels = list(pathlib.Path('dist/wheels').glob('brainchop-*-py3-none-macosx_14_0_arm64.whl'))
+          assert len(wheels) == 1, f'expected one macosx_14_0_arm64 wheel, found {wheels}'
+          with tempfile.TemporaryDirectory() as tmp:
+              root = pathlib.Path(tmp)
+              with zipfile.ZipFile(wheels[0]) as zf:
+                  zf.extractall(root)
+              manifest = json.loads((root / 'brainchop_cli/build.json').read_text())
+              assert manifest['runtime_environment']['abi']['machine'] == 'arm64', manifest['runtime_environment']
+              assert manifest['cpu_target'] == 'baseline', manifest['cpu_target']
+              assert 'METAL=1' in manifest['options'], manifest['options']
+              bins = sorted(p for p in (root / 'brainchop_cli/bin').iterdir() if p.is_file())
+              assert len(bins) == 6, [p.name for p in bins]
+              for b in bins:
+                  archs = subprocess.check_output(['lipo', '-archs', str(b)], text=True).split()
+                  assert archs == ['arm64'], f'{b}: expected arm64 slice, got {archs}'
+                  subprocess.run(['codesign', '--verify', '--strict', str(b)], check=True)
+                  load_cmds = subprocess.check_output(['otool', '-l', str(b)], text=True)
+                  minos = next((line.split()[1] for line in load_cmds.splitlines() if line.strip().startswith('minos ')), None)
+                  assert minos == '13.2', f'{b}: expected minos 13.2, got {minos}'
+                  deps = [line.strip().split(' (')[0] for line in subprocess.check_output(['otool', '-L', str(b)], text=True).splitlines()[1:]]
+                  bad = [d for d in deps if not d.startswith(('/usr/lib/', '/System/Library/'))]
+                  assert not bad, f'{b}: non-system linkage {bad}'
+                  if b.name.startswith('brainchop-'):
+                      assert any('Metal.framework' in d for d in deps), f'{b}: missing Metal.framework in {deps}'
+          print('PASS: macosx_14_0_arm64 wheel verified arm64, minos 13.2, Metal-enabled')
+          PY
       - name: Upload macosx_arm64 wheel
         uses: actions/upload-artifact@v4
         with:

@@ -138,7 +138,10 @@ jobs:
 
   wheel-macos:
     if: ${{ github.event_name == 'push' || inputs.publish_pypi || inputs.create_github_release || !inputs.publish_npm }}
-    runs-on: macos-15
+    # Cross-compile arm64 artifacts on the separate Intel macOS runner pool via
+    # Xcode's universal MacOSX.sdk (-arch arm64) so tag releases cannot be
+    # cancelled by GitHub-hosted macOS arm64 runner capacity shortages.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -147,6 +150,7 @@ jobs:
       - name: Build prebuilt macosx_arm64 wheel (target=all)
         env:
           MACOSX_DEPLOYMENT_TARGET: '13.2'
+          MACOS_ARCH: arm64
         run: |
           mkdir -p dist/pypi
           python -m pip wheel . --no-build-isolation --no-deps \
@@ -157,10 +161,11 @@ jobs:
       - name: Build native macOS arm64 tarball (for Homebrew)
         env:
           MACOSX_DEPLOYMENT_TARGET: '13.2'
+          MACOS_ARCH: arm64
         run: |
           VER=$(cat packaging/PYPI_VERSION | tr -d '[:space:]')
           make -C src clean
-          make -C src -j4 ZSTD=0 models dispatcher
+          make -C src -j4 MACOS_ARCH=arm64 ZSTD=0 models dispatcher
           STAGE="dist/brainchop-${VER}-macos-arm64"
           mkdir -p "$STAGE"
           cp src/brainchop src/brainchop-mindgrab src/brainchop-mindgrab-fast src/brainchop-mindmap-fast src/brainchop-mindmap src/brainchop-mindsnap "$STAGE/"
@@ -174,6 +179,51 @@ jobs:
             cat dist/brainchop-*-macos-arm64.tar.gz.sha256
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Audit arm64 Mach-O slices, minos 13.2, Metal linkage, and wheel metadata
+        run: |
+          python - <<'PY'
+          import json, pathlib, subprocess, tempfile, zipfile
+
+          wheels = list(pathlib.Path('dist/pypi').glob('brainchop-*-py3-none-macosx_14_0_arm64.whl'))
+          assert len(wheels) == 1, f'expected one macosx_14_0_arm64 wheel, found {wheels}'
+
+          def check_macho(path: pathlib.Path, require_metal: bool) -> None:
+              archs = subprocess.check_output(['lipo', '-archs', str(path)], text=True).split()
+              assert archs == ['arm64'], f'{path}: expected arm64 slice, got {archs}'
+              subprocess.run(['codesign', '--verify', '--strict', str(path)], check=True)
+              load_cmds = subprocess.check_output(['otool', '-l', str(path)], text=True)
+              minos = next((line.split()[1] for line in load_cmds.splitlines() if line.strip().startswith('minos ')), None)
+              assert minos == '13.2', f'{path}: expected minos 13.2, got {minos}'
+              deps = [line.strip().split(' (')[0] for line in subprocess.check_output(['otool', '-L', str(path)], text=True).splitlines()[1:]]
+              bad = [d for d in deps if not d.startswith(('/usr/lib/', '/System/Library/'))]
+              assert not bad, f'{path}: non-system linkage {bad}'
+              if require_metal:
+                  assert any('Metal.framework' in d for d in deps), f'{path}: missing Metal.framework in {deps}'
+
+          with tempfile.TemporaryDirectory() as tmp:
+              root = pathlib.Path(tmp)
+              with zipfile.ZipFile(wheels[0]) as zf:
+                  zf.extractall(root)
+              manifest = json.loads((root / 'brainchop_cli/build.json').read_text())
+              assert manifest['runtime_environment']['abi']['machine'] == 'arm64', manifest['runtime_environment']
+              assert manifest['cpu_target'] == 'baseline', manifest['cpu_target']
+              assert 'METAL=1' in manifest['options'], manifest['options']
+              bins = sorted(p for p in (root / 'brainchop_cli/bin').iterdir() if p.is_file())
+              assert len(bins) == 6, [p.name for p in bins]
+              for b in bins:
+                  check_macho(b, require_metal=b.name.startswith('brainchop-'))
+
+          stage_dirs = list(pathlib.Path('dist').glob('brainchop-*-macos-arm64'))
+          assert len(stage_dirs) == 1, stage_dirs
+          stage_bins = [stage_dirs[0] / name for name in (
+              'brainchop', 'brainchop-mindgrab', 'brainchop-mindgrab-fast',
+              'brainchop-mindmap-fast', 'brainchop-mindmap', 'brainchop-mindsnap',
+          )]
+          for b in stage_bins:
+              assert b.is_file(), f'missing {b}'
+              check_macho(b, require_metal=b.name.startswith('brainchop-'))
+          print('PASS: wheel and Homebrew tarball verified arm64, minos 13.2, Metal-enabled')
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos_arm64

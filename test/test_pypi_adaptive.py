@@ -111,4 +111,55 @@ class RuntimeCache(unittest.TestCase):
         with mock.patch.object(a,'abi',return_value=win_11),mock.patch.object(a,'probe',side_effect=AssertionError('prebuilt baseline wheel must not spawn hardware-probe')):
             self.assertEqual(a.select(Path('/fake/pkg'),manifest),(Path('/fake/pkg'),manifest))
 
+    def test_signature_preserves_cross_compiled_target_architecture(self):
+        with mock.patch.object(a.platform,'system',return_value='Darwin'), \
+             mock.patch.object(a.platform,'machine',return_value='x86_64'), \
+             mock.patch.object(a.platform,'mac_ver',return_value=('15.4',(),'x86_64')):
+            sig=a.signature(dict(system='Darwin',machine='arm64',cpu='baseline',
+                                 devices=[dict(backend='metal',index=0,arch='apple')]))
+        self.assertEqual(sig['abi'],dict(system='Darwin',machine='arm64',libc=[],os_version='15.4'))
+        self.assertTrue(a.abi_compatible(sig['abi'],dict(system='Darwin',machine='arm64',libc=[],os_version='14.7'),portable=True))
+        self.assertFalse(a.abi_compatible(sig['abi'],dict(system='Darwin',machine='x86_64',libc=[],os_version='15.4'),portable=True))
+
+    def test_select_runtime_rebuild_strips_ambient_cross_arch_env(self):
+        import os, subprocess, zipfile
+        with tempfile.TemporaryDirectory() as temp:
+            package=Path(temp)/'installed'; package.mkdir(); cache=Path(temp)/'cache'; cache.mkdir()
+            tar_buf=io.BytesIO()
+            with tarfile.open(fileobj=tar_buf,mode='w:gz') as archive:
+                payload=b'placeholder'
+                item=tarfile.TarInfo('brainchop-src/README.md'); item.size=len(payload)
+                archive.addfile(item,io.BytesIO(payload))
+            capsule=tar_buf.getvalue(); digest=hashlib.sha256(capsule).hexdigest()
+            (package/'source.tar.gz').write_bytes(capsule)
+            manifest=copy.deepcopy(self.manifest)
+            manifest['runtime_environment']['abi']=dict(system='Linux',machine='x86_64',libc=['glibc','2.28'],os_version='')
+            manifest['source_capsule']=dict(file='source.tar.gz',sha256=digest)
+            rebuilt_record=copy.deepcopy(self.manifest)
+            rebuilt_record['source_capsule']=dict(file='source.tar.gz',sha256=digest)
+            rebuilt_record['executables']={'brainchop-mindgrab':dict(sha256=hashlib.sha256(b'bin').hexdigest())}
+            seen_envs=[]
+            def fake_run(cmd,**kwargs):
+                env=kwargs.get('env')
+                if env is not None: seen_envs.append(env)
+                if len(cmd)>=6 and 'detect(' in cmd[3]:
+                    return subprocess.CompletedProcess(cmd,0,json.dumps(self.current)+'\n','')
+                wheels_dir=Path(cmd[5])
+                with zipfile.ZipFile(wheels_dir/'brainchop-rebuilt.whl','w') as zf:
+                    zf.writestr('brainchop_cli/bin/brainchop-mindgrab',b'bin')
+                    zf.writestr('brainchop_cli/build.json',json.dumps(rebuilt_record))
+                return subprocess.CompletedProcess(cmd,0,'','')
+            ambient={'MACOS_ARCH':'x86_64','ARCHFLAGS':'-arch arm64 -arch x86_64','BRAINCHOP_PLATFORM_TAG':'macosx_14_0_universal2'}
+            with mock.patch.dict(os.environ,ambient,clear=False), \
+                 mock.patch.object(a,'probe',side_effect=RuntimeError('stale probe')), \
+                 mock.patch.object(a,'cache_root',return_value=cache), \
+                 mock.patch.object(a.subprocess,'run',side_effect=fake_run):
+                runtime,record=a.select(package,manifest)
+            self.assertEqual(record['executables'],rebuilt_record['executables'])
+            self.assertTrue((runtime/'bin/brainchop-mindgrab').is_file())
+            self.assertEqual(len(seen_envs),2)
+            for env in seen_envs:
+                for key in ambient:
+                    self.assertNotIn(key,env)
+
 if __name__=='__main__': unittest.main()

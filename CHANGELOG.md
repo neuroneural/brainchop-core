@@ -2,6 +2,17 @@
 
 All notable changes to BrainChop Core are documented in this file.
 
+## [1.2.3] - 2026-12-25
+
+Cuts WebGPU V4 binary-mask readback IPC `8×` (`16.0 → 2.0 MiB`) and lowers `mindgrab-fast` peak GPU memory by `-14.00 MiB` with zero voxel diffs (`#26`), while hardening macOS `arm64` cross-compilation and release packaging (`#27`).
+
+### WebGPU V4 Performance & Memory (`@brainchop/core`)
+- **Bit-Packed `2.0 MiB` Binary Mask Readback & `-14.00 MiB` `mindgrab-fast` Workspace Shrink (`#26`):** Packs `256^3` binary labels (`0`/`1`) into `2.0 MiB` (`524,288` `u32` words) on the GPU (`transpose_bitpack_u8_v4` / `bitpack_linear_u8_v4`) before `copyBufferToBuffer` + `mapAsync`, cutting GPU→Renderer readback transfer `8×` (`16.0 → 2.0 MiB`) for `mindgrab-fast` and `mindgrab` across `std` and `LowMem128` (Tiers 1/2/3), and shrinking `mindgrab-fast`'s `readbackBuf` to reduce peak live GPU memory from `381.67 → 367.67 MiB` (`std`) and `285.80 → 271.80 MiB` (`LowMem128`) with `0` differing voxels.
+- **Cooperative `normWgsl` Staging, `16`-Row Halo Fan-Out & Zero-Alloc Cone Schedules (`#26`):** Vectorizes `act4(vec4<f32>)` across `normWgsl`/`clsWgsl`, stages GroupNorm moments into shared memory (`cs <= 32`), fans normalized background rows across `16` halo rows per workgroup in `norm_halo_fill` (with automatic `16 KiB` workgroup-storage fallback for `cs > 32`), prunes dead `nclass === 2` classifier lanes, caches `prep_in_u8` LUT UBOs, and eliminates ~55 per-inference `64 KiB` TypedArray allocations (`~3.6 MiB` GC churn) in `computeConeSchedule`.
+
+### Build, CI & Release Packaging
+- **First-Class `MACOS_ARCH` Cross-Compilation & `macos-15-intel` `arm64` Release Builds (`#27`):** Hardens `src/Makefile` and `packaging/` for deterministic Darwin `MACOS_ARCH=arm64` cross-builds (`LIBRARY_PATH`/`CPATH` isolation, target-arch `hardware-probe`, `lipo`/`codesign`/`minos 13.2`/`Metal.framework` Mach-O audits) and moves macOS CI and `macosx_14_0_arm64` wheel / Homebrew tarball builds onto `macos-15-intel`.
+
 ## [1.2.2] - 2026-12-24
 
 Upgrades the shipped **`mindgrab-fast` (`MindGrab-8`)** weights to **`v1.1` (`v3_b4_locked`)** — cutting native clinical `QIN T1w` superior-crown tissue loss by `-50.4%` with zero architecture, latency, or memory changes — and includes the WebGPU CAT-Lite PVE GPU pipeline from `1.2.1`.

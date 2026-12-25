@@ -4,7 +4,7 @@
 
 - **Try in browser (local WebGPU, zero upload):** [brainchop.org](https://brainchop.org) → **`⚡🪓🧠 Omnimodal Skull Stripping`**
 - **Install:** `pip install brainchop` (`>=1.2.0`) · `brew install neuroneural/tap/brainchop` · `npm install @brainchop/core` (`>=1.2.0`)
-- **Repository & Release:** [neuroneural/brainchop-core](https://github.com/neuroneural/brainchop-core) · [v1.2.2](https://github.com/neuroneural/brainchop-core/releases/tag/v1.2.2)
+- **Repository & Release:** [neuroneural/brainchop-core](https://github.com/neuroneural/brainchop-core) · [v1.2.3](https://github.com/neuroneural/brainchop-core/releases/tag/v1.2.3)
 - **License:** MIT
 
 ---
@@ -193,7 +193,7 @@ brew install neuroneural/tap/brainchop
 brainchop-mindgrab-fast scan.nii.gz -o stripped.nii.gz
 ```
 
-Every output NIfTI-1 file stamps weight & backend provenance into its 80-byte `descrip` header (e.g., `brainchop 1.2.2 mindgrab-fast/9860ddd2 webgpu`):
+Every output NIfTI-1 file stamps weight & backend provenance into its 80-byte `descrip` header (e.g., `brainchop 1.2.3 mindgrab-fast/9860ddd2 webgpu`):
 
 | Artifact | Size | SHA-256 |
 | :--- | ---: | :--- |
